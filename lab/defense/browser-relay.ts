@@ -50,6 +50,7 @@ export class BrowserRelay {
   private readonly sockets = new Set<Socket>();
   private readonly log: RelayExchange[] = [];
   private phase = "browser";
+  private startObserver?: (method: string, target: string) => void;
   private inFlight = 0;
   private idleWaiters: (() => void)[] = [];
   port = 0;
@@ -68,6 +69,9 @@ export class BrowserRelay {
 
   setPhase(phase: string): void { this.phase = phase; }
   exchanges(): readonly RelayExchange[] { return this.log; }
+
+  /** Observe requests once forwarding has started. An observer must return synchronously. */
+  observeRequestStart(observer?: (method: string, target: string) => void): void { this.startObserver = observer; }
 
   /** Resolves once no browser request is in flight through the adapter. */
   idle(): Promise<void> { return this.inFlight === 0 ? Promise.resolve() : new Promise((resolve) => this.idleWaiters.push(resolve)); }
@@ -137,5 +141,6 @@ export class BrowserRelay {
     const timer = setTimeout(() => { upstream.destroy(); unavailable("timeout"); }, this.timeoutMs);
     upstream.on("error", (error) => { clearTimeout(timer); unavailable(classify(error)); });
     req.pipe(upstream);
+    this.startObserver?.(method, target);
   }
 }

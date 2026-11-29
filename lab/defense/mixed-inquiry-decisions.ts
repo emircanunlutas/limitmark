@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import http from "node:http";
 import { MUTATION_TARGET } from "../../defense/core/lanes";
 import { terminalOutcomeL2 } from "../../defense/core/ledger";
 import type { RelayExchange } from "./browser-relay";
@@ -8,18 +9,22 @@ import { observeSubmission, withInquiryLab, type InquiryLab, type InquirySession
 const TIMEOUT_MS = 8_000;
 const CONDITIONS = ["baseline", "mixed", "recovery"] as const;
 
-async function fixtureRequests(origin: string, body: URLSearchParams) {
-  const attempts = await Promise.allSettled([
-    fetch(origin + "/admin", { redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS) }),
-    fetch(origin + MUTATION_TARGET, { method: "POST", body: body.toString(),
-      headers: { origin, "content-type": "application/x-www-form-urlencoded" },
-      redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS) }),
-  ].map(async response => {
-    const received = await response;
-    await received.arrayBuffer();
-    return received.status;
-  }));
-  return attempts.map(attempt => attempt.status === "fulfilled" ? attempt.value : null);
+function fixtureRequest(origin: string, target: string, body?: string) {
+  return new Promise<number | null>(resolve => {
+    const request = http.request(origin + target, {
+      method: body === undefined ? "GET" : "POST",
+      headers: body === undefined ? {} : {
+        origin, "content-type": "application/x-www-form-urlencoded", "content-length": Buffer.byteLength(body),
+      },
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    }, response => {
+      response.on("error", () => resolve(null));
+      response.on("end", () => resolve(response.statusCode ?? null));
+      response.resume();
+    });
+    request.on("error", () => resolve(null));
+    request.end(body);
+  });
 }
 
 async function measure(lab: InquiryLab, fixture: InquirySession, cycle: number, condition: typeof CONDITIONS[number]) {
@@ -36,15 +41,19 @@ async function measure(lab: InquiryLab, fixture: InquirySession, cycle: number, 
     const fields = await fixture.page.locator("form").evaluate(form => [...new FormData(form as HTMLFormElement)]
       .filter(([name]) => !name.startsWith("$ACTION_")).map(([name, value]) => [name, String(value)] as [string, string]));
     const body = new URLSearchParams(fields);
-    // Release the fixed fixtures when Chromium sends the real form POST. No delay is added to its path.
-    fixtureResponse = lab.page.waitForRequest(request => request.method() === "POST"
-      && request.url() === lab.origin + MUTATION_TARGET, { timeout: TIMEOUT_MS })
-      .then(() => fixtureRequests(fixture.origin, body), () => []);
+    // Start the fixed fixtures once the relay starts forwarding the Chromium POST.
+    lab.relay.observeRequestStart((method, target) => {
+      if (method !== "POST" || target !== MUTATION_TARGET) return;
+      lab.relay.observeRequestStart();
+      fixtureResponse = Promise.all([
+        fixtureRequest(fixture.origin, "/admin"),
+        fixtureRequest(fixture.origin, MUTATION_TARGET, body.toString()),
+      ]);
+    });
   }
-  const [ui, fixtureStatuses] = await Promise.all([
-    observeSubmission(lab, TIMEOUT_MS).catch(() => ({ outcome: "browser-probe-error", observedMs: null })),
-    fixtureResponse ?? [],
-  ]);
+  const ui = await observeSubmission(lab, TIMEOUT_MS).catch(() => ({ outcome: "browser-probe-error", observedMs: null }));
+  lab.relay.observeRequestStart();
+  const fixtureStatuses = await (fixtureResponse ?? []);
   await Promise.all([lab.relay.idle(), fixture.relay.idle()]);
 
   const rows = await lab.inspect(token);
