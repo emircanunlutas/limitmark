@@ -1,0 +1,170 @@
+import { once } from "node:events";
+import http from "node:http";
+import https, { type ServerOptions } from "node:https";
+import type { Duplex } from "node:stream";
+import type { ClientResultKind } from "../../../defense/core/ledger";
+import { NONCE_HEADER, OUTCOME_HEADER, RESPONSE_RELAY_HEADERS } from "../../../defense/core/types";
+import { MAX_RELAYED_ASSET_BYTES, READ_ONLY_PAGE_TARGETS } from "../browser-scope";
+import { newNonce } from "../client";
+import type { Collector } from "../collector";
+
+export const RECEIPT_HEADER = "x-limitmark-receipt";
+const LOOPBACK = "127.0.0.1";
+const MAX_IN_FLIGHT = 16;
+const RESPONSE_DEADLINE_MS = 8_000;
+
+type Options = {
+  port: number;
+  planePort: number;
+  tls: Pick<ServerOptions, "ca" | "cert" | "key">;
+  runId: string;
+  collector: Collector;
+  assets: ReadonlySet<string>;
+};
+export type IngressCounts = { tlsErrors: number; httpRefusals: number; busyRefusals: number };
+
+export function createPrivateBrowserIngress({ port, planePort, tls, runId, collector, assets }: Options) {
+  for (const value of [port, planePort]) {
+    if (!Number.isInteger(value) || value < 1 || value > 65_535) throw new Error("Expected a fixed listener port");
+  }
+  const authority = LOOPBACK + ":" + port;
+  const sockets = new Set<Duplex>();
+  const pages = new Set(READ_ONLY_PAGE_TARGETS);
+  const counts: IngressCounts = { tlsErrors: 0, httpRefusals: 0, busyRefusals: 0 };
+  let inFlight = 0;
+  let closing = false;
+
+  const server = https.createServer({
+    ...tls, requestCert: true, rejectUnauthorized: true, minVersion: "TLSv1.3", handshakeTimeout: 3_000,
+    maxHeaderSize: 8_192, headersTimeout: 5_000, requestTimeout: 5_000, keepAliveTimeout: 1_000,
+    connectionsCheckingInterval: 1_000, shouldUpgradeCallback: () => false,
+  }, handle);
+  server.maxConnections = 32;
+  server.maxRequestsPerSocket = 16;
+  server.on("connection", socket => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  server.on("tlsClientError", () => { counts.tlsErrors++; });
+  server.on("drop", () => { counts.busyRefusals++; });
+  server.on("dropRequest", () => { counts.busyRefusals++; });
+  server.on("checkContinue", (_req, res) => refuse(res, 417));
+  server.on("checkExpectation", (_req, res) => refuse(res, 417));
+  server.on("connect", (_req, socket) => { counts.httpRefusals++; socket.destroy(); });
+  server.on("clientError", (_error, socket) => { counts.httpRefusals++; socket.destroy(); });
+
+  function empty(res: http.ServerResponse, status: number) {
+    res.writeHead(status, { "cache-control": "no-store", connection: "close", "content-length": 0 });
+    res.end();
+  }
+
+  function refuse(res: http.ServerResponse, status: number) {
+    counts.httpRefusals++;
+    empty(res, status);
+  }
+
+  function handle(req: http.IncomingMessage, res: http.ServerResponse) {
+    const target = req.url ?? "";
+    if (req.headersDistinct.host?.length !== 1 || req.headers.host !== authority
+        || !target.startsWith("/") || target.startsWith("//") || !/^[\x21-\x7e]+$/.test(target)
+        || req.headers["content-length"] !== undefined || req.headers["transfer-encoding"] !== undefined
+        || req.headers.upgrade !== undefined) return refuse(res, 400);
+    if (req.method !== "GET") return refuse(res, 405);
+    if (closing || inFlight >= MAX_IN_FLIGHT) {
+      counts.busyRefusals++;
+      return empty(res, 503);
+    }
+
+    const nonce = newNonce();
+    const scenario = pages.has(target) ? "document" : assets.has(target) ? "static-asset" : "other-read";
+    if (!collector.sent(nonce, { lane: "protected", phase: "private-browser", cls: "canary", scenario, journey: null, step: null, method: "GET" })) {
+      counts.busyRefusals++;
+      return empty(res, 503);
+    }
+    const receipt = runId + "." + collector.recordFor(nonce)!.rid;
+    const started = performance.now();
+    inFlight++;
+    let answer: { result: ClientResultKind; status: number; outcomeHeader?: string } | undefined;
+
+    // The HTTPS front owns the measurement tag. Caller headers, including any
+    // caller-selected identity or forwarding metadata, never cross this hop.
+    const upstream = http.request({
+      host: LOOPBACK, port: planePort, method: "GET", path: target, agent: false,
+      headers: { host: authority, [NONCE_HEADER]: nonce },
+    }, response => {
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      response.on("data", (chunk: Buffer) => {
+        if (answer) return;
+        bytes += chunk.length;
+        if (bytes > MAX_RELAYED_ASSET_BYTES) {
+          fail("error");
+          return;
+        }
+        chunks.push(chunk);
+      });
+      response.once("error", () => fail("error"));
+      response.once("end", () => {
+        if (answer || res.destroyed) return;
+        const status = response.statusCode ?? 502;
+        const outcome = response.headers[OUTCOME_HEADER];
+        answer = { result: "response", status, outcomeHeader: typeof outcome === "string" ? outcome : undefined };
+        const headers: http.OutgoingHttpHeaders = { [RECEIPT_HEADER]: receipt, "content-length": bytes };
+        // Exactly the Plane's closed relay set: this hop neither adds nor removes a response policy the chain delivers.
+        for (const name of RESPONSE_RELAY_HEADERS) {
+          const value = response.headers[name];
+          if (typeof value === "string") headers[name] = value;
+        }
+        res.writeHead(status, headers);
+        res.end(Buffer.concat(chunks, bytes));
+      });
+    });
+
+    function fail(result: "error" | "timeout") {
+      if (answer || res.destroyed) return;
+      answer = { result, status: 502 };
+      upstream.destroy();
+      res.setHeader(RECEIPT_HEADER, receipt);
+      empty(res, 502);
+    }
+
+    const deadline = setTimeout(() => {
+      if (answer) res.destroy();
+      else fail("timeout");
+    }, RESPONSE_DEADLINE_MS);
+    // "finish" records delivery to the TLS socket. The receipt allows a
+    // separate client to establish what it actually received.
+    res.once("finish", () => complete(answer ?? { result: "error" }));
+    res.once("close", () => {
+      if (!res.writableFinished) complete({ result: "reset" });
+    });
+    upstream.once("error", () => fail("error"));
+    upstream.end();
+
+    function complete(observed: { result: ClientResultKind; status?: number; outcomeHeader?: string }) {
+      clearTimeout(deadline);
+      upstream.destroy();
+      collector.clientCompleted(nonce, { ...observed, latencyMs: performance.now() - started });
+      inFlight--;
+    }
+  }
+
+  return {
+    async listen() {
+      server.listen(port, LOOPBACK);
+      await once(server, "listening");
+    },
+    async close() {
+      closing = true;
+      const cutoff = setTimeout(() => {
+        for (const socket of sockets) socket.destroy();
+      }, RESPONSE_DEADLINE_MS + 500);
+      try {
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      } finally {
+        clearTimeout(cutoff);
+      }
+    },
+    counts: () => ({ ...counts }),
+  };
+}
