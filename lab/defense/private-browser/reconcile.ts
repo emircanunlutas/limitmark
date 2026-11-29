@@ -35,6 +35,17 @@ const rowSchema = z.object({
   out: z.string().nullable().optional(),
 });
 
+const PLANE_NOT_PROXIED = ["L1_REJECTED", "L1_SHED", "L1_ERROR", "EGRESS_FAILED", "INGRESS_ABORTED"] as const;
+const BOUNDARY_NOT_FORWARDED = ["BOUNDARY_REJECTED", "BOUNDARY_FORWARD_FAILED", "BOUNDARY_ABORTED", "BOUNDARY_PARSER_REJECTED", "BOUNDARY_PROTOCOL_REFUSED"] as const;
+const APP_COMPLETED_READ = ["APP_ADMITTED", "APP_EXECUTED", "APP_COMPLETED"] as const;
+const PLANE_L1_REFUSAL = ["INGRESS_ACCEPTED", "L1_ENTERED", "L1_REJECTED", "INGRESS_RESPONDED"] as const;
+
+/** True when `present` holds exactly the `expected` kinds, each once (and, when `ordered`, in that order). */
+function sameKinds(present: string[], expected: readonly string[], ordered = false) {
+  if (present.length !== expected.length) return false;
+  return ordered ? present.every((kind, index) => kind === expected[index]) : expected.every(kind => present.filter(seen => seen === kind).length === 1);
+}
+
 export function reconcilePrivateBrowser(summaryInput: unknown, journal: Buffer, observationsInput: unknown) {
   const summary = summarySchema.parse(summaryInput);
   const observations = observationSchema.parse(observationsInput);
@@ -69,14 +80,24 @@ export function reconcilePrivateBrowser(summaryInput: unknown, journal: Buffer, 
     if (!sent?.scn || client?.result !== "response" || client.status !== status || plane?.status !== status) {
       throw new Error("Receipt has no matching completed response");
     }
-    const completed = find("a", "APP_COMPLETED");
-    const rejected = find("p", "L1_REJECTED");
+    // A decision is named only when the request's whole lifecycle has that shape: required events exactly once and no event of
+    // any other outcome. Anything else stays an unclassified Plane response instead of borrowing a label from a subset of rows.
+    const kinds = (src: string) => rows.filter(row => row.src === src).map(row => row.k);
+    const planeKinds = kinds("p");
+    const boundaryKinds = kinds("b");
     const lane = find("p", "L2_DECIDED")?.out;
-    if (client.outcome === "proxied" && completed?.status === status && find("a", "APP_EXECUTED") && find("a", "APP_ADMITTED")
-        && find("b", "BOUNDARY_ADMITTED") && (lane === "admitted" || lane === "degraded")) {
+    const absent = (present: string[], forbidden: readonly string[]) => forbidden.every(kind => !present.includes(kind));
+    if (client.outcome === "proxied" && (lane === "admitted" || lane === "degraded")
+        && find("p", "L1_PASSED") && find("p", "EGRESS_ATTEMPTED") && find("p", "EGRESS_RESPONDED")?.status === status
+        && absent(planeKinds, PLANE_NOT_PROXIED)
+        && find("b", "BOUNDARY_ADMITTED") && find("b", "BOUNDARY_FORWARDED") && find("b", "BOUNDARY_FORWARD_RESPONDED")
+        && find("b", "BOUNDARY_RESPONDED")?.status === status && absent(boundaryKinds, BOUNDARY_NOT_FORWARDED)
+        && sameKinds(kinds("a"), APP_COMPLETED_READ) && find("a", "APP_COMPLETED")?.status === status && kinds("o").length === 0) {
       return { rid, scenario: sent.scn, status, decision: "application-response" };
     }
-    if (client.outcome === "rejected" && rejected?.reason && !rows.some(row => row.src === "b" || row.src === "a")) {
+    const rejected = find("p", "L1_REJECTED");
+    if (client.outcome === "rejected" && rejected?.reason && sameKinds(planeKinds, PLANE_L1_REFUSAL, true)
+        && !rows.some(row => row.src !== "h" && row.src !== "p")) {
       return { rid, scenario: sent.scn, status, decision: "plane-l1-refusal", reason: rejected.reason };
     }
     return { rid, scenario: sent.scn, status, decision: "other-plane-response" };

@@ -3,7 +3,7 @@ import http from "node:http";
 import https, { type ServerOptions } from "node:https";
 import type { Duplex } from "node:stream";
 import type { ClientResultKind } from "../../../defense/core/ledger";
-import { NONCE_HEADER, OUTCOME_HEADER } from "../../../defense/core/types";
+import { NONCE_HEADER, OUTCOME_HEADER, RESPONSE_RELAY_HEADERS } from "../../../defense/core/types";
 import { MAX_RELAYED_ASSET_BYTES, READ_ONLY_PAGE_TARGETS } from "../browser-scope";
 import { newNonce } from "../client";
 import type { Collector } from "../collector";
@@ -12,7 +12,6 @@ export const RECEIPT_HEADER = "x-limitmark-receipt";
 const LOOPBACK = "127.0.0.1";
 const MAX_IN_FLIGHT = 16;
 const RESPONSE_DEADLINE_MS = 8_000;
-const RELAY_HEADERS = ["content-type", "cache-control", "x-content-type-options", "etag", "last-modified", "content-language"] as const;
 
 type Options = {
   port: number;
@@ -111,7 +110,8 @@ export function createPrivateBrowserIngress({ port, planePort, tls, runId, colle
         const outcome = response.headers[OUTCOME_HEADER];
         answer = { result: "response", status, outcomeHeader: typeof outcome === "string" ? outcome : undefined };
         const headers: http.OutgoingHttpHeaders = { [RECEIPT_HEADER]: receipt, "content-length": bytes };
-        for (const name of RELAY_HEADERS) {
+        // Exactly the Plane's closed relay set: this hop neither adds nor removes a response policy the chain delivers.
+        for (const name of RESPONSE_RELAY_HEADERS) {
           const value = response.headers[name];
           if (typeof value === "string") headers[name] = value;
         }

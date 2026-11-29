@@ -1,0 +1,101 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import http from "node:http";
+import net from "node:net";
+import tls from "node:tls";
+import test from "node:test";
+import { NONCE_HEADER, OUTCOME_HEADER, RESPONSE_RELAY_HEADERS } from "../defense/core/types";
+import { Collector } from "../lab/defense/collector";
+import { createPrivateBrowserIngress, RECEIPT_HEADER } from "../lab/defense/private-browser/ingress";
+import { syntheticTlsCertificate } from "./workers/support/synthetic-tls";
+
+const runId = "6924111b-0e3f-42da-b5c1-0ffbbb517462";
+const server = syntheticTlsCertificate();
+const client = syntheticTlsCertificate();
+const stranger = syntheticTlsCertificate();
+
+async function freePort(): Promise<number> {
+  const probe = net.createServer().listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const { port } = probe.address() as net.AddressInfo;
+  probe.close();
+  await once(probe, "close");
+  return port;
+}
+
+/** A fake Plane that records what crosses the ingress and answers with every relayable header plus some that must not pass. */
+async function withIngress(run: (context: { port: number; collector: Collector; seen: http.IncomingHttpHeaders[] }) => Promise<void>) {
+  const seen: http.IncomingHttpHeaders[] = [];
+  const plane = http.createServer((req, res) => {
+    seen.push(req.headers);
+    const headers: http.OutgoingHttpHeaders = { [OUTCOME_HEADER]: "proxied", "set-cookie": "session=1", server: "upstream", "x-powered-by": "upstream" };
+    for (const name of RESPONSE_RELAY_HEADERS) headers[name] = name === "content-type" ? "text/plain" : `value-of-${name}`;
+    res.writeHead(200, headers);
+    res.end("read");
+  }).listen(0, "127.0.0.1");
+  await once(plane, "listening");
+  const port = await freePort();
+  const collector = new Collector(null);
+  const ingress = createPrivateBrowserIngress({
+    port, planePort: (plane.address() as net.AddressInfo).port, runId, collector, assets: new Set<string>(),
+    tls: { ca: client.cert, cert: server.cert, key: server.key },
+  });
+  await ingress.listen();
+  try {
+    await run({ port, collector, seen });
+  } finally {
+    await ingress.close();
+    plane.close();
+  }
+}
+
+function exchange(port: number, request: string, identity: { cert: string; key: string } | null = client) {
+  return new Promise<{ status: number | null; headers: Record<string, string> }>(resolve => {
+    const socket = tls.connect({ host: "127.0.0.1", port, ca: server.cert, minVersion: "TLSv1.3", ...(identity ?? {}) });
+    const chunks: Buffer[] = [];
+    socket.on("secureConnect", () => socket.write(request));
+    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    socket.on("error", () => undefined);
+    socket.on("close", () => {
+      const [head] = Buffer.concat(chunks).toString("latin1").split("\r\n\r\n");
+      const status = /^HTTP\/1\.1 (\d{3})/.exec(head)?.[1];
+      const headers = Object.fromEntries(head.split("\r\n").slice(1).map(line => [line.slice(0, line.indexOf(":")).toLowerCase(), line.slice(line.indexOf(":") + 1).trim()]));
+      resolve({ status: status === undefined ? null : Number(status), headers });
+    });
+  });
+}
+
+test("owns the upstream request metadata and relays exactly the Plane's response headers", async () => {
+  await withIngress(async ({ port, collector, seen }) => {
+    const { status, headers } = await exchange(port, `GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n`
+      + `X-Forwarded-For: 203.0.113.7\r\nForwarded: for=203.0.113.7\r\nX-Request-Id: caller\r\n${NONCE_HEADER}: callerchosennonce00000\r\n${OUTCOME_HEADER}: proxied\r\nCookie: a=b\r\n\r\n`);
+    assert.equal(status, 200);
+    assert.equal(seen.length, 1);
+    assert.deepEqual(Object.keys(seen[0]).sort(), ["connection", "host", NONCE_HEADER]);
+    assert.equal(seen[0].host, `127.0.0.1:${port}`);
+    assert.notEqual(seen[0][NONCE_HEADER], "callerchosennonce00000");
+    assert.equal(headers[RECEIPT_HEADER], runId + ".r1");
+    for (const name of RESPONSE_RELAY_HEADERS) assert.equal(headers[name], name === "content-type" ? "text/plain" : `value-of-${name}`, name);
+    for (const name of [OUTCOME_HEADER, "set-cookie", "server", "x-powered-by"]) assert.equal(headers[name], undefined, name);
+    const record = collector.recordFor(seen[0][NONCE_HEADER] as string);
+    assert.deepEqual(record?.harness, [{ kind: "SENT" }, { kind: "CLIENT_COMPLETED", result: "response", status: 200, outcomeHeader: "proxied" }]);
+  });
+});
+
+test("refuses unauthenticated clients and non-read requests before the Plane", async () => {
+  await withIngress(async ({ port, collector, seen }) => {
+    const read = `GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`;
+    assert.equal((await exchange(port, read, null)).status, null);
+    assert.equal((await exchange(port, read, stranger)).status, null);
+    const refused = {
+      [`POST / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`]: 405,
+      [`GET / HTTP/1.1\r\nHost: localhost:${port}\r\nConnection: close\r\n\r\n`]: 400,
+      [`GET https://127.0.0.1:${port}/ HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`]: 400,
+      [`GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`]: 400,
+      [`GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`]: 400,
+    };
+    for (const [request, expected] of Object.entries(refused)) assert.equal((await exchange(port, request)).status, expected, request.split("\r\n")[0]);
+    assert.equal(seen.length, 0);
+    assert.equal(collector.size, 0);
+  });
+});
