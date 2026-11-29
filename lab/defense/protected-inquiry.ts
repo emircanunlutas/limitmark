@@ -11,7 +11,7 @@ import { readSubmissionToken } from "../../src/lib/submission-token";
 import { turnstileResponseField } from "../../src/lib/turnstile";
 import { connectionOptions, parseTestDatabaseUrl } from "../../tests/support/test-database-guard";
 
-export type InquiryLabConfig = { runtimeUrl: string; key: string };
+export type InquiryLabConfig = { runtimeUrl: string; key: string; poolSize?: 2 };
 
 // The driver authorizes one synthetic form payload. The browser receives only the expiring MAC.
 // Repeat delivery of the identical payload is intentional: the repository owns idempotency.
@@ -23,7 +23,7 @@ export function inquiryCapability(key: string, origin: string, fields: URLSearch
 export function openInquiryLab(config: InquiryLabConfig) {
   const db = parseTestDatabaseUrl(config.runtimeUrl);
   if (db.user !== "lab_runtime" || !/^[a-f0-9]{64}$/.test(config.key)) throw new Error("Invalid lab configuration");
-  const client = postgres(connectionOptions(db));
+  const client = postgres(connectionOptions(db, { max: config.poolSize }));
   const repository = new PostgresInquiryRepository(drizzle(client, { schema }));
   const refused = { status: 403, body: { kind: "state", state: { errors: {}, message: "Talep gönderilemedi." } } };
   return {
