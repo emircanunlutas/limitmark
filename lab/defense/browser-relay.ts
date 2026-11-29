@@ -32,6 +32,7 @@ export type RelayExchange = {
   headers: Record<string, string>;
   bytes: number;
   sha256: string | null;
+  startedMs: number;
   latencyMs: number;
 };
 
@@ -96,7 +97,7 @@ export class BrowserRelay {
       if (registered) this.collector.clientCompleted(nonce, { result, status: status ?? undefined, outcomeHeader: outcome ?? undefined, latencyMs });
       this.log.push({
         rid: this.collector.recordFor(nonce)?.rid ?? null, phase, scenario, method, target, result, status, outcome, headers,
-        bytes: body?.length ?? 0, sha256: body === null ? null : createHash("sha256").update(body).digest("hex"), latencyMs,
+        bytes: body?.length ?? 0, sha256: body === null ? null : createHash("sha256").update(body).digest("hex"), startedMs: started, latencyMs,
       });
       if (--this.inFlight === 0) for (const wake of this.idleWaiters.splice(0)) wake();
     };

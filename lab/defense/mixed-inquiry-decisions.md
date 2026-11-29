@@ -1,0 +1,9 @@
+# Mixed inquiry decisions
+
+Build the application with `npm run build`, then run `node --import tsx lab/defense/mixed-inquiry-decisions.ts`. Use the inquiry lab's existing local Docker and Chromium prerequisites. Set `BROWSER_CHANNEL=chromium` for Playwright-managed Chromium. Reserve the disposable PostgreSQL 16 lab slot for this run.
+
+Each of two rounds samples baseline, mixed and recovery submissions. Chromium uses the normal inquiry form and a laboratory capability. In the mixed phase its POST triggers two fixed requests on a separate loopback relay to the same Plane. An ordinary request for the excluded admin route must end at L1. An otherwise valid unsigned synthetic inquiry must pass L2 and Boundary integrity checks and reach a 403 from the laboratory application handler. For each mixed phase the relay intervals must overlap for at least one refusal. Both refusals must reconcile in every mixed phase.
+
+The command emits JSON and fails when the checks fail. Join the result and evidence arrays by request ID. The report includes browser click-to-visible-outcome times, relay request times, safe decision events, database observations and ledger reconciliation. It requires a unique confirmed form submission and one matching inquiry, event and pending outbox job per sample. The unsigned fixture token must have zero rows. The global totals check covers stray writes.
+
+Compare individual samples across conditions and inspect the overlap durations before interpreting timing. Relay overlap measures concurrent in-flight requests on a single harness clock. The small ordered sample cannot isolate a causal latency effect or establish a percentile, saturation limit, production capacity or field qualification. The application refusal exercises the lab capability verifier. Boundary decisions on forwarded requests are admissions.
