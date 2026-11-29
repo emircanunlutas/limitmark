@@ -11,6 +11,9 @@ import { createAppGuard } from "../../defense/origin/app-guard";
 import type { AppControl, AppFinStats, AppInit, AppMessage } from "../../defense/origin/app-protocol";
 import { READ_ONLY_PAGE_TARGETS, staticAssetTargets } from "./browser-scope";
 
+import { openInquiryLab, type InquiryLabConfig } from "./protected-inquiry";
+import { MUTATION_TARGET } from "../../defense/core/lanes";
+
 type Control = Exclude<AppControl, { type: "fault" }>;
 
 
@@ -25,10 +28,13 @@ function empty(res: http.ServerResponse, status: number, refused = false): void 
   res.end();
 }
 
-async function start(init: AppInit, send: (message: AppMessage) => void) {
-  // Read-only browser delivery: the declared GET pages and the build's own exact
-  // static assets. RSC navigation, inquiry writes and authenticated routes are
-  // outside this composition and are answered 404 without executing anything.
+async function start(init: AppInit & { inquiry?: InquiryLabConfig }, send: (message: AppMessage) => void) {
+  const inquiry = init.inquiry && openInquiryLab(init.inquiry);
+  if (inquiry) {
+    process.env.REQUEST_SUBMISSION_MODE = "demo";
+    process.env.ALLOW_DEMO_SUBMISSIONS = "true";
+    Reflect.set(globalThis, Symbol.for("limitmark.lab.protectedInquiry"), true);
+  }
   const targets = new Set([...READ_ONLY_PAGE_TARGETS, ...staticAssetTargets(process.cwd())]);
   const { guard, stats } = createAppGuard({
     keyB: importPublicKey(init.publicKeyB), kidB: init.kidB,
@@ -100,6 +106,17 @@ async function start(init: AppInit, send: (message: AppMessage) => void) {
     };
     if (res.destroyed) return abort();
     res.once("close", abort);
+    if (inquiry && facts.method === "POST" && facts.url === MUTATION_TARGET) {
+      counters.executed++;
+      channel.emit({ ...identity, kind: "APP_EXECUTED" });
+      const result = await inquiry.submit(facts, () => {
+        counters.stateMutations++;
+        channel.emit({ ...identity, kind: "APP_MUTATED" });
+      });
+      res.writeHead(result.status, { "content-type": "application/json", "cache-control": "private, no-store" });
+      res.end(JSON.stringify(result.body));
+      return;
+    }
     if (facts.method !== "GET" || !targets.has(facts.url)) return empty(res, 404);
 
     // Use only verified request facts. The framework never receives proofs,
@@ -127,6 +144,7 @@ async function start(init: AppInit, send: (message: AppMessage) => void) {
       server.closeAllConnections();
       await closed;
       await frontend.close();
+      await inquiry?.close();
     },
   };
 }

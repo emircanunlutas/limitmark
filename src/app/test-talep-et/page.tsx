@@ -39,7 +39,9 @@ export default async function RequestPage({ searchParams }: { searchParams: Prom
       <p className="request-notice">Bu formu göndermek test başlatmaz.</p>
       <p className="helper">İsteğe bağlı alanları boş bırakabilirsiniz.</p>
     </div>
-    {intake.kind === "demo" && <p className="demo-notice" role="status">Demo akışı: Bu formdaki bilgiler kaydedilmez ve gerçek bir talep oluşturmaz.</p>}
+    {intake.kind === "demo" && (Reflect.get(globalThis, Symbol.for("limitmark.lab.protectedInquiry")) === true
+      ? <p role="status">Yerel test ortamı. Sentetik talepler geçici test veritabanına kaydedilir.</p>
+      : <p className="demo-notice" role="status">Demo akışı: Bu formdaki bilgiler kaydedilmez ve gerçek bir talep oluşturmaz.</p>)}
     <RequestForm key={service} initialService={service} submissionToken={submissionToken} turnstile={turnstile} />
   </Container></div>;
 }

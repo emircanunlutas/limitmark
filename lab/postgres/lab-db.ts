@@ -45,7 +45,7 @@ export function assertVersion(value: string | undefined): PgVersion {
   return value;
 }
 
-const statePath = (version: PgVersion) => path.join(STATE_DIRECTORY, `pg${version}.json`);
+const statePath = (version: PgVersion, directory = STATE_DIRECTORY) => path.join(directory, `pg${version}.json`);
 
 export function readState(version: PgVersion): PgLabState | null {
   return existsSync(statePath(version)) ? (JSON.parse(readFileSync(statePath(version), "utf8")) as PgLabState) : null;
@@ -69,10 +69,10 @@ async function connectAdmin(state: PgLabState, attempts = 60): Promise<ReturnTyp
   throw new Error("PostgreSQL did not accept TCP connections in time");
 }
 
-export async function labDbUp(version: PgVersion): Promise<PgLabState> {
+export async function labDbUp(version: PgVersion, directory = STATE_DIRECTORY): Promise<PgLabState> {
   const service = `pg${version}`;
   const container = `limitmark-lab-${service}`;
-  if (existsSync(statePath(version)) || await containerExists(container)) {
+  if (existsSync(statePath(version, directory)) || await containerExists(container)) {
     throw new Error(`${container} already exists; run 'npm run lab:db:down -- ${version}' first`);
   }
   const state: PgLabState = {
@@ -116,12 +116,12 @@ export async function labDbUp(version: PgVersion): Promise<PgLabState> {
     finally { await migrationClient.end({ timeout: 2 }); }
 
     await selfCheck(state);
-    mkdirSync(STATE_DIRECTORY, { recursive: true });
-    writeFileSync(statePath(version), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
-    try { chmodSync(statePath(version), 0o600); } catch { /* best effort on Windows */ }
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(statePath(version, directory), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+    try { chmodSync(statePath(version, directory), 0o600); } catch { /* best effort on Windows */ }
     return state;
   } catch (error) {
-    await labDbDown(version).catch(() => undefined);
+    await labDbDown(version, directory).catch(() => undefined);
     throw error;
   }
 }
@@ -156,12 +156,12 @@ const LAB_NETWORK = "limitmark-lab_lab";
  * anonymous volume; the shared network is removed only when it has no attached container left. The state file is deleted
  * only once the container is verifiably gone, so state and container never contradict each other.
  */
-export async function labDbDown(version: PgVersion): Promise<void> {
+export async function labDbDown(version: PgVersion, directory = STATE_DIRECTORY): Promise<void> {
   const service = `pg${version}`;
   const container = `limitmark-lab-${service}`;
   await removeLabContainer(container, "postgres");
   await removeSharedNetworkIfUnused();
-  rmSync(statePath(version), { force: true });
+  rmSync(statePath(version, directory), { force: true });
 }
 
 async function removeSharedNetworkIfUnused(): Promise<void> {
