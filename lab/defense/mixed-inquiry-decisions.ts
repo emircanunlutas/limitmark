@@ -119,7 +119,7 @@ async function run() {
           && refusals.some(entry => entry.target === "/admin" && entry.decision === "plane-route-refusal")
           && refusals.some(entry => entry.target === MUTATION_TARGET && entry.decision === "application-refusal"),
         round.phase + " did not reconcile both expected refusals");
-        check(refusals.some(entry => entry.overlapMs > 0), round.phase + " lacked overlapping relay requests");
+        check(refusals.length === 2 && refusals.every(entry => entry.overlapMs > 0), round.phase + " lacked relay overlap for both refusals");
         check(round.refusedRows !== null && Object.values(round.refusedRows).every(count => count === 0),
           round.phase + " persisted a refused fixture");
       } else {
