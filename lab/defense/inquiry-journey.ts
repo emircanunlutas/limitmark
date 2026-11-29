@@ -119,6 +119,8 @@ async function run() {
     assert.equal((await altered).status(), 403);
     await expect(submit).toBeEnabled();
     await inspect("altered-payload", first, 0);
+    // Restore the signed value so the refused alteration never reaches a later, re-signed submission.
+    await page.locator("#system").fill("Hazırlık ortamı");
     await authorize();
     relay.setPhase("database-failure");
     await guard.destructive(client, async tx => { await tx`REVOKE INSERT ON notification_outbox FROM lab_runtime`; });
@@ -157,6 +159,8 @@ async function run() {
     assert.equal((await conflict).status(), 400);
     await expect(submit).toBeEnabled();
     await expect(confirmation).toHaveCount(0);
+    // A rejected retry cannot resolve the earlier unconfirmed outcome, so the form keeps saying so.
+    await expect(page.getByRole("heading", { name: "Gönderim sonucu belirsiz." })).toBeVisible();
     await inspect("conflicting-retry", first, 1);
     await changed.fill(original);
     relay.setPhase("same-token-retry");
@@ -171,6 +175,16 @@ async function run() {
     await clickSubmit();
     await expect(confirmation).toBeVisible();
     await inspect("fresh-commit", fresh, 1);
+    // Global reads: no stray rows, and each committed inquiry carries the originally signed content.
+    const persisted = await client`SELECT i.submission_token AS token, i.system,
+      (SELECT count(*) FROM inquiry_events e WHERE e.inquiry_id = i.id AND e.event_type = 'inquiry_received')::int AS events,
+      (SELECT count(*) FROM notification_outbox o WHERE o.inquiry_id = i.id AND o.status = 'pending')::int AS jobs
+      FROM inquiries i ORDER BY i.created_at`;
+    const [totals] = await client`SELECT (SELECT count(*) FROM inquiries)::int AS inquiries,
+      (SELECT count(*) FROM inquiry_events)::int AS events, (SELECT count(*) FROM notification_outbox)::int AS jobs`;
+    assert.deepEqual({ ...totals }, { inquiries: 2, events: 2, jobs: 2 }, "global row totals");
+    assert.deepEqual(persisted.map(row => [row.token, row.system, row.events, row.jobs]),
+      [[first, "Hazırlık ortamı", 1, 1], [fresh, "Hazırlık ortamı", 1, 1]], "persisted content");
 
     await page.close();
     await relay.idle();
