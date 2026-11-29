@@ -2,9 +2,8 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
-import { errors } from "@playwright/test";
 import { protectedLineageComplete } from "../../defense/core/lineage";
-import { SYNTHETIC_SYSTEM, withInquiryLab, type InquiryCounts, type InquiryLab } from "./inquiry-lab";
+import { observeSubmission, SYNTHETIC_SYSTEM, withInquiryLab, type InquiryCounts, type InquiryLab } from "./inquiry-lab";
 
 const CYCLES = 3;
 const HOLD_MS = 350;
@@ -14,28 +13,6 @@ const UI_TIMEOUT_MS = 8000;
 const CONTROL_TARGET = "/admin";
 const EMPTY = { inquiries: 0, events: 0, jobs: 0 };
 const COMMITTED = { inquiries: 1, events: 1, jobs: 1 };
-
-async function observeSubmission({ page, submit }: InquiryLab) {
-  const started = performance.now();
-  await submit.click({ timeout: UI_TIMEOUT_MS });
-  try {
-    const result = await page.waitForFunction(() => {
-      for (const heading of document.querySelectorAll("[role=status] h2, [role=alert] h2")) {
-        if (!heading.getClientRects().length || getComputedStyle(heading).visibility !== "visible") continue;
-        switch (heading.textContent) {
-          case "Talebinizi aldık.": return "confirmed";
-          case "Gönderim sonucu belirsiz.": return "unconfirmed";
-          case "Talep gönderilemedi.": return "rejected";
-          case "Lütfen işaretli alanları kontrol edin.": return "validation-error";
-        }
-      }
-    }, undefined, { timeout: Math.max(1, UI_TIMEOUT_MS - (performance.now() - started)) });
-    return { outcome: await result.jsonValue(), observedMs: performance.now() - started };
-  } catch (error) {
-    if (!(error instanceof errors.TimeoutError)) throw error;
-    return { outcome: "timed-out", observedMs: performance.now() - started };
-  }
-}
 
 async function outboxWriterBlocked({ client }: InquiryLab, blocker: number) {
   const [row] = await client<{ blocked: boolean }[]>`SELECT EXISTS (
@@ -58,7 +35,7 @@ async function submitUnderLock(lab: InquiryLab, token: string) {
       await tx`LOCK TABLE notification_outbox IN SHARE MODE`;
       const [session] = await tx<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
       const started = performance.now();
-      const submission = observeSubmission(lab);
+      const submission = observeSubmission(lab, UI_TIMEOUT_MS);
       // The browser result is joined after this transaction releases the lock.
       void submission.catch(() => undefined);
       while (performance.now() - started < WAIT_FOR_BLOCK_MS) {
@@ -97,7 +74,7 @@ async function measure(lab: InquiryLab, cycle: number, condition: "baseline" | "
   await lab.waitForSubmitBudget();
   const { ui, pressure } = condition === "pressure"
     ? await submitUnderLock(lab, token)
-    : { ui: await observeSubmission(lab), pressure: null };
+    : { ui: await observeSubmission(lab, UI_TIMEOUT_MS), pressure: null };
   const rows = await lab.inspect(token);
   const [content] = await lab.client<{ matches: boolean }[]>`SELECT EXISTS (
     SELECT 1 FROM inquiries i
