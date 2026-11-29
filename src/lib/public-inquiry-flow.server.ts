@@ -2,7 +2,7 @@ import "server-only";
 
 import type { AdmissionClient } from "./admission-client.server";
 import type { CreateInquiryInput, CreateInquiryResult } from "./inquiry-repository";
-import { createPayloadFingerprint } from "./payload-fingerprint";
+import { persistPublicInquiry } from "./persist-public-inquiry";
 import { getFieldErrors, getRequestValues, readRequestFormData, requestSchema, type RequestState } from "./request-schema";
 import { readSubmissionToken } from "./submission-token";
 import { createTurnstileIdempotencyKey, readTurnstileToken, type TurnstileVerifier } from "./turnstile";
@@ -38,13 +38,5 @@ export async function executeVerifiedPublicInquiry(input: {
   const post = await input.admission.consumePost({ releaseId: input.ingress.releaseId, clientPseudonym: input.ingress.clientPseudonym,
     requestBinding: input.ingress.requestBinding, nonce: input.ingress.nonce, permit: pre.permit });
   if (post.decision !== "allowed") return { kind: "state", state: { errors: {}, values, submissionToken, message: unavailableMessage } };
-  try {
-    const stored = await input.repository.create({ request: parsed.data, submissionToken, payloadFingerprint: createPayloadFingerprint(parsed.data) });
-    if (stored.status === "conflict") return { kind: "state", state: { errors: {}, values, submissionToken, message: "Talebiniz iletilemedi. Lütfen sayfayı yenileyip bilgilerinizi yeniden gönderin." } };
-    if (stored.status === "created" || stored.status === "idempotent") return { kind: "persisted" };
-  } catch {
-    // The database may have committed before the connection was interrupted.
-    return { kind: "unconfirmed" };
-  }
-  return { kind: "unconfirmed" };
+  return persistPublicInquiry(input.repository, parsed.data, submissionToken, values);
 }

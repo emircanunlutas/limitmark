@@ -8,6 +8,7 @@
  * accounting); events already delivered survive and events not yet delivered are lost AND detected. There is no restart and no fallback.
  * Stopping is graceful first (`stop`, then a bounded wait); a kill is only the bounded last resort.
  */
+import type { InquiryLabConfig } from "./protected-inquiry";
 import { fork, type ChildProcess } from "node:child_process";
 import path from "node:path";
 import type { AppEvent, BoundaryEvent, EventFrame } from "../../defense/core/ledger";
@@ -134,7 +135,7 @@ export class FieldAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMess
 }
 
 export class NextAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMessage, never> {
-  static start(collector: Collector, init: Omit<AppInit, "type">): Promise<NextAppProcess> {
+  static start(collector: Collector, init: Omit<AppInit, "type">, inquiry?: InquiryLabConfig): Promise<NextAppProcess> {
     const hooks: Hooks<EventFrame<AppEvent>, AppFinMessage, never> = {
       frame: (frame) => collector.ingestAppFrame(frame),
       fin: (fin) => collector.appFinished({ drained: fin.drained, channel: fin.channel, stats: fin.stats }),
@@ -142,7 +143,7 @@ export class NextAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMessa
       tick: () => undefined,
     };
     return FieldChild.spawn<EventFrame<AppEvent>, AppFinMessage, never, NextAppProcess>(
-      NEXT_APP_ENTRY, { type: "init", ...init } satisfies AppInit, "protected Next app", hooks,
+      NEXT_APP_ENTRY, { type: "init", ...init, inquiry }, "protected Next app", hooks,
       (child, port, spawnedAtMs) => new NextAppProcess(child, port, spawnedAtMs, hooks, "protected Next app"),
       20_000, { NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1", SystemRoot: process.env.SystemRoot },
     );
