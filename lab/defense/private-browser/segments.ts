@@ -364,7 +364,7 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
     }
     this.arm(segment);
     this.open = segment;
-    const resumed = this.suspension !== null;
+    const resumed = this.suspension !== null && this.suspension !== "starting";
     this.suspension = null;
     this.totals.opened++;
     this.options.log?.({ event: "segment-opened", seq, segment: name, runId: segment.runId, ...(resumed && { admissionResumed: true }) });

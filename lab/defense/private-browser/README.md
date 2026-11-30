@@ -8,7 +8,7 @@ Browser → local SSH forward → HTTPS ingress on host loopback
        └── acknowledged defensive streams → collector journal
 ```
 
-The ingress accepts bodyless GETs for its exact loopback authority, constructs its own upstream metadata, and forwards to one fixed local Plane. The Plane keeps ownership of route admission. The exact assets of the current build are used at both ends of the chain. The deployment starts the built Next app with intake closed. Any non-GET, framing header or upgrade is refused at ingress. Each run has a five-minute window, bounded concurrent requests, and a 512-record collector cap.
+The ingress accepts bodyless GETs for its exact loopback authority, constructs its own upstream metadata, and forwards to one fixed local Plane. The Plane keeps ownership of route admission. The exact assets of the current build are used at both ends of the chain. The deployment starts the built Next app with intake closed. Any non-GET, framing header or upgrade is refused at ingress. Each run has a five-minute window, bounded concurrent requests, and a 512-record collector cap. When no collector record can be reserved, the ingress answers an empty 503 before the Plane and counts it as an `evidenceRefusals` edge refusal, separately from `busyRefusals` (closing, in-flight or connection limits). For continuous operation, see [Run continuously with segmented evidence](#run-continuously-with-segmented-evidence).
 
 ## Start and connect
 
@@ -90,3 +90,68 @@ python3 lab/defense/private-browser/deposit.py send /private/run custodian-alias
 ```
 
 The receiver reads the summary once as strict UTF-8 JSON, refusing duplicate keys, non-finite numbers and non-integer counts, and checks the journal length, line count and digest against it. It atomically links the completed bundle under the canonical run UUID, syncs the directory and returns the bundle digest over the authenticated session. Repeat the command after an uncertain delivery. Identical bytes get the same receipt. A different bundle for an occupied UUID fails. Each bundle starts with a four-byte big-endian summary length followed by the original summary and journal bytes. Store browser observations separately for reconciliation. The custodian trusts the sender's claims about events and completion. Store administrators retain write access. Set retention and storage quotas appropriate to the deployment.
+
+## Run continuously with segmented evidence
+
+`run.ts` stays the finite verification run: one process lifetime, one journal, one exhaustive summary. An operational wrapper that restarts it every five minutes has an availability gap, new keys and cold processes at every rotation, and it refuses every request after the 512th record of a window. `continuous.ts` starts the same ingress, Plane, Boundary and guarded app (`chain.ts`, shared with `run.ts`) once and keeps them running. It records evidence in consecutive segments instead.
+
+```sh
+# App container, as above
+python3 lab/defense/private-browser/app-slot.py serve /slot
+# Supervisor container; EVIDENCE_ROOT is an existing directory owned by the service UID, kept across restarts
+node --import tsx lab/defense/private-browser/continuous.ts 18443 /tls /evidence /slot
+```
+
+### Evidence segments
+
+Each segment is an ordinary `private-browser-v1` directory under `EVIDENCE_ROOT/segments/<UTC open time>-<runtime>-<sequence>/` with `journal.jsonl` and, once sealed, `summary.json`. It has its own `runId`, so receipts (`<segment runId>.<rid>`), `verify.ts` and the custodian (`deposit.py`) work unchanged. The summary adds `continuous`: the runtime's `runId`, the segment sequence, the previous segment's `runId`, the open, admission-close and seal times, the checkpoint attempts, the verifiers' clock-step readings and the segment limits. Missing links in that chain show where a segment was not deposited.
+
+- **Admission.** Every request the ingress forwards has exactly one record, in the segment that was open when it arrived. Without an open segment the ingress refuses with an empty 503 (`evidenceRefusals`) before the Plane. No request is forwarded unrecorded.
+- **Closing admission.** A segment closes after `--segment-seconds` (300; a segment that recorded nothing stays open), when the next request would exceed `--segment-records` (1024) or the 6 MiB soft journal size (8 MiB is the collector's hard cap), when the evidence store reaches its bound, or at shutdown. A new segment opens at once. If two closed segments are still waiting to be sealed, the runtime refuses requests until one is sealed (`segment-backpressure`).
+- **Sealing.** Segments are sealed one at a time. The runtime waits for the segment's requests to complete (at most 10 s, more than the ingress's 8 s deadline). It then asks every process for a FIN: each drains its event channel and reports its counters, and keeps serving. A stream that reports it could not drain is asked again, up to three attempts. Every record's lifecycle is validated as in the finite run. The summary is written atomically.
+- **Stream integrity.** The streams outlive segments, so the runtime checks them. A sequence gap, a reported drop or a process exit is recorded in every segment live at that moment. The same applies to a checkpoint whose counters disagree with what was received, because the lost event cannot be placed more precisely. An anomaly that occurs while no segment is live goes to the next segment. An event for a request of the segment sealed last is a late event in the live segment.
+- **Completeness.** `complete` is true only when the segment was not ended by a process exit, every checkpoint drained, no state mutation was counted, the segment recorded at least one request, and it has zero anomalies. A segment can also be incomplete (anomalies or a failed checkpoint), empty (no request and no anomaly, only at shutdown or a storage suspension), unfinalized (still being written), or abandoned (no summary from a runtime that is gone, for example after SIGKILL).
+
+### Resource boundaries and failure behaviour
+
+| Boundary | Default | Option | At the boundary |
+|---|---|---|---|
+| Segment admission time | 300 s | `--segment-seconds` (10–3600) | next segment opens |
+| Records per segment | 1024 | `--segment-records` (16–4096) | next segment opens |
+| Journal per segment | 6 MiB soft, 8 MiB hard | — | next segment opens; hard cap overflow makes it incomplete |
+| Closed segments awaiting seal | 2 | — | requests refused (`segment-backpressure`) |
+| Evidence store bytes (all `segments/`) | 1015 MiB | `--store-mib` | admission suspended (`evidence-storage`) |
+| Evidence store segments | 4032 | `--store-segments` | admission suspended |
+| Free space on the store filesystem | 5120 MiB | `--min-free-mib` | admission suspended |
+| Ingress concurrency | 16 in flight, 32 connections, 16 requests per connection | — | `busyRefusals` (503 or dropped connection) |
+
+The store is checked every 5 s. While admission is suspended, the processes keep running, the refusals are counted, and admission resumes on its own once every bound is met again. The runtime never deletes evidence. If a defensive process exits, or a summary cannot be written, the runtime stops: it closes the ingress, seals what it has as `service-exited` (never complete) and exits 1, so the supervisor starts a fresh runtime with new keys and a new runtime id. There is no in-process restart of a defensive process. SIGTERM or SIGINT seals every segment as `operator` and exits 0. A usage error exits 64; a runtime that cannot start exits 70.
+
+The hop keys and replay fences live for the whole runtime instead of one five-minute window. Proof lifetimes, replay retention and L2 epochs are unchanged and bounded by time, not by uptime.
+
+### Live status
+
+`EVIDENCE_ROOT/status.json` (schema `private-browser-continuous-status-v1`) is rewritten every 5 s and at every segment event. It reports the runtime identity and state, the admission state and suspension reason, the cumulative ingress counts (`admitted`, `httpRefusals`, `busyRefusals`, `evidenceRefusals`, `tlsErrors`, `inFlight`), the open and closed segments, the last sealed segment, segment totals by outcome, refusal totals by cause (`suspended`, `backpressure`, `ledger`), stream counters, and store usage, verdict and limits. It is an operational view, not evidence. Only sealed summaries and their journals are evidence.
+
+### Custody and local retention
+
+`retention.py` runs as root on the collector host, outside the runtime container:
+
+```sh
+python3 -I lab/defense/private-browser/retention.py /var/lib/EVIDENCE_ROOT --inventory /var/lib/metrics/inventory.json \
+    --deposit custodian-alias --account sender-user
+```
+
+One pass classifies every segment and deposits complete ones, oldest first, through `deposit.py send` as the sender account. The custodian's receipt is kept as `custody.json` only if it matches the local bundle. When `segments/` exceeds 768 MiB or 3072 directories, the pass deletes the oldest deposited segments down to 512 MiB and 2048, but only those whose receipt still matches the local bytes. It appends each one's identity and receipt digest to `custody-index.jsonl` (fsynced) before deleting it. Undeposited, incomplete, empty, unfinalized, abandoned and mismatched segments are never deleted. They count against the runtime's store bound, so persistent custody failure ends in refused requests rather than lost evidence. The inventory JSON is for the host sampler.
+
+### Reproduce the continuous container integration
+
+`tests/private-continuous.sh` runs the same container topology as `tests/private-app-slot.sh` with 15-second segments. `continuity` reads `/` and `/admin` across several segment boundaries, then stops with SIGTERM. It requires the same app container throughout, every segment sealed complete and chained, and every receipt reconciled by `verify.ts`. `app-loss` kills the app and requires an incomplete `service-exited` segment and exit status 1. `storage` starts one segment below the store's segment bound, requires evidence refusals once it is reached, and requires admission to resume after directories are removed.
+
+```sh
+for mode in continuity app-loss storage; do
+    bash tests/private-continuous.sh "lm-app-slot:$sha" "../continuous-$mode" "$mode"
+done
+```
+
+Segment evidence is engineering evidence of what this deployment recorded. It is not a capacity measurement, and the ingress limits above are not product capacity.
