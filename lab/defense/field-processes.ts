@@ -9,7 +9,7 @@
  * Stopping is graceful first (`stop`, then a bounded wait); a kill is only the bounded last resort.
  */
 import type { InquiryLabConfig } from "./protected-inquiry";
-import { fork, type ChildProcess } from "node:child_process";
+import { fork, type ChildProcess, type ForkOptions } from "node:child_process";
 import path from "node:path";
 import type { AppEvent, BoundaryEvent, EventFrame } from "../../defense/core/ledger";
 import type { BoundaryFieldInit, BoundaryTick } from "../../defense/boundary/field-protocol";
@@ -42,24 +42,30 @@ class FieldChild<Frame extends EventFrame<BoundaryEvent> | EventFrame<AppEvent>,
   }
 
   static spawn<Frame extends EventFrame<BoundaryEvent> | EventFrame<AppEvent>, Fin, Tick, Self>(
-    entry: string, init: object, name: string, hooks: Hooks<Frame, Fin, Tick>, make: (child: ChildProcess, port: number, spawnedAtMs: number) => Self, timeoutMs: number, env?: NodeJS.ProcessEnv,
+    entry: string, init: object, name: string, hooks: Hooks<Frame, Fin, Tick>, make: (child: ChildProcess, port: number, spawnedAtMs: number) => Self, timeoutMs: number, launch?: Pick<ForkOptions, "env" | "execPath" | "execArgv">,
   ): Promise<Self> {
     const spawnedAtMs = Date.now();
-    const child = fork(entry, [], { execArgv: process.execArgv, cwd: REPOSITORY_ROOT, stdio: ["ignore", "ignore", "ignore", "ipc"], serialization: "json", env });
+    const child = fork(entry, [], {
+      cwd: REPOSITORY_ROOT, execArgv: process.execArgv, ...launch,
+      stdio: ["ignore", "ignore", launch?.execPath ? "inherit" : "ignore", "ipc"], serialization: "json",
+    });
     return new Promise<Self>((resolve, reject) => {
       let instance: Self | null = null;
       const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error(`the ${name} did not become ready`)); }, timeoutMs);
+      const startupError = (error: Error) => { clearTimeout(timer); reject(error); };
       const early = (raw: unknown) => {
         const message = raw as { type: string; port?: number };
         if (message.type === "ready" && typeof message.port === "number") {
           clearTimeout(timer);
           child.off("message", early);
+          child.off("error", startupError);
           instance = make(child, message.port, spawnedAtMs);
           resolve(instance);
         }
       };
       child.on("message", early);
       child.once("exit", () => { if (instance === null) { clearTimeout(timer); reject(new Error(`the ${name} exited before it was ready`)); } });
+      child.once("error", startupError);
       child.send(init);
     });
   }
@@ -135,7 +141,8 @@ export class FieldAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMess
 }
 
 export class NextAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMessage, never> {
-  static start(collector: Collector, init: Omit<AppInit, "type">, inquiry?: InquiryLabConfig): Promise<NextAppProcess> {
+  static start(collector: Collector, init: Omit<AppInit, "type">, inquiry?: InquiryLabConfig, appSlot?: string): Promise<NextAppProcess> {
+    if (appSlot && inquiry) throw new Error("Isolated app placement supports the private read deployment");
     const hooks: Hooks<EventFrame<AppEvent>, AppFinMessage, never> = {
       frame: (frame) => collector.ingestAppFrame(frame),
       fin: (fin) => collector.appFinished({ drained: fin.drained, channel: fin.channel, stats: fin.stats }),
@@ -145,7 +152,13 @@ export class NextAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMessa
     return FieldChild.spawn<EventFrame<AppEvent>, AppFinMessage, never, NextAppProcess>(
       NEXT_APP_ENTRY, { type: "init", ...init, inquiry }, "protected Next app", hooks,
       (child, port, spawnedAtMs) => new NextAppProcess(child, port, spawnedAtMs, hooks, "protected Next app"),
-      20_000, { NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1", SystemRoot: process.env.SystemRoot },
+      20_000, {
+        env: { NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1", SystemRoot: process.env.SystemRoot, LIMITMARK_APP_SLOT: appSlot },
+        ...(appSlot && {
+          execPath: "/usr/bin/python3",
+          execArgv: [path.join(REPOSITORY_ROOT, "lab/defense/private-browser/app-slot.py")],
+        }),
+      },
     );
   }
 }

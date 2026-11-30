@@ -130,10 +130,12 @@ async function start(init: AppInit & { inquiry?: InquiryLabConfig }, send: (mess
     await render(req, res);
   }
 
-  server.listen(0, "127.0.0.1");
+  const appSocket = process.env.LIMITMARK_APP_SOCKET;
+  if (appSocket) server.listen(appSocket);
+  else server.listen(0, "127.0.0.1");
   await once(server, "listening");
   return {
-    port: (server.address() as AddressInfo).port,
+    port: appSocket ? 0 : (server.address() as AddressInfo).port,
     acknowledge: (received: number) => channel.acknowledge(received),
     async finish() {
       const drained = await channel.drain(3_000);
