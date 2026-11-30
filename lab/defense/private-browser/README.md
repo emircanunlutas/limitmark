@@ -72,3 +72,21 @@ done
 ```
 
 The checks use a fresh directory for each result and remove their containers and run volumes on exit. The read test saves the client observations, reconciled decisions, journal, summary and isolation observations. The app-loss test kills the app container after two responses and checks that the run is incomplete. The shared-net test intentionally places both processes in one network namespace and requires startup rejection before ingress is ready. This topology shares a kernel and a trusted Docker operator. Deployment across independent machines requires another transport.
+
+## Deposit a finalized run on a second Linux machine
+
+The collector host can send a completed summary and journal to a private evidence custodian using OpenSSH and Python 3. Provision a dedicated receiver account and a mode-0700 store on a local filesystem with hard-link and directory-fsync support. Install the receiver script outside the store. Pin the receiver host key from a trusted management channel. Give the sender a dedicated SSH identity and configure its host alias with IdentitiesOnly and the pinned known-hosts file.
+
+Scope the account's authorized key to the sender's private address and this forced command (substitute deployment paths and the public key).
+
+```text
+from="SENDER_PRIVATE_IP",restrict,command="/usr/bin/python3 /opt/limitmark/deposit.py receive /private/store" ssh-ed25519 PUBLIC_KEY
+```
+
+On the collector, run the following after the normal private-browser runner finalizes.
+
+```sh
+python3 lab/defense/private-browser/deposit.py send /private/run custodian-alias
+```
+
+The receiver checks the journal length, line count and digest against the summary. It atomically links the completed bundle under the canonical run UUID, syncs the directory and returns the bundle digest over the authenticated session. Repeat the command after an uncertain delivery. Identical bytes get the same receipt. A different bundle for an occupied UUID fails. Each bundle starts with a four-byte big-endian summary length followed by the original summary and journal bytes. Store browser observations separately for reconciliation. The custodian trusts the sender's claims about events and completion. Store administrators retain write access. Set retention and storage quotas appropriate to the deployment.
