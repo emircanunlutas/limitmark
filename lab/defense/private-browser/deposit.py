@@ -22,16 +22,38 @@ def bounded(stream, limit):
     return data
 
 
+def unique_object(pairs):
+    keys = [key for key, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("duplicate summary key")
+    return dict(pairs)
+
+
+def no_constant(name):
+    raise ValueError("non-finite summary number")
+
+
+def count(value):
+    return type(value) is int and value > 0
+
+
 def inspect(packet):
+    if len(packet) < 4:
+        raise ValueError("truncated bundle")
     size, = struct.unpack(">I", packet[:4])
     if size > SUMMARY_LIMIT:
         raise ValueError("oversized summary")
-    summary = json.loads(packet[4:4 + size])
+    # One strict reading: UTF-8 only, no duplicate keys, no NaN or Infinity, integer counts.
+    summary = json.loads(packet[4:4 + size].decode("utf-8"), object_pairs_hook=unique_object,
+                         parse_constant=no_constant)
     journal = packet[4 + size:]
+    if type(summary) is not dict or type(summary.get("journal")) is not dict:
+        raise ValueError("invalid summary")
     run = str(uuid.UUID(summary["runId"]))
     metadata = summary["journal"]
     if (summary["schema"] != "private-browser-v1" or run != summary["runId"]
             or summary["complete"] is not True or metadata["overflow"] is not False
+            or not count(metadata["bytes"]) or not count(metadata["lines"])
             or not journal.endswith(b"\n") or len(journal) > JOURNAL_LIMIT
             or len(journal) != metadata["bytes"] or journal.count(b"\n") != metadata["lines"]
             or hashlib.sha256(journal).hexdigest() != metadata["sha256"]):
@@ -51,7 +73,7 @@ def receive(directory):
             os.link(staged.name, target)
         except FileExistsError:
             with target.open("rb") as existing:
-                if bounded(existing, len(packet)) != packet:
+                if existing.read(len(packet) + 1) != packet:
                     raise ValueError("run ID already has different evidence")
         fd = os.open(directory, os.O_DIRECTORY)
         try:

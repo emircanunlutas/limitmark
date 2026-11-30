@@ -80,7 +80,7 @@ The collector host can send a completed summary and journal to a private evidenc
 Scope the account's authorized key to the sender's private address and this forced command (substitute deployment paths and the public key).
 
 ```text
-from="SENDER_PRIVATE_IP",restrict,command="/usr/bin/python3 /opt/limitmark/deposit.py receive /private/store" ssh-ed25519 PUBLIC_KEY
+from="SENDER_PRIVATE_IP",restrict,command="/usr/bin/python3 -I /opt/limitmark/deposit.py receive /private/store" ssh-ed25519 PUBLIC_KEY
 ```
 
 On the collector, run the following after the normal private-browser runner finalizes.
@@ -89,4 +89,4 @@ On the collector, run the following after the normal private-browser runner fina
 python3 lab/defense/private-browser/deposit.py send /private/run custodian-alias
 ```
 
-The receiver checks the journal length, line count and digest against the summary. It atomically links the completed bundle under the canonical run UUID, syncs the directory and returns the bundle digest over the authenticated session. Repeat the command after an uncertain delivery. Identical bytes get the same receipt. A different bundle for an occupied UUID fails. Each bundle starts with a four-byte big-endian summary length followed by the original summary and journal bytes. Store browser observations separately for reconciliation. The custodian trusts the sender's claims about events and completion. Store administrators retain write access. Set retention and storage quotas appropriate to the deployment.
+The receiver reads the summary once as strict UTF-8 JSON, refusing duplicate keys, non-finite numbers and non-integer counts, and checks the journal length, line count and digest against it. It atomically links the completed bundle under the canonical run UUID, syncs the directory and returns the bundle digest over the authenticated session. Repeat the command after an uncertain delivery. Identical bytes get the same receipt. A different bundle for an occupied UUID fails. Each bundle starts with a four-byte big-endian summary length followed by the original summary and journal bytes. Store browser observations separately for reconciliation. The custodian trusts the sender's claims about events and completion. Store administrators retain write access. Set retention and storage quotas appropriate to the deployment.
