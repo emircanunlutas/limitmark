@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type { ChannelStats, PlaneEvent, PlaneEventKind } from "../defense/core/ledger";
-import type { RequestMeta } from "../lab/defense/collector";
+import { Collector, type RequestMeta } from "../lab/defense/collector";
 import type { IngressCounts } from "../lab/defense/private-browser/ingress";
 import { reconcilePrivateBrowser } from "../lab/defense/private-browser/reconcile";
 import { DEFAULT_SEGMENT_LIMITS, SegmentRouter, type SegmentLimits, type StoreVerdict } from "../lab/defense/private-browser/segments";
@@ -20,7 +20,10 @@ type Summary = {
 };
 
 /** One fake runtime: the router plus three child streams whose sequence numbers and FIN counters behave like BoundedEventChannel's. */
-function harness(options: { limits?: Partial<SegmentLimits>; store?: StoreVerdict; answer?: boolean; mutations?: () => number } = {}) {
+function harness(options: {
+  limits?: Partial<SegmentLimits>; store?: StoreVerdict; answer?: boolean; mutations?: () => number;
+  checkpoint?: (context: { router: SegmentRouter; call: number; channel: (count: number) => ChannelStats; sent: { plane: number; boundary: number; app: number } }) => void;
+} = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "lm-continuous-"));
   let verdict: StoreVerdict = options.store ?? { ok: true };
   const edge: IngressCounts = { tlsErrors: 0, httpRefusals: 0, busyRefusals: 0, evidenceRefusals: 0, admitted: 0 };
@@ -28,15 +31,18 @@ function harness(options: { limits?: Partial<SegmentLimits>; store?: StoreVerdic
   const failures: string[] = [];
   let release: (() => void) | null = null;
   let hold = false;
+  let checkpoints = 0;
   const channel = (count: number): ChannelStats => ({ emitted: count, dropped: 0, sent: count, received: count, queued: 0, unacknowledged: 0, queueHighWater: 1, lastSeq: count });
-  const router = new SegmentRouter({
+  const router: SegmentRouter = new SegmentRouter({
     root, gitSha: SHA, runtimeId: "6924111b-0e3f-42da-b5c1-0ffbbb517462",
     limits: { ...DEFAULT_SEGMENT_LIMITS, settleMs: 500, checkpointMs: 50, ...options.limits },
     store: () => verdict,
     edge: () => ({ ...edge }),
     onFailure: detail => failures.push(detail),
-    checkpoint: async () => {
+    checkpoint: async (): Promise<void> => {
+      checkpoints++;
       if (hold) await new Promise<void>(resolve => { release = resolve; });
+      if (options.checkpoint) return options.checkpoint({ router, call: checkpoints, channel, sent });
       if (options.answer === false) return;
       router.planeFinished({ drained: true, channel: channel(sent.plane), advisory: {} as never });
       router.boundaryFinished({ drained: true, channel: channel(sent.boundary), stats: { clockStepMs: 0 } as never });
@@ -47,6 +53,7 @@ function harness(options: { limits?: Partial<SegmentLimits>; store?: StoreVerdic
   let nonces = 0;
   return {
     root, router, edge, failures, sent,
+    get checkpoints() { return checkpoints; },
     setStore(next: StoreVerdict) { verdict = next; router.storeChanged(); },
     holdCheckpoints() { hold = true; },
     releaseCheckpoint() { hold = false; release?.(); },
@@ -234,4 +241,141 @@ test("the store bound counts every segment directory and the free space", async 
     assert.deepEqual(storeVerdict(usage, { ...limits, maxSegments: 2 }), { ok: false, reason: "store-segments" });
     assert.deepEqual(storeVerdict(usage, { ...limits, minFreeBytes: usage.freeBytes + 1 }), { ok: false, reason: "filesystem-free" });
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a missing checkpoint stops admission and no later segment can reuse its delayed FIN", async () => {
+  const h = harness({ answer: false, limits: { maxRecords: 1 } });
+  try {
+    h.holdCheckpoints();
+    h.router.start();
+    h.refused();
+    h.refused();
+    assert.equal(h.refused().receipt, null); // two closed segments, the first checkpoint held
+    h.releaseCheckpoint();
+    while (h.failures.length === 0) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(h.router.status().admission, "refusing");
+    assert.equal(h.refused().receipt, null);
+    // A reply to that timed-out checkpoint must never become a checkpoint for the next segment.
+    h.router.planeFinished({ drained: true, channel: {} as never, advisory: {} as never });
+    await h.router.shutdown("operator");
+    assert.equal(h.checkpoints, 1);
+    assert.equal(h.failures.length, 1);
+    assert.equal(h.summaries().length, 2);
+    for (const summary of h.summaries()) {
+      assert.equal(summary.complete, false);
+      assert.equal(summary.reason, "service-exited");
+      assert.equal(summary.drained, false);
+      assert.ok(summary.anomalyCodes.includes("plane_not_finalized"));
+    }
+  } finally { h.cleanup(); }
+});
+
+test("checkpoint counter loss and exhausted drain retries make all closed and open evidence incomplete", async () => {
+  for (const fault of ["counters", "undrained"] as const) {
+    const h = harness({
+      limits: { maxRecords: 1, checkpointAttempts: 2 },
+      checkpoint: ({ router, channel, sent }) => {
+        router.planeFinished({ drained: fault !== "undrained", channel: { ...channel(sent.plane), ...(fault === "counters" ? { emitted: sent.plane + 1 } : {}) }, advisory: {} as never });
+        router.boundaryFinished({ drained: true, channel: channel(sent.boundary), stats: { clockStepMs: 0 } as never });
+        router.appFinished({ drained: true, channel: channel(sent.app), stats: { counters: { stateMutations: 0 }, guard: { clockStepMs: 0 } } as never });
+      },
+    });
+    try {
+      h.holdCheckpoints();
+      h.router.start();
+      h.refused();
+      h.refused(); // segment 1 closed, segment 2 open
+      h.releaseCheckpoint();
+      while (h.failures.length === 0) await new Promise(resolve => setTimeout(resolve, 5));
+      assert.equal(h.refused().receipt, null);
+      await h.router.shutdown("operator");
+      assert.equal(h.checkpoints, fault === "undrained" ? 2 : 1);
+      assert.equal(h.summaries().length, 2);
+      for (const summary of h.summaries()) {
+        assert.equal(summary.complete, false, fault);
+        assert.equal(summary.reason, "service-exited", fault);
+        assert.ok(summary.anomalyCodes.includes("event_channel_loss"), fault);
+      }
+    } finally { h.cleanup(); }
+  }
+});
+
+test("an anomaly arriving during the final journal flush is included in the sealed summary", async () => {
+  const h = harness();
+  const original = Collector.prototype.closeJournal;
+  let inject = true;
+  try {
+    h.router.start();
+    const { nonce } = h.refused();
+    Collector.prototype.closeJournal = async function () {
+      const journal = await original.call(this);
+      if (inject) {
+        inject = false;
+        h.planeFrame([h.plane(nonce, "INGRESS_RESPONDED", { status: 404 })]);
+      }
+      return journal;
+    };
+    await h.router.shutdown("operator");
+    const [only] = h.summaries();
+    assert.equal(only.complete, false);
+    assert.ok(only.anomalyCodes.includes("late_event_after_finalization"));
+  } finally { Collector.prototype.closeJournal = original; h.cleanup(); }
+});
+
+test("an answered undrained checkpoint can retry before its streams become terminal", async () => {
+  const h = harness({
+    checkpoint: ({ router, call, channel, sent }) => {
+      router.planeFinished({ drained: call > 1, channel: channel(sent.plane), advisory: {} as never });
+      router.boundaryFinished({ drained: true, channel: channel(sent.boundary), stats: { clockStepMs: 0 } as never });
+      router.appFinished({ drained: true, channel: channel(sent.app), stats: { counters: { stateMutations: 0 }, guard: { clockStepMs: 0 } } as never });
+    },
+  });
+  try {
+    h.router.start();
+    h.refused();
+    await h.router.shutdown("operator");
+    assert.equal(h.checkpoints, 2);
+    assert.equal(h.failures.length, 0);
+    assert.equal(h.summaries()[0].complete, true);
+  } finally { h.cleanup(); }
+});
+
+test("a seal write failure immediately closes admission and does not start another checkpoint", async () => {
+  const h = harness({ limits: { maxRecords: 1 } });
+  const original = Collector.prototype.closeJournal;
+  let fail = true;
+  try {
+    h.holdCheckpoints();
+    h.router.start();
+    h.refused();
+    h.refused();
+    Collector.prototype.closeJournal = async function () {
+      const journal = await original.call(this);
+      if (fail) { fail = false; throw new Error("fixture write failure"); }
+      return journal;
+    };
+    h.releaseCheckpoint();
+    while (h.failures.length === 0) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(h.refused().receipt, null);
+    await h.router.shutdown("operator");
+    assert.equal(h.checkpoints, 1);
+    assert.equal(h.router.totals.sealFailures, 1);
+    assert.equal(h.summaries().length, 1); // failed first segment remains unfinalized
+    assert.equal(h.summaries()[0].reason, "service-exited");
+    assert.equal(h.summaries()[0].complete, false);
+  } finally { Collector.prototype.closeJournal = original; h.cleanup(); }
+});
+
+test("a non-null nonce without a live owner cannot be downgraded to an anonymous app refusal", async () => {
+  const h = harness();
+  try {
+    h.router.start();
+    h.refused();
+    h.router.ingestAppFrame({ type: "events", events: [{ nonce: "oldnonce00000000000000", kind: "APP_REFUSED", seq: 1, t: 0, reason: "ob.expired" }], dropped: 0 });
+    h.sent.app = 1;
+    await h.router.shutdown("operator");
+    const [only] = h.summaries();
+    assert.equal(only.complete, false);
+    assert.ok(only.anomalyCodes.includes("unknown_nonce"));
+  } finally { h.cleanup(); }
 });

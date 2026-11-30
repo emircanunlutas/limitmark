@@ -5,11 +5,12 @@
 #   app-loss    kills the app container; the runtime exits 1 with an incomplete service-exited segment
 #   storage     starts one directory below the store's segment bound; reads are refused (evidence 503, no receipt) once
 #               it is reached and admitted again after directories are removed
+#   seal-failure  blocks the final summary rename staging at operator stop; evidence remains unfinalized and exit is failure
 set -euo pipefail
 image=${1:?local candidate image}
 output=${2:?new evidence directory}
 mode=${3:-continuity}
-[[ "$mode" == continuity || "$mode" == app-loss || "$mode" == storage ]]
+[[ "$mode" == continuity || "$mode" == app-loss || "$mode" == storage || "$mode" == seal-failure ]]
 umask 077
 mkdir "$output"
 output=$(cd "$output" && pwd)
@@ -103,6 +104,31 @@ while time.time() < end:
     time.sleep(0.5)
 print(json.dumps(rows))' "$1"
 }
+
+if [[ "$mode" == seal-failure ]]; then
+    read_for 3 > "$output/client.json"
+    # A tiny, isolated write-error fixture; no exhaustion of the host filesystem and no change to historical evidence.
+    docker exec "$edge" node -e '
+const fs = require("fs");
+const status = JSON.parse(fs.readFileSync("/out/status.json"));
+fs.writeFileSync("/out/segments/" + status.evidence.open.name + "/summary.json.partial", "acceptance write-error fixture", { flag: "wx" });'
+    docker kill --signal TERM "$edge" >/dev/null
+    code=$(timeout 60 docker wait "$edge")
+    docker cp "$edge:/out/." "$output/evidence/"
+    [[ "$code" == 1 ]]
+    node -e '
+const fs = require("fs"), path = require("path"), assert = require("assert");
+const out = process.argv[1];
+const status = JSON.parse(fs.readFileSync(path.join(out, "evidence", "status.json")));
+assert.equal(status.state, "stopped");
+assert.equal(status.stopReason, "service-exited");
+assert.equal(status.evidence.totals.sealFailures, 1);
+assert.equal(status.evidence.totals.complete, 0);
+const dir = path.join(out, "evidence", "segments");
+assert.ok(fs.readdirSync(dir).every(name => !fs.existsSync(path.join(dir, name, "summary.json"))));
+console.log(JSON.stringify({ exit: 1, stopReason: status.stopReason, sealFailures: status.evidence.totals.sealFailures, unfinalizedPreserved: true }));' "$output" > "$output/result.json"
+    exit 0
+fi
 
 if [[ "$mode" == app-loss ]]; then
     read_for 3 > "$output/client.json"

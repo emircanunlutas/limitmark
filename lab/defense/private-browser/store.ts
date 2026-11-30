@@ -20,13 +20,16 @@ export async function scanStore(root: string): Promise<StoreUsage> {
     let files: string[];
     try {
       files = await readdir(path.join(segmentsDir, entry.name));
-    } catch {
-      continue;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
     }
     for (const file of files) {
       try {
         bytes += (await lstat(path.join(segmentsDir, entry.name, file))).size;
-      } catch { /* removed meanwhile */ }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
     }
   }
   const fs = await statfs(root);

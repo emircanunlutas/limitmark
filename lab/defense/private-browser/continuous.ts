@@ -77,7 +77,11 @@ async function main(port: number, tlsDir: string, root: string, appSlot: string 
   let stopReason: "operator" | "service-exited" | null = null;
   let stop: (reason: "operator" | "service-exited") => void = () => undefined;
   const stopped = new Promise<"operator" | "service-exited">(resolve => {
-    stop = reason => { stopReason ??= reason; resolve(stopReason); };
+    stop = reason => {
+      // A failure during an operator-initiated seal still requires a failed exit and supervisor recovery.
+      if (stopReason === null || reason === "service-exited") stopReason = reason;
+      resolve(stopReason);
+    };
   });
   const onSignal = () => stop("operator");
   process.on("SIGINT", onSignal);
@@ -166,8 +170,8 @@ async function main(port: number, tlsDir: string, root: string, appSlot: string 
   writeStatus();
   process.off("SIGINT", onSignal);
   process.off("SIGTERM", onSignal);
-  log({ event: "runtime-stopped", reason, totals: router.totals });
-  return reason === "operator" ? 0 : 1;
+  log({ event: "runtime-stopped", reason: stopReason, totals: router.totals });
+  return stopReason === "operator" ? 0 : 1;
 }
 
 const positional = process.argv.slice(2).filter(argument => !argument.startsWith("--"));

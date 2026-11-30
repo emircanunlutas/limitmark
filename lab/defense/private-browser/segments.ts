@@ -126,6 +126,9 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
   private previousRunId: string | null = null;
   private suspension: Suspension | null = "starting";
   private stopping = false;
+  /** A lost checkpoint cannot safely be followed by another uncorrelated FIN on the same child IPC streams. */
+  private terminalFailure: string | null = null;
+  private checkpointActive = false;
   private sealing: Promise<void> | null = null;
   private mutationsSeen = 0;
   private readonly pending: { code: AnomalyCode; detail: string }[] = [];
@@ -272,7 +275,13 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
         this.late(event.kind, event.nonce);
         continue;
       }
-      // Anonymous and unknown events: the newest live segment applies the collector's own rules to them.
+      // Every non-null nonce in this profile must have been reserved before dispatch. In particular an old APP_REFUSED must not
+      // become an innocuous anonymous refusal merely because its segment is no longer retained in memory.
+      if (event.nonce !== null) {
+        this.everyLive("unknown_nonce", `${watch.name} ${event.kind} has no live request owner`);
+        continue;
+      }
+      // Anonymous events: the newest live segment applies the collector's own rules to them.
       const target = this.newestLive();
       if (target) accept(target.collector, event);
       else this.pendingAnomaly("unknown_nonce", `${watch.name} ${event.kind} while no segment was live`);
@@ -317,6 +326,7 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
   }
 
   private checkpointed<F extends PlaneFin | BoundaryFin | AppFin>(watch: StreamWatch<F>, fin: F): void {
+    if (!this.checkpointActive || this.terminalFailure !== null) return;
     // Frames before the FIN answer arrived first (one ordered IPC channel), so these are the counts the answer must match.
     watch.checkpoint = { fin, received: watch.received, lastSeq: watch.lastSeq };
   }
@@ -325,6 +335,17 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
     if (watch.crashed !== null) return;
     watch.crashed = detail;
     this.everyLive(CODES[watch.name].crashed, detail);
+    this.fail(detail);
+  }
+
+  /** Stop admission synchronously, before the runtime's asynchronous shutdown can run. Never reuse a failed IPC checkpoint. */
+  private fail(detail: string): void {
+    if (this.terminalFailure !== null) return;
+    this.terminalFailure = detail;
+    this.stopping = true;
+    this.suspension = "stopping";
+    for (const segment of this.closed) segment.reason = "service-exited";
+    if (this.open) this.closeAdmission("service-exited");
     this.options.onFailure?.(detail);
   }
 
@@ -410,7 +431,8 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
         // longer be finalized, so the runtime stops (fail closed) instead of admitting requests it may not be able to account for.
         this.options.log?.({ event: "segment-seal-failed", seq: segment.seq, error: (error as Error).name });
         this.totals.sealFailures++;
-        this.options.onFailure?.("segment summary could not be written");
+        this.everyLive("event_channel_loss", "segment summary could not be written");
+        this.fail("segment summary could not be written");
       }
       this.closed.shift();
       this.sealedLast = segment;
@@ -426,17 +448,27 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
   private async seal(segment: Segment): Promise<void> {
     const { limits } = this.options;
     let attempts = 0;
-    do {
-      attempts++;
-      for (const watch of Object.values(this.streams)) watch.checkpoint = null;
-      // A checkpoint that throws leaves the answers missing, which the stream checks report.
-      await this.options.checkpoint(limits.checkpointMs).catch(() => undefined);
-    } while (attempts < limits.checkpointAttempts && this.anyUndrained());
-    const drained = Object.values(this.streams).every(watch => watch.checkpoint?.fin.drained === true);
-    this.checkStream(segment, this.streams.plane);
-    this.checkStream(segment, this.streams.boundary);
-    this.checkStream(segment, this.streams.app);
-    const appFin = this.streams.app.checkpoint?.fin;
+    if (this.terminalFailure === null) {
+      do {
+        attempts++;
+        for (const watch of Object.values(this.streams)) watch.checkpoint = null;
+        this.checkpointActive = true;
+        try {
+          await this.options.checkpoint(limits.checkpointMs);
+        } catch {
+          this.everyLive("event_channel_loss", "checkpoint operation failed");
+          this.fail("checkpoint operation failed");
+        } finally {
+          this.checkpointActive = false;
+        }
+        const retryUndrained = attempts < limits.checkpointAttempts;
+        this.checkStream(this.streams.plane, retryUndrained);
+        this.checkStream(this.streams.boundary, retryUndrained);
+        this.checkStream(this.streams.app, retryUndrained);
+      } while (this.terminalFailure === null && attempts < limits.checkpointAttempts && this.anyUndrained());
+    }
+    const drained = this.terminalFailure === null && Object.values(this.streams).every(watch => watch.checkpoint?.fin.drained === true);
+    const appFin = this.terminalFailure === null ? this.streams.app.checkpoint?.fin : undefined;
     let mutations: number | null = null;
     if (appFin) {
       mutations = appFin.stats.counters.stateMutations - this.mutationsSeen;
@@ -444,10 +476,11 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
     }
 
     segment.collector.freeze();
-    const { anomalies, anomalyTotal } = segment.collector.finalize({ streams: false });
     const journal = await segment.collector.closeJournal();
     if (!journal) throw new Error("Expected a segment journal");
-    const reason = segment.reason ?? "service-exited";
+    // Child frames and exits can arrive while the journal's final write is pending. Include those anomalies in the summary too.
+    const { anomalies, anomalyTotal } = segment.collector.finalize({ streams: false });
+    const reason = this.terminalFailure !== null ? "service-exited" : segment.reason ?? "service-exited";
     const requests = segment.collector.size;
     const complete = reason !== "service-exited" && drained && mutations === 0 && requests > 0 && anomalyTotal === 0;
     const sealedAt = this.now();
@@ -496,22 +529,22 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
     return Object.values(this.streams).some(watch => watch.crashed === null && watch.checkpoint !== null && !watch.checkpoint.fin.drained);
   }
 
-  /** The checkpoint checks, recorded in the sealing segment and in the open one (a stream fault cannot be placed more precisely). */
-  private checkStream<F extends PlaneFin | BoundaryFin | AppFin>(segment: Segment, watch: StreamWatch<F>): void {
+  /** The checkpoint checks apply to EVERY live segment; a stream fault cannot be placed more precisely. */
+  private checkStream<F extends PlaneFin | BoundaryFin | AppFin>(watch: StreamWatch<F>, retryUndrained: boolean): void {
     const codes = CODES[watch.name];
     const record = (code: AnomalyCode, detail: string) => {
-      segment.collector.anomaly(code, null, detail);
-      this.open?.collector.anomaly(code, null, detail);
+      this.everyLive(code, detail);
+      this.fail(detail);
     };
     // A crash was recorded in every segment live at the exit; a segment opened afterwards cannot exist (the runtime stops).
     if (watch.crashed !== null) return;
     const point = watch.checkpoint;
     if (!point) {
-      segment.collector.anomaly(codes.notFinal, null, `no checkpoint answer from the ${watch.name}`);
+      record(codes.notFinal, `no checkpoint answer from the ${watch.name}`);
       return;
     }
     const channel = point.fin.channel;
-    if (!point.fin.drained) segment.collector.anomaly(codes.loss, null, `${watch.name} could not drain its queue at the checkpoint`);
+    if (!point.fin.drained && !retryUndrained) record(codes.loss, `${watch.name} could not drain its queue at the checkpoint`);
     if (channel.dropped > watch.droppedAccounted) {
       record(codes.loss, `${watch.name} dropped ${channel.dropped - watch.droppedAccounted} events`);
       watch.droppedAccounted = channel.dropped;
@@ -519,5 +552,8 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
     if (channel.sent !== point.received) record(codes.loss, `${watch.name} sent ${channel.sent}, router received ${point.received}`);
     if (channel.emitted !== channel.sent + channel.queued + channel.dropped) record(codes.loss, `${watch.name} counters disagree at the checkpoint`);
     if (channel.dropped === 0 && point.lastSeq !== channel.sent) record(codes.loss, `${watch.name} last seq ${point.lastSeq}, sent ${channel.sent}`);
+    if (point.fin.drained && (channel.queued !== 0 || channel.unacknowledged !== 0 || channel.received !== channel.sent)) {
+      record(codes.loss, `${watch.name} reports a drained checkpoint with pending events`);
+    }
   }
 }
