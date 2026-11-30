@@ -127,6 +127,9 @@ export async function admitHopRequest(config: AdmissionConfig, request: Admissio
     const ownAud = config.role === "pb" ? config.boundaryId : config.appId;
 
     // 4. window
+    // Replay entries expire by monotonic time. A stepped wall clock could otherwise make a purged proof fresh again.
+    // Refuse until a new verifier/runtime establishes a fresh trust root and clock fence; never clear replay state to recover.
+    if (config.fence.stepDetected()) return refuse("ob.clock_step");
     const nowMs = config.now();
     const window = checkProofWindow(claims, { keys: new Map([[ownKid, ownKey]]), aud: ownAud, nowMs, fenceMs: config.fence.fenceMs });
     if (window !== null) return refuse(window);
