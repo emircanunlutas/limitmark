@@ -16,7 +16,7 @@ import { createPrivateBrowserIngress, type IngressCounts } from "./ingress";
 const WINDOW_MS = 5 * 60_000;
 const MAX_REQUESTS = 512;
 
-async function run(port: number, tlsDir: string, evidenceDir: string) {
+async function run(port: number, tlsDir: string, evidenceDir: string, appSlot?: string) {
   const git = (args: string[]) => execFileSync("git", args, { cwd: REPOSITORY_ROOT, encoding: "utf8" }).trim();
   const gitSha = git(["rev-parse", "HEAD"]);
   if (git(["status", "--porcelain"])) throw new Error("Expected a clean checkout");
@@ -51,7 +51,7 @@ async function run(port: number, tlsDir: string, evidenceDir: string) {
   let result: { reason: StopReason; drained: boolean; mutations: number | null; edge: IngressCounts } | undefined;
   let journal: Awaited<ReturnType<Collector["closeJournal"]>>;
   try {
-    app = await NextAppProcess.start(collector, trust.appInit(limits));
+    app = await NextAppProcess.start(collector, trust.appInit(limits), undefined, appSlot);
     boundary = await BoundaryProcess.start(collector, trust.boundaryInit(app.port, {
       ...limits, forwardTimeoutMs: 5_000, baLifetimeMs: hop.baLifetimeMs,
     }));
@@ -91,7 +91,7 @@ async function run(port: number, tlsDir: string, evidenceDir: string) {
   const complete = result.reason !== "service-exited" && result.drained && result.mutations === 0
     && collector.size > 0 && anomalyTotal === 0;
   const summary = {
-    schema: "private-browser-v1", runId, gitSha, complete, ...result, requests: collector.size, anomalyTotal,
+    schema: "private-browser-v1", runId, gitSha, appPlacement: appSlot ? "isolated-linux-slot" : "local-child", complete, ...result, requests: collector.size, anomalyTotal,
     anomalyCodes: [...new Set(anomalies.map(anomaly => anomaly.code))], journal,
   };
   assertEvidenceSafe(summary);
@@ -101,12 +101,12 @@ async function run(port: number, tlsDir: string, evidenceDir: string) {
   if (!complete) process.exitCode = 1;
 }
 
-const [rawPort, tlsDir, evidenceDir, ...extra] = process.argv.slice(2);
-if (!rawPort || !/^[1-9]\d{0,4}$/.test(rawPort) || Number(rawPort) > 65_535 || !tlsDir || !evidenceDir || extra.length > 0) {
-  console.error("Usage: node --import tsx lab/defense/private-browser/run.ts PORT TLS_DIRECTORY NEW_EVIDENCE_DIRECTORY");
+const [rawPort, tlsDir, evidenceDir, appSlot, ...extra] = process.argv.slice(2);
+if (!rawPort || !/^[1-9]\d{0,4}$/.test(rawPort) || Number(rawPort) > 65_535 || !tlsDir || !evidenceDir || (appSlot !== undefined && (!path.isAbsolute(appSlot) || process.platform !== "linux")) || extra.length > 0) {
+  console.error("Usage: node --import tsx lab/defense/private-browser/run.ts PORT TLS_DIRECTORY NEW_EVIDENCE_DIRECTORY [PRIVATE_APP_SLOT_DIRECTORY]");
   process.exitCode = 1;
 } else {
-  void run(Number(rawPort), tlsDir, evidenceDir).catch(() => {
+  void run(Number(rawPort), tlsDir, evidenceDir, appSlot).catch(() => {
     console.error("Private browser integration could not start or finalize. Inspect the runtime and evidence directory.");
     process.exitCode = 1;
   });

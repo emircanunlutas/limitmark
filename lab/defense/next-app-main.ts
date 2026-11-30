@@ -130,7 +130,9 @@ async function start(init: AppInit & { inquiry?: InquiryLabConfig }, send: (mess
     await render(req, res);
   }
 
-  server.listen(0, "127.0.0.1");
+  const inherited = process.env.LIMITMARK_APP_LISTEN_FD;
+  if (inherited !== undefined) server.listen({ fd: Number(inherited) });
+  else server.listen(0, "127.0.0.1");
   await once(server, "listening");
   return {
     port: (server.address() as AddressInfo).port,

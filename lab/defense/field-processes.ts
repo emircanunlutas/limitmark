@@ -42,10 +42,12 @@ class FieldChild<Frame extends EventFrame<BoundaryEvent> | EventFrame<AppEvent>,
   }
 
   static spawn<Frame extends EventFrame<BoundaryEvent> | EventFrame<AppEvent>, Fin, Tick, Self>(
-    entry: string, init: object, name: string, hooks: Hooks<Frame, Fin, Tick>, make: (child: ChildProcess, port: number, spawnedAtMs: number) => Self, timeoutMs: number, env?: NodeJS.ProcessEnv,
+    entry: string, init: object, name: string, hooks: Hooks<Frame, Fin, Tick>, make: (child: ChildProcess, port: number, spawnedAtMs: number) => Self, timeoutMs: number, env?: NodeJS.ProcessEnv, appSlot?: string,
   ): Promise<Self> {
     const spawnedAtMs = Date.now();
-    const child = fork(entry, [], { execArgv: process.execArgv, cwd: REPOSITORY_ROOT, stdio: ["ignore", "ignore", "ignore", "ipc"], serialization: "json", env });
+    const child = fork(entry, [], { execArgv: process.execArgv, cwd: REPOSITORY_ROOT, stdio: ["ignore", "ignore", "ignore", "ipc"], serialization: "json", env: appSlot ? { ...env, LIMITMARK_APP_SLOT: appSlot } : env,
+      ...(appSlot ? { execPath: "/usr/bin/python3", execArgv: [path.join(REPOSITORY_ROOT, "lab/defense/private-browser/app-slot.py")] } : {}),
+    });
     return new Promise<Self>((resolve, reject) => {
       let instance: Self | null = null;
       const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error(`the ${name} did not become ready`)); }, timeoutMs);
@@ -135,7 +137,7 @@ export class FieldAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMess
 }
 
 export class NextAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMessage, never> {
-  static start(collector: Collector, init: Omit<AppInit, "type">, inquiry?: InquiryLabConfig): Promise<NextAppProcess> {
+  static start(collector: Collector, init: Omit<AppInit, "type">, inquiry?: InquiryLabConfig, appSlot?: string): Promise<NextAppProcess> {
     const hooks: Hooks<EventFrame<AppEvent>, AppFinMessage, never> = {
       frame: (frame) => collector.ingestAppFrame(frame),
       fin: (fin) => collector.appFinished({ drained: fin.drained, channel: fin.channel, stats: fin.stats }),
@@ -145,7 +147,7 @@ export class NextAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMessa
     return FieldChild.spawn<EventFrame<AppEvent>, AppFinMessage, never, NextAppProcess>(
       NEXT_APP_ENTRY, { type: "init", ...init, inquiry }, "protected Next app", hooks,
       (child, port, spawnedAtMs) => new NextAppProcess(child, port, spawnedAtMs, hooks, "protected Next app"),
-      20_000, { NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1", SystemRoot: process.env.SystemRoot },
+      20_000, { NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1", SystemRoot: process.env.SystemRoot }, appSlot,
     );
   }
 }
