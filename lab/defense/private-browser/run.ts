@@ -91,7 +91,7 @@ async function run(port: number, tlsDir: string, evidenceDir: string, appSlot?: 
   const complete = result.reason !== "service-exited" && result.drained && result.mutations === 0
     && collector.size > 0 && anomalyTotal === 0;
   const summary = {
-    schema: "private-browser-v1", runId, gitSha, appPlacement: appSlot ? "isolated-linux-slot" : "local-child", complete, ...result, requests: collector.size, anomalyTotal,
+    schema: "private-browser-v1", runId, gitSha, ...(appSlot && { appPlacement: "isolated-linux-slot" }), complete, ...result, requests: collector.size, anomalyTotal,
     anomalyCodes: [...new Set(anomalies.map(anomaly => anomaly.code))], journal,
   };
   assertEvidenceSafe(summary);

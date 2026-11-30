@@ -29,3 +29,44 @@ node --import tsx lab/defense/private-browser/verify.ts /secure/run-evidence /se
 ```
 
 The verifier checks the journal hash, record count and observation identities before joining statuses and distinguishing application responses from L1 refusals. It names either decision only when the request's whole Plane, Boundary and application lifecycle has that shape, with no event of another outcome; any other response is reported as `other-plane-response`. The ingress relays exactly the Plane's response header set, so it neither adds nor hides a response policy the chain delivers. The ingress records response completion at the TLS socket. The browser observations establish what the client received. The journal uses run-local identifiers and fixed route categories. Keep the journal and summary together. The checksum detects changes to the journal relative to its summary. The run remains engineering evidence for the read journey, with SSH access, local process isolation, and operator custody of keys and evidence as its trust boundaries.
+
+## Isolate the guarded application on Linux
+
+The optional fourth runner argument is an absolute directory for a one-use Unix socket. Start the application worker first. Give the worker and supervisor separate PID, mount and network namespaces on the same Linux kernel. Mount a fresh service-UID-owned directory (0700) at both ends, read-only at the supervisor. Use the same immutable build in both containers. The app worker needs only loopback, the run directory and writable temporary storage. Put the ingress TLS files and evidence directory exclusively on the supervisor side.
+
+```text
+Entry container                                App container (loopback only)
+mTLS ingress → Plane → Origin Boundary ───────→ guarded Next.js
+                       TCP to local listener    accepts on inherited socket
+collector ←──────────────────────────────────── app events over inherited IPC
+```
+
+The supervisor binds an ephemeral IPv4 loopback port and keeps it reserved through handoff. Linux SCM_RIGHTS transfers the listening socket and the existing Node IPC endpoint. The application accepts connections on that socket in the supervisor's network namespace. Its own namespace has no route to any other service. Each side checks the Unix peer UID and exchanges its checkout SHA. The worker checks the listener address, type and kernel network namespace cookie before launching the app. Trust rests on the operator's exclusive mount, service UID and image custody. The checkout exchange detects deployment mistakes. Request identity still comes from Plane and Boundary signatures, and the app receives only verification keys. Its sequence numbers, acknowledgements, counters and drain result travel directly to the collector.
+
+```sh
+# App container
+python3 lab/defense/private-browser/app-slot.py serve /slot
+# Supervisor container, once /slot/app-slot.sock exists
+node --import tsx lab/defense/private-browser/run.ts 18443 /tls /out/run /slot
+```
+
+Each worker accepts one launch and waits up to 60 seconds for connection. App exit propagates to the supervisor. Loss of the supervising connection stops the app. Use a new private directory and fresh run keys on restart. The three-argument command above remains the single-host deployment. Both paths retain the existing read-only ingress contract.
+
+### Reproduce the container integration
+
+From the candidate repository in Bash with Docker, Git and Node available, build from a new shallow checkout so the image contains only committed source and the one release's Git metadata. The build installs the locked dependencies. All verification containers run without external network access or published ports.
+
+```sh
+sha=$(git rev-parse HEAD)
+context=$(mktemp -d)
+git -C "$context" init -q
+git -C "$context" fetch --depth=1 --no-tags "$PWD" "$sha"
+git -C "$context" checkout -q --detach FETCH_HEAD
+docker build -f "$context/lab/defense/private-browser/Dockerfile" -t "lm-app-slot:$sha" "$context"
+
+bash tests/private-app-slot.sh "lm-app-slot:$sha" ../slot-read read
+bash tests/private-app-slot.sh "lm-app-slot:$sha" ../slot-loss app-loss
+bash tests/private-app-slot.sh "lm-app-slot:$sha" ../slot-shared shared-net
+```
+
+The checks use a fresh directory for each result and remove their containers and run volumes on exit. The read test saves the client observations, reconciled decisions, journal, summary and isolation observations. The app-loss test kills the app container after two responses and checks that the run is incomplete. The shared-net test intentionally places both processes in one network namespace and requires startup rejection before ingress is ready. This topology shares a kernel and a trusted Docker operator. Deployment across independent machines requires another transport.

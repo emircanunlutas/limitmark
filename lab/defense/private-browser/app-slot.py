@@ -35,10 +35,10 @@ def check_peer(conn):
     require(uid == os.getuid(), "Unexpected slot peer UID")
 
 
-def identity():
+def release():
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"]).strip()
     require(re.fullmatch(b"[0-9a-f]{40}", sha), "Missing release identity")
-    return sha + b" " + str(os.stat("/proc/self/ns/net").st_ino).encode()
+    return sha
 
 
 def attach():
@@ -46,11 +46,15 @@ def attach():
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:
         conn.connect(endpoint(os.environ["LIMITMARK_APP_SLOT"]))
         check_peer(conn)
+        conn.settimeout(10)
+        sha = release()
+        require(conn.recv(128) == sha, "Unexpected application release")
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen(128)
-            conn.sendmsg([identity()], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+            conn.sendmsg([sha], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
                                          array.array("i", [fd, listener.fileno()]))])
+        conn.settimeout(None)
         os.close(fd)
         return 0 if conn.recv(16) == b"clean" else 1
 
@@ -58,6 +62,8 @@ def attach():
 def launch(conn):
     check_peer(conn)
     conn.settimeout(10)
+    sha = release()
+    conn.sendall(sha)
     message, entries, flags, _ = conn.recvmsg(128, socket.CMSG_SPACE(8))
     require(flags == 0 and len(entries) == 1, "Incomplete slot handoff")
     level, kind, data = entries[0]
@@ -65,10 +71,12 @@ def launch(conn):
             "Expected exactly two socket descriptors")
     ipc, http = struct.unpack("2i", data)
     with socket.socket(fileno=ipc) as channel, socket.socket(fileno=http) as listener:
-        sha, namespace = message.split()
-        own_sha, own_namespace = identity().split()
-        require(sha == own_sha and namespace.isdigit() and namespace != own_namespace,
-                "Expected matching release in a different network namespace")
+        require(message == sha, "Unexpected supervisor release")
+        # Linux SO_NETNS_COOKIE identifies the namespace of the open socket itself.
+        cookie = getattr(socket, "SO_NETNS_COOKIE", 71)
+        with socket.socket() as local:
+            require(listener.getsockopt(socket.SOL_SOCKET, cookie, 8) != local.getsockopt(socket.SOL_SOCKET, cookie, 8),
+                    "App and listener share a network namespace")
         require(channel.family == socket.AF_UNIX and channel.type == socket.SOCK_STREAM
                 and listener.family == socket.AF_INET and listener.type == socket.SOCK_STREAM
                 and listener.getsockname()[0] == "127.0.0.1"

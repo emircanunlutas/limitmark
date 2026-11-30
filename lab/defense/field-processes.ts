@@ -140,6 +140,7 @@ export class FieldAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMess
 
 export class NextAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMessage, never> {
   static start(collector: Collector, init: Omit<AppInit, "type">, inquiry?: InquiryLabConfig, appSlot?: string): Promise<NextAppProcess> {
+    if (appSlot && inquiry) throw new Error("Isolated app placement supports the private read deployment");
     const hooks: Hooks<EventFrame<AppEvent>, AppFinMessage, never> = {
       frame: (frame) => collector.ingestAppFrame(frame),
       fin: (fin) => collector.appFinished({ drained: fin.drained, channel: fin.channel, stats: fin.stats }),
