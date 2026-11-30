@@ -10,7 +10,7 @@ import path from "node:path";
 import { REPOSITORY_ROOT } from "../evidence/manifest";
 import type { PlaneControl, PlaneInit, PlaneMessage } from "../../defense/plane/protocol";
 import type { L2Params } from "../../defense/plane/l2-protocol";
-import type { Collector, PlaneFin } from "./collector";
+import type { CollectorSink, PlaneFin } from "./collector";
 
 const PLANE_ENTRY = path.join(REPOSITORY_ROOT, "defense", "plane", "main.ts");
 /** The Slice-3 production entry (L2 always present, no injected dependency). */
@@ -30,7 +30,7 @@ export class PlaneProcess {
   private readonly exitWaiters: (() => void)[] = [];
   private readonly extraListeners: ((message: { type: string }) => void)[] = [];
 
-  private constructor(private readonly child: ChildProcess, private readonly collector: Collector, readonly port: number) {
+  private constructor(private readonly child: ChildProcess, private readonly collector: CollectorSink, readonly port: number) {
     child.on("message", (raw) => this.onMessage(raw as PlaneMessage));
     child.on("exit", (code, signal) => {
       this.exited = true;
@@ -40,7 +40,7 @@ export class PlaneProcess {
     });
   }
 
-  static async start(collector: Collector, options: PlaneStartOptions, timeoutMs = 20_000, entry: string = PLANE_ENTRY): Promise<PlaneProcess> {
+  static async start(collector: CollectorSink, options: PlaneStartOptions, timeoutMs = 20_000, entry: string = PLANE_ENTRY): Promise<PlaneProcess> {
     const child = fork(entry, [], { execArgv: process.execArgv, cwd: REPOSITORY_ROOT, stdio: ["ignore", "ignore", "ignore", "ipc"], serialization: "json" });
     return new Promise<PlaneProcess>((resolve, reject) => {
       let instance: PlaneProcess | null = null;

@@ -6,31 +6,50 @@ import type { ClientResultKind } from "../../../defense/core/ledger";
 import { NONCE_HEADER, OUTCOME_HEADER, RESPONSE_RELAY_HEADERS } from "../../../defense/core/types";
 import { MAX_RELAYED_ASSET_BYTES, READ_ONLY_PAGE_TARGETS } from "../browser-scope";
 import { newNonce } from "../client";
-import type { Collector } from "../collector";
+import type { Collector, RequestMeta } from "../collector";
 
 export const RECEIPT_HEADER = "x-limitmark-receipt";
 const LOOPBACK = "127.0.0.1";
 const MAX_IN_FLIGHT = 16;
 const RESPONSE_DEADLINE_MS = 8_000;
 
+/** Where the ingress records each request it forwards. Admission is refused when no record can be reserved. */
+export type IngressLedger = {
+  /** Reserves the request's evidence record before dispatch. Returns the client receipt, or null when the request cannot be recorded. */
+  reserve(nonce: string, meta: RequestMeta): string | null;
+  completed(nonce: string, outcome: { result: ClientResultKind; status?: number; outcomeHeader?: string; latencyMs: number }): void;
+};
+
+/** The finite run: one collector for the whole run; receipts are `<runId>.<rid>`. */
+export function runLedger(collector: Collector, runId: string): IngressLedger {
+  return {
+    reserve: (nonce, meta) => (collector.sent(nonce, meta) ? runId + "." + collector.recordFor(nonce)!.rid : null),
+    completed: (nonce, outcome) => collector.clientCompleted(nonce, outcome),
+  };
+}
+
 type Options = {
   port: number;
   planePort: number;
   tls: Pick<ServerOptions, "ca" | "cert" | "key">;
-  runId: string;
-  collector: Collector;
+  ledger: IngressLedger;
   assets: ReadonlySet<string>;
 };
-export type IngressCounts = { tlsErrors: number; httpRefusals: number; busyRefusals: number };
+/**
+ * `admitted` requests were recorded and forwarded to the Plane. The refusals never reach the Plane: `httpRefusals` (malformed, wrong
+ * authority, non-GET, CONNECT or a parser error), `busyRefusals` (closing, the in-flight limit or a connection limit) and
+ * `evidenceRefusals` (no evidence record could be reserved). `tlsErrors` counts failed handshakes, which carry no request.
+ */
+export type IngressCounts = { tlsErrors: number; httpRefusals: number; busyRefusals: number; evidenceRefusals: number; admitted: number };
 
-export function createPrivateBrowserIngress({ port, planePort, tls, runId, collector, assets }: Options) {
+export function createPrivateBrowserIngress({ port, planePort, tls, ledger, assets }: Options) {
   for (const value of [port, planePort]) {
     if (!Number.isInteger(value) || value < 1 || value > 65_535) throw new Error("Expected a fixed listener port");
   }
   const authority = LOOPBACK + ":" + port;
   const sockets = new Set<Duplex>();
   const pages = new Set(READ_ONLY_PAGE_TARGETS);
-  const counts: IngressCounts = { tlsErrors: 0, httpRefusals: 0, busyRefusals: 0 };
+  const counts: IngressCounts = { tlsErrors: 0, httpRefusals: 0, busyRefusals: 0, evidenceRefusals: 0, admitted: 0 };
   let inFlight = 0;
   let closing = false;
 
@@ -77,11 +96,13 @@ export function createPrivateBrowserIngress({ port, planePort, tls, runId, colle
 
     const nonce = newNonce();
     const scenario = pages.has(target) ? "document" : assets.has(target) ? "static-asset" : "other-read";
-    if (!collector.sent(nonce, { lane: "protected", phase: "private-browser", cls: "canary", scenario, journey: null, step: null, method: "GET" })) {
-      counts.busyRefusals++;
+    const reserved = ledger.reserve(nonce, { lane: "protected", phase: "private-browser", cls: "canary", scenario, journey: null, step: null, method: "GET" });
+    if (reserved === null) {
+      counts.evidenceRefusals++;
       return empty(res, 503);
     }
-    const receipt = runId + "." + collector.recordFor(nonce)!.rid;
+    const receipt: string = reserved;
+    counts.admitted++;
     const started = performance.now();
     inFlight++;
     let answer: { result: ClientResultKind; status: number; outcomeHeader?: string } | undefined;
@@ -144,7 +165,7 @@ export function createPrivateBrowserIngress({ port, planePort, tls, runId, colle
     function complete(observed: { result: ClientResultKind; status?: number; outcomeHeader?: string }) {
       clearTimeout(deadline);
       upstream.destroy();
-      collector.clientCompleted(nonce, { ...observed, latencyMs: performance.now() - started });
+      ledger.completed(nonce, { ...observed, latencyMs: performance.now() - started });
       inFlight--;
     }
   }
@@ -166,5 +187,7 @@ export function createPrivateBrowserIngress({ port, planePort, tls, runId, colle
       }
     },
     counts: () => ({ ...counts }),
+    /** Requests admitted and not yet completed at the TLS socket. */
+    inFlight: () => inFlight,
   };
 }

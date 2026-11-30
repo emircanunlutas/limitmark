@@ -1,0 +1,41 @@
+/**
+ * The continuous runtime's evidence-store bound: every segment directory under `<root>/segments` (from any runtime) counts, plus the
+ * free space of the filesystem holding it.
+ */
+import { lstat, readdir, statfs } from "node:fs/promises";
+import path from "node:path";
+import type { StoreVerdict } from "./segments";
+
+export type StoreLimits = { maxBytes: number; maxSegments: number; minFreeBytes: number };
+export type StoreUsage = { bytes: number; segments: number; freeBytes: number };
+
+/** Bytes and segment directories under `<root>/segments`, and free bytes on that filesystem. Entries removed during the scan are skipped. */
+export async function scanStore(root: string): Promise<StoreUsage> {
+  const segmentsDir = path.join(root, "segments");
+  let bytes = 0;
+  let segments = 0;
+  for (const entry of await readdir(segmentsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    segments++;
+    let files: string[];
+    try {
+      files = await readdir(path.join(segmentsDir, entry.name));
+    } catch {
+      continue;
+    }
+    for (const file of files) {
+      try {
+        bytes += (await lstat(path.join(segmentsDir, entry.name, file))).size;
+      } catch { /* removed meanwhile */ }
+    }
+  }
+  const fs = await statfs(root);
+  return { bytes, segments, freeBytes: fs.bavail * fs.bsize };
+}
+
+export function storeVerdict(usage: StoreUsage, limits: StoreLimits): StoreVerdict {
+  if (usage.bytes >= limits.maxBytes) return { ok: false, reason: "store-bytes" };
+  if (usage.segments >= limits.maxSegments) return { ok: false, reason: "store-segments" };
+  if (usage.freeBytes < limits.minFreeBytes) return { ok: false, reason: "filesystem-free" };
+  return { ok: true };
+}

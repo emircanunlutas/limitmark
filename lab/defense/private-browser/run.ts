@@ -1,19 +1,13 @@
-import net from "node:net";
-import { once } from "node:events";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, openSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { REPOSITORY_ROOT } from "../../evidence/manifest";
 import { assertEvidenceSafe } from "../../evidence/redact";
 import { staticAssetTargets } from "../browser-scope";
 import { Collector, DEFAULT_COLLECTOR_LIMITS } from "../collector";
-import { BA0_COLLAPSE_LOCAL_V1 } from "../collapse-thresholds";
-import { NextAppProcess } from "../field-processes";
-import { HopTrustRoot } from "../hop-keys";
-import { BoundaryProcess } from "../origin-processes";
-import { PLANE_L2_ENTRY, PlaneProcess } from "../plane-process";
-import { createPrivateBrowserIngress, type IngressCounts } from "./ingress";
+import { startDefenseChain, type DefenseChain } from "./chain";
+import { createPrivateBrowserIngress, runLedger, type IngressCounts } from "./ingress";
 
 const WINDOW_MS = 5 * 60_000;
 const MAX_REQUESTS = 512;
@@ -33,16 +27,8 @@ async function run(port: number, tlsDir: string, evidenceDir: string, appSlot?: 
   collector.enableOriginStreams();
   collector.enableLaneStreams();
   const runId = randomUUID();
-  const trust = new HopTrustRoot();
-  const { hop, l2 } = BA0_COLLAPSE_LOCAL_V1;
-  const limits = { replayCapacity: hop.replayCapacity, bodyDeadlineMs: hop.bodyDeadlineMs };
 
-  let app: NextAppProcess | undefined;
-  let endpointFd: number | undefined;
-  let relay: net.Server | undefined;
-  const connections = new Set<net.Socket>();
-  let boundary: BoundaryProcess | undefined;
-  let plane: PlaneProcess | undefined;
+  let chain: DefenseChain | undefined;
   let ingress: ReturnType<typeof createPrivateBrowserIngress> | undefined;
   let watcher: NodeJS.Timeout | undefined;
   let timer: NodeJS.Timeout | undefined;
@@ -56,65 +42,28 @@ async function run(port: number, tlsDir: string, evidenceDir: string, appSlot?: 
   let result: { reason: StopReason; drained: boolean; mutations: number | null; edge: IngressCounts } | undefined;
   let journal: Awaited<ReturnType<Collector["closeJournal"]>>;
   try {
-    app = await NextAppProcess.start(collector, trust.appInit(limits), undefined, appSlot);
-    let appPort = app.port;
-    if (appSlot) {
-      // Pin the inode before serving. A later rename in the shared slot cannot
-      // redirect the relay. Linux O_PATH opens the socket without connecting.
-      const O_PATH = 0o10000000;
-      endpointFd = openSync(path.join(appSlot, "http.sock"), O_PATH | constants.O_NOFOLLOW);
-      if (!fstatSync(endpointFd).isSocket()) throw new Error("Expected a Unix socket in the private slot");
-      const socketPath = `/proc/self/fd/${endpointFd}`;
-      relay = net.createServer(client => {
-        const upstream = net.connect(socketPath);
-        connections.add(client);
-        const close = () => {
-          client.destroy();
-          upstream.destroy();
-          connections.delete(client);
-        };
-        client.on("error", close).once("close", close);
-        upstream.on("error", close).once("close", close);
-        client.setTimeout(8_000, close);
-        client.pipe(upstream).pipe(client);
-      });
-      relay.maxConnections = 256;
-      relay.listen(0, "127.0.0.1");
-      await once(relay, "listening");
-      appPort = (relay.address() as net.AddressInfo).port;
-    }
-    boundary = await BoundaryProcess.start(collector, trust.boundaryInit(appPort, {
-      ...limits, forwardTimeoutMs: 5_000, baLifetimeMs: hop.baLifetimeMs,
-    }));
-    plane = await PlaneProcess.start(collector, {
-      upstreamPort: boundary.port, hop: trust.planeInit(hop.pbLifetimeMs), l2, egressTimeoutMs: 6_000, assets, authorizationPage: true,
-    }, 20_000, PLANE_L2_ENTRY);
-    ingress = createPrivateBrowserIngress({ port, planePort: plane.port, tls, runId, collector, assets: new Set(assets) });
+    chain = await startDefenseChain(collector, assets, appSlot);
+    ingress = createPrivateBrowserIngress({ port, planePort: chain.plane.port, tls, ledger: runLedger(collector, runId), assets: new Set(assets) });
     await ingress.listen();
     console.log(JSON.stringify({ ready: true, runId, port, windowMs: WINDOW_MS, maxRequests: MAX_REQUESTS }));
     timer = setTimeout(() => stop("window-ended"), WINDOW_MS);
     watcher = setInterval(() => {
-      if (app?.hasExited || boundary?.hasExited || plane?.hasExited) stop("service-exited");
+      if (chain?.exited) stop("service-exited");
     }, 100);
     const reason = await stopped;
     await ingress.close();
     const edge = ingress.counts();
     ingress = undefined;
-    const [planeFin, boundaryFin, appFin] = await Promise.all([plane.finish(5_000), boundary.finish(5_000), app.finish(5_000)]);
+    const fins = await chain.finish(5_000);
     result = {
-      reason, edge, drained: !!(planeFin?.drained && boundaryFin?.drained && appFin?.drained),
-      mutations: appFin?.stats.counters.stateMutations ?? null,
+      reason, edge, drained: !!(fins.plane?.drained && fins.boundary?.drained && fins.app?.drained),
+      mutations: fins.app?.stats.counters.stateMutations ?? null,
     };
   } finally {
     clearTimeout(timer);
     clearInterval(watcher);
     await ingress?.close();
-    await plane?.stop();
-    await boundary?.stop();
-    for (const socket of connections) socket.destroy();
-    if (relay?.listening) await new Promise<void>(resolve => relay!.close(() => resolve()));
-    if (endpointFd !== undefined) closeSync(endpointFd);
-    await app?.stop();
+    await chain?.stop();
     collector.freeze();
     journal = await collector.closeJournal();
     process.off("SIGINT", onSignal);

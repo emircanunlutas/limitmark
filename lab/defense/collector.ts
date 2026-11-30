@@ -74,6 +74,8 @@ class Journal {
   }
 
   get overflow(): boolean { return this.overflowed; }
+  /** Bytes accepted so far (flushed or buffered). */
+  get size(): number { return this.bytes; }
 
   private flush(): void {
     if (this.buffer.length === 0) return;
@@ -95,6 +97,22 @@ export type PlaneFin = { drained: boolean; channel: ChannelStats; advisory: Plan
 export type BoundaryFin = { drained: boolean; channel: ChannelStats; stats: BoundaryStats };
 export type AppFin = { drained: boolean; channel: ChannelStats; stats: AppFinStats };
 
+/**
+ * What the child-process handles deliver to: every frame, FIN and unrequested exit of the Plane, Boundary and App streams. A Collector is
+ * one; the continuous runtime's segment router is another (it owns stream integrity and routes each event to the segment that owns it).
+ */
+export interface CollectorSink {
+  ingestFrame(frame: EventFrame): number;
+  planeFinished(fin: PlaneFin): void;
+  planeExited(detail: string): void;
+  ingestBoundaryFrame(frame: EventFrame<BoundaryEvent>): number;
+  boundaryFinished(fin: BoundaryFin): void;
+  boundaryExited(detail: string): void;
+  ingestAppFrame(frame: EventFrame<AppEvent>): number;
+  appFinished(fin: AppFin): void;
+  appExited(detail: string): void;
+}
+
 /** Per-process stream integrity (Slice 2): the same checks the plane stream gets, for each additional child process. */
 class StreamState<F> {
   lastSeq = 0;
@@ -105,7 +123,7 @@ class StreamState<F> {
   readonly anonymous = new Map<string, number>();
 }
 
-export class Collector {
+export class Collector implements CollectorSink {
   private readonly records = new Map<string, LedgerRecord>();
   private readonly anomalyList: Anomaly[] = [];
   private anomalyCount = 0;
@@ -180,40 +198,48 @@ export class Collector {
       if (event.seq <= this.lastSeq) this.anomaly("duplicate_sequence", event.nonce, `seq ${event.seq}`);
       else if (event.seq > this.lastSeq + 1) this.anomaly("event_channel_loss", event.nonce, `gap of ${event.seq - this.lastSeq - 1} before seq ${event.seq}`);
       this.lastSeq = Math.max(this.lastSeq, event.seq);
-      if (this.frozen) { this.lateEvents++; this.anomaly("late_event_after_finalization", event.nonce, event.kind); continue; }
-      if (event.nonce === null) {
-        const code = event.code ?? "unknown";
-        this.parserRejects.set(code, (this.parserRejects.get(code) ?? 0) + 1);
-        this.journal?.append({ src: "p", seq: event.seq, k: event.kind, code });
-        continue;
-      }
-      const record = this.records.get(event.nonce);
-      if (!record) {
-        // An external-lane request (a remote peer; the plane minted its nonce) is owned by the reducer. Everything else is as it always was.
-        if (this.external?.ingestPlane(event)) continue;
-        this.anomaly(event.uncorrelated ? "uncorrelated_ingress" : "unknown_nonce", null, event.kind);
-        continue;
-      }
-      if (record.plane.length >= this.limits.maxEventsPerRecord) { this.anomaly("ledger_capacity_exceeded", event.nonce, "events per record"); continue; }
-      record.plane.push(event);
-      this.journal?.append({
-        src: "p", rid: record.rid, seq: event.seq, k: event.kind, reason: event.reason ?? null, stage: event.stage ?? null, err: event.errorKind ?? null,
-        status: event.status ?? null, egress: event.egressError ?? null, stripped: event.stripped ?? null, uncorr: event.uncorrelated ?? null,
-        // Slice 3 fields appear only on events that carry them, so a Slice-1/2 journal is byte-for-byte what it was.
-        ...(event.class !== undefined ? { cls2: event.class, lane: event.lane ?? null, out: event.outcome ?? null } : {}),
-        ...(event.shedReason !== undefined ? { shed: event.shedReason } : {}),
-        ...(event.l2ErrorKind !== undefined ? { l2err: event.l2ErrorKind } : {}),
-        ...(event.spent !== undefined ? { spent: event.spent } : {}),
-        ...(event.touched !== undefined ? { touched: event.touched } : {}),
-        ...(event.creditTag !== undefined ? { ctag: event.creditTag } : {}),
-        ...(event.dt !== undefined ? { dt: event.dt, lvl: event.lvl ?? null, lseq: event.lseq ?? null } : {}),
-        ...(event.basis !== undefined ? { basis: event.basis, shadow: event.shadow ?? null } : {}),
-        ...(event.skipReason !== undefined ? { skip: event.skipReason } : {}),
-        ...(event.fill !== undefined ? { fill: event.fill } : {}),
-        ...(event.failStage !== undefined ? { fstage: event.failStage } : {}),
-      });
+      this.acceptPlaneEvent(event);
     }
     return this.planeEventsReceived;
+  }
+
+  /**
+   * The per-request part of plane ingestion, after the stream checks. `ingestFrame` calls it for each event; a router that owns stream
+   * integrity itself (sequence, drops, FIN) calls it directly with the events of the requests this collector records.
+   */
+  acceptPlaneEvent(event: PlaneEvent): void {
+    if (this.frozen) { this.lateEvents++; this.anomaly("late_event_after_finalization", event.nonce, event.kind); return; }
+    if (event.nonce === null) {
+      const code = event.code ?? "unknown";
+      this.parserRejects.set(code, (this.parserRejects.get(code) ?? 0) + 1);
+      this.journal?.append({ src: "p", seq: event.seq, k: event.kind, code });
+      return;
+    }
+    const record = this.records.get(event.nonce);
+    if (!record) {
+      // An external-lane request (a remote peer; the plane minted its nonce) is owned by the reducer. Everything else is as it always was.
+      if (this.external?.ingestPlane(event)) return;
+      this.anomaly(event.uncorrelated ? "uncorrelated_ingress" : "unknown_nonce", null, event.kind);
+      return;
+    }
+    if (record.plane.length >= this.limits.maxEventsPerRecord) { this.anomaly("ledger_capacity_exceeded", event.nonce, "events per record"); return; }
+    record.plane.push(event);
+    this.journal?.append({
+      src: "p", rid: record.rid, seq: event.seq, k: event.kind, reason: event.reason ?? null, stage: event.stage ?? null, err: event.errorKind ?? null,
+      status: event.status ?? null, egress: event.egressError ?? null, stripped: event.stripped ?? null, uncorr: event.uncorrelated ?? null,
+      // Slice 3 fields appear only on events that carry them, so a Slice-1/2 journal is byte-for-byte what it was.
+      ...(event.class !== undefined ? { cls2: event.class, lane: event.lane ?? null, out: event.outcome ?? null } : {}),
+      ...(event.shedReason !== undefined ? { shed: event.shedReason } : {}),
+      ...(event.l2ErrorKind !== undefined ? { l2err: event.l2ErrorKind } : {}),
+      ...(event.spent !== undefined ? { spent: event.spent } : {}),
+      ...(event.touched !== undefined ? { touched: event.touched } : {}),
+      ...(event.creditTag !== undefined ? { ctag: event.creditTag } : {}),
+      ...(event.dt !== undefined ? { dt: event.dt, lvl: event.lvl ?? null, lseq: event.lseq ?? null } : {}),
+      ...(event.basis !== undefined ? { basis: event.basis, shadow: event.shadow ?? null } : {}),
+      ...(event.skipReason !== undefined ? { skip: event.skipReason } : {}),
+      ...(event.fill !== undefined ? { fill: event.fill } : {}),
+      ...(event.failStage !== undefined ? { fstage: event.failStage } : {}),
+    });
   }
 
   // ---- origin observations (collected in-process, independently of the plane)
@@ -247,24 +273,30 @@ export class Collector {
       if (event.seq <= stream.lastSeq) this.anomaly("duplicate_sequence", event.nonce, `boundary seq ${event.seq}`);
       else if (event.seq > stream.lastSeq + 1) this.anomaly("boundary_channel_loss", event.nonce, `gap of ${event.seq - stream.lastSeq - 1} before seq ${event.seq}`);
       stream.lastSeq = Math.max(stream.lastSeq, event.seq);
-      if (this.frozen) { this.lateEvents++; this.anomaly("late_event_after_finalization", event.nonce, event.kind); continue; }
-      if (event.nonce === null) {
-        stream.anonymous.set(event.kind, (stream.anonymous.get(event.kind) ?? 0) + 1);
-        this.journal?.append({ src: "b", seq: event.seq, k: event.kind, code: event.code ?? null });
-        continue;
-      }
-      const record = this.records.get(event.nonce);
-      if (!record) {
-        // A downstream event may beat the plane's ingress here (separate pipes): the reducer holds it until the ingress claims it.
-        if (this.external?.ingestBoundary(event)) continue;
-        this.anomaly("unknown_nonce", null, event.kind);
-        continue;
-      }
-      if (record.boundary.length >= this.limits.maxEventsPerRecord) { this.anomaly("ledger_capacity_exceeded", event.nonce, "events per record"); continue; }
-      record.boundary.push(event);
-      this.journal?.append({ src: "b", rid: record.rid, seq: event.seq, k: event.kind, reason: event.reason ?? null, hop: event.hop ?? null, pb: event.pbTag ?? null, ba: event.baTag ?? null, status: event.status ?? null, fwd: event.forwardError ?? null });
+      this.acceptBoundaryEvent(event);
     }
     return stream.received;
+  }
+
+  /** The per-request part of boundary ingestion (see `acceptPlaneEvent`). */
+  acceptBoundaryEvent(event: BoundaryEvent): void {
+    const stream = this.boundaryStream;
+    if (this.frozen) { this.lateEvents++; this.anomaly("late_event_after_finalization", event.nonce, event.kind); return; }
+    if (event.nonce === null) {
+      stream.anonymous.set(event.kind, (stream.anonymous.get(event.kind) ?? 0) + 1);
+      this.journal?.append({ src: "b", seq: event.seq, k: event.kind, code: event.code ?? null });
+      return;
+    }
+    const record = this.records.get(event.nonce);
+    if (!record) {
+      // A downstream event may beat the plane's ingress here (separate pipes): the reducer holds it until the ingress claims it.
+      if (this.external?.ingestBoundary(event)) return;
+      this.anomaly("unknown_nonce", null, event.kind);
+      return;
+    }
+    if (record.boundary.length >= this.limits.maxEventsPerRecord) { this.anomaly("ledger_capacity_exceeded", event.nonce, "events per record"); return; }
+    record.boundary.push(event);
+    this.journal?.append({ src: "b", rid: record.rid, seq: event.seq, k: event.kind, reason: event.reason ?? null, hop: event.hop ?? null, pb: event.pbTag ?? null, ba: event.baTag ?? null, status: event.status ?? null, fwd: event.forwardError ?? null });
   }
 
   ingestAppFrame(frame: EventFrame<AppEvent>): number {
@@ -275,25 +307,31 @@ export class Collector {
       if (event.seq <= stream.lastSeq) this.anomaly("duplicate_sequence", event.nonce, `app seq ${event.seq}`);
       else if (event.seq > stream.lastSeq + 1) this.anomaly("app_channel_loss", event.nonce, `gap of ${event.seq - stream.lastSeq - 1} before seq ${event.seq}`);
       stream.lastSeq = Math.max(stream.lastSeq, event.seq);
-      if (this.frozen) { this.lateEvents++; this.anomaly("late_event_after_finalization", event.nonce, event.kind); continue; }
-      const record = event.nonce === null ? undefined : this.records.get(event.nonce);
-      if (!record) {
-        if (this.external?.ingestApp(event)) continue;
-        // An unattributable refusal is counted (bounded: one counter per kind); an unattributable ADMISSION is an anomaly by itself.
-        if (event.kind === "APP_REFUSED") { stream.anonymous.set(event.kind, (stream.anonymous.get(event.kind) ?? 0) + 1); this.journal?.append({ src: "a", seq: event.seq, k: event.kind, reason: event.reason ?? null }); }
-        else this.anomaly("unknown_nonce", null, event.kind);
-        continue;
-      }
-      if (record.app.length >= this.limits.maxEventsPerRecord) { this.anomaly("ledger_capacity_exceeded", event.nonce, "events per record"); continue; }
-      record.app.push(event);
-      // Slice-1 origin rules still apply to an admitted request: derive the legacy events they read (pure mapping, nothing new is decided here).
-      const nonce = record.nonce;
-      if (event.kind === "APP_ADMITTED") record.origin.push({ instance: "protected", nonce, kind: "ORIGIN_RECEIVED", hop: event.hop ?? null, spoofed: event.spoofed ?? 0 });
-      else if (event.kind === "APP_COMPLETED") record.origin.push({ instance: "protected", nonce, kind: "ORIGIN_COMPLETED", hop: event.hop ?? null, status: event.status });
-      else if (event.kind === "APP_ABORTED") record.origin.push({ instance: "protected", nonce, kind: "ORIGIN_ABORTED", hop: event.hop ?? null });
-      this.journal?.append({ src: "a", rid: record.rid, seq: event.seq, k: event.kind, reason: event.reason ?? null, hop: event.hop ?? null, pb: event.pbTag ?? null, ba: event.baTag ?? null, status: event.status ?? null, spoofed: event.spoofed ?? null });
+      this.acceptAppEvent(event);
     }
     return stream.received;
+  }
+
+  /** The per-request part of app ingestion (see `acceptPlaneEvent`). */
+  acceptAppEvent(event: AppEvent): void {
+    const stream = this.appStream;
+    if (this.frozen) { this.lateEvents++; this.anomaly("late_event_after_finalization", event.nonce, event.kind); return; }
+    const record = event.nonce === null ? undefined : this.records.get(event.nonce);
+    if (!record) {
+      if (this.external?.ingestApp(event)) return;
+      // An unattributable refusal is counted (bounded: one counter per kind); an unattributable ADMISSION is an anomaly by itself.
+      if (event.kind === "APP_REFUSED") { stream.anonymous.set(event.kind, (stream.anonymous.get(event.kind) ?? 0) + 1); this.journal?.append({ src: "a", seq: event.seq, k: event.kind, reason: event.reason ?? null }); }
+      else this.anomaly("unknown_nonce", null, event.kind);
+      return;
+    }
+    if (record.app.length >= this.limits.maxEventsPerRecord) { this.anomaly("ledger_capacity_exceeded", event.nonce, "events per record"); return; }
+    record.app.push(event);
+    // Slice-1 origin rules still apply to an admitted request: derive the legacy events they read (pure mapping, nothing new is decided here).
+    const nonce = record.nonce;
+    if (event.kind === "APP_ADMITTED") record.origin.push({ instance: "protected", nonce, kind: "ORIGIN_RECEIVED", hop: event.hop ?? null, spoofed: event.spoofed ?? 0 });
+    else if (event.kind === "APP_COMPLETED") record.origin.push({ instance: "protected", nonce, kind: "ORIGIN_COMPLETED", hop: event.hop ?? null, status: event.status });
+    else if (event.kind === "APP_ABORTED") record.origin.push({ instance: "protected", nonce, kind: "ORIGIN_ABORTED", hop: event.hop ?? null });
+    this.journal?.append({ src: "a", rid: record.rid, seq: event.seq, k: event.kind, reason: event.reason ?? null, hop: event.hop ?? null, pb: event.pbTag ?? null, ba: event.baTag ?? null, status: event.status ?? null, spoofed: event.spoofed ?? null });
   }
 
   boundaryExited(detail: string): void { if (this.boundaryStream.crashed === null && this.boundaryStream.fin === null) this.boundaryStream.crashed = detail; }
@@ -330,8 +368,13 @@ export class Collector {
   parserRejectedByCode(): Record<string, number> { return Object.fromEntries([...this.parserRejects.entries()].sort()); }
   parserRejectedTotal(): number { let total = 0; for (const count of this.parserRejects.values()) total += count; return total; }
 
-  /** Final validation of every lifecycle plus the channel-level checks. Pure over the current state; call after `freeze()`. */
-  finalize(): { anomalies: Anomaly[]; anomalyTotal: number } {
+  /**
+   * Final validation of every lifecycle plus the channel-level checks. Pure over the current state; call after `freeze()`.
+   * `streams: false` leaves out the per-process FIN, crash and loss checks: only for a collector fed through the `accept*` methods by a
+   * router that checks those streams itself and records what it finds here with `anomaly()`.
+   */
+  finalize(options: { streams?: boolean } = {}): { anomalies: Anomaly[]; anomalyTotal: number } {
+    const streams = options.streams ?? true;
     // Requests still open in the external lane are reduced (an unresolved one is an anomaly) and every unclaimed downstream event is flagged.
     this.external?.finalize();
     const found: Anomaly[] = [];
@@ -345,7 +388,7 @@ export class Collector {
       for (const anomaly of validateOriginLineage(view, true)) found.push({ ...anomaly, nonce: record.rid });
       for (const anomaly of validateL2Lifecycle(view, true)) found.push({ ...anomaly, nonce: record.rid });
     }
-    if (this.originStreams) {
+    if (streams && this.originStreams) {
       const check = (name: "boundary" | "app", state: StreamState<BoundaryFin | AppFin>) => {
         const fin = state.fin;
         const [crashed, notFinal, loss] = name === "boundary"
@@ -364,7 +407,8 @@ export class Collector {
       check("app", this.appStream);
     }
     const channel = this.channel;
-    if (channel.crashed !== null) found.push({ code: "plane_crashed", nonce: null, detail: channel.crashed });
+    if (!streams) { /* the router owns the plane stream checks */ }
+    else if (channel.crashed !== null) found.push({ code: "plane_crashed", nonce: null, detail: channel.crashed });
     else if (channel.fin === null) found.push({ code: "plane_not_finalized", nonce: null, detail: "no FIN from the plane" });
     else {
       const stats = channel.fin.channel;
@@ -380,6 +424,9 @@ export class Collector {
   }
 
   async closeJournal(): Promise<JournalSummary | null> { return this.journal ? this.journal.close() : null; }
+
+  /** Journal bytes accepted so far (0 without a journal); lets a router close a segment before the journal cap. */
+  get journalBytes(): number { return this.journal?.size ?? 0; }
 
   /** Derived per-request terminal outcome (plane view); used by the accounting, never stored as a counter. */
   static terminalOf(record: LedgerRecord): TerminalOutcome | null { return terminalOutcome(record.plane); }

@@ -6,7 +6,7 @@ import tls from "node:tls";
 import test from "node:test";
 import { NONCE_HEADER, OUTCOME_HEADER, RESPONSE_RELAY_HEADERS } from "../defense/core/types";
 import { Collector } from "../lab/defense/collector";
-import { createPrivateBrowserIngress, RECEIPT_HEADER } from "../lab/defense/private-browser/ingress";
+import { createPrivateBrowserIngress, RECEIPT_HEADER, runLedger } from "../lab/defense/private-browser/ingress";
 import { syntheticTlsCertificate } from "./workers/support/synthetic-tls";
 
 const runId = "6924111b-0e3f-42da-b5c1-0ffbbb517462";
@@ -37,7 +37,7 @@ async function withIngress(run: (context: { port: number; collector: Collector; 
   const port = await freePort();
   const collector = new Collector(null);
   const ingress = createPrivateBrowserIngress({
-    port, planePort: (plane.address() as net.AddressInfo).port, runId, collector, assets: new Set<string>(),
+    port, planePort: (plane.address() as net.AddressInfo).port, ledger: runLedger(collector, runId), assets: new Set<string>(),
     tls: { ca: client.cert, cert: server.cert, key: server.key },
   });
   await ingress.listen();
@@ -80,6 +80,35 @@ test("owns the upstream request metadata and relays exactly the Plane's response
     const record = collector.recordFor(seen[0][NONCE_HEADER] as string);
     assert.deepEqual(record?.harness, [{ kind: "SENT" }, { kind: "CLIENT_COMPLETED", result: "response", status: 200, outcomeHeader: "proxied" }]);
   });
+});
+
+test("a request without an evidence record is refused before the Plane and counted apart from busy refusals", async () => {
+  const seen: string[] = [];
+  const plane = http.createServer((req, res) => { seen.push(req.url ?? ""); res.end(); }).listen(0, "127.0.0.1");
+  await once(plane, "listening");
+  const port = await freePort();
+  const completed: string[] = [];
+  let open = false;
+  const ingress = createPrivateBrowserIngress({
+    port, planePort: (plane.address() as net.AddressInfo).port, assets: new Set<string>(),
+    ledger: { reserve: () => (open ? runId + ".r1" : null), completed: nonce => { completed.push(nonce); } },
+    tls: { ca: client.cert, cert: server.cert, key: server.key },
+  });
+  await ingress.listen();
+  try {
+    const read = `GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`;
+    const refused = await exchange(port, read);
+    assert.equal(refused.status, 503);
+    assert.equal(refused.headers[RECEIPT_HEADER], undefined);
+    assert.deepEqual([seen.length, completed.length], [0, 0]);
+    assert.deepEqual(ingress.counts(), { tlsErrors: 0, httpRefusals: 0, busyRefusals: 0, evidenceRefusals: 1, admitted: 0 });
+    open = true;
+    assert.equal((await exchange(port, read)).status, 200);
+    assert.deepEqual([seen.length, completed.length, ingress.counts().admitted, ingress.inFlight()], [1, 1, 1, 0]);
+  } finally {
+    await ingress.close();
+    plane.close();
+  }
 });
 
 test("refuses unauthenticated clients and non-read requests before the Plane", async () => {

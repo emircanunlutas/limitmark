@@ -17,7 +17,7 @@ import type { AppFieldInit, AppTick } from "../../defense/origin/app-field-proto
 import type { BoundaryInit, BoundaryMessage } from "../../defense/boundary/protocol";
 import type { AppInit, AppMessage } from "../../defense/origin/app-protocol";
 import { REPOSITORY_ROOT } from "../evidence/manifest";
-import type { Collector } from "./collector";
+import type { CollectorSink } from "./collector";
 
 const BOUNDARY_FIELD_ENTRY = path.join(REPOSITORY_ROOT, "defense", "boundary", "main-field.ts");
 const APP_FIELD_ENTRY = path.join(REPOSITORY_ROOT, "defense", "origin", "app-main-field.ts");
@@ -111,7 +111,7 @@ type BoundaryFinMessage = Extract<BoundaryMessage, { type: "fin_result" }>;
 type AppFinMessage = Extract<AppMessage, { type: "fin_result" }>;
 
 export class FieldBoundaryProcess extends FieldChild<EventFrame<BoundaryEvent>, BoundaryFinMessage, BoundaryTick> {
-  static start(collector: Collector, init: Omit<BoundaryInit, "type"> & { telemetry: { tickMs: number } }, onTick: (tick: BoundaryTick) => void, timeoutMs = 20_000): Promise<FieldBoundaryProcess> {
+  static start(collector: CollectorSink, init: Omit<BoundaryInit, "type"> & { telemetry: { tickMs: number } }, onTick: (tick: BoundaryTick) => void, timeoutMs = 20_000): Promise<FieldBoundaryProcess> {
     const hooks: Hooks<EventFrame<BoundaryEvent>, BoundaryFinMessage, BoundaryTick> = {
       frame: (frame) => collector.ingestBoundaryFrame(frame),
       fin: (fin) => collector.boundaryFinished({ drained: fin.drained, channel: fin.channel, stats: fin.stats }),
@@ -126,7 +126,7 @@ export class FieldBoundaryProcess extends FieldChild<EventFrame<BoundaryEvent>, 
 }
 
 export class FieldAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMessage, AppTick> {
-  static start(collector: Collector, init: Omit<AppInit, "type"> & { telemetry: { tickMs: number } }, onTick: (tick: AppTick) => void, timeoutMs = 20_000): Promise<FieldAppProcess> {
+  static start(collector: CollectorSink, init: Omit<AppInit, "type"> & { telemetry: { tickMs: number } }, onTick: (tick: AppTick) => void, timeoutMs = 20_000): Promise<FieldAppProcess> {
     const hooks: Hooks<EventFrame<AppEvent>, AppFinMessage, AppTick> = {
       frame: (frame) => collector.ingestAppFrame(frame),
       fin: (fin) => collector.appFinished({ drained: fin.drained, channel: fin.channel, stats: fin.stats }),
@@ -141,7 +141,7 @@ export class FieldAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMess
 }
 
 export class NextAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMessage, never> {
-  static start(collector: Collector, init: Omit<AppInit, "type">, inquiry?: InquiryLabConfig, appSlot?: string): Promise<NextAppProcess> {
+  static start(collector: CollectorSink, init: Omit<AppInit, "type">, inquiry?: InquiryLabConfig, appSlot?: string): Promise<NextAppProcess> {
     if (appSlot && inquiry) throw new Error("Isolated app placement supports the private read deployment");
     const hooks: Hooks<EventFrame<AppEvent>, AppFinMessage, never> = {
       frame: (frame) => collector.ingestAppFrame(frame),
