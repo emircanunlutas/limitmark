@@ -41,7 +41,7 @@ mTLS ingress → Plane → Origin Boundary ───────→ guarded Next
 collector ←──────────────────────────────────── app events over inherited IPC
 ```
 
-The supervisor owns a loopback TCP relay that streams bytes to a fixed filesystem Unix socket created by the guarded app. Only the connected Unix IPC stream crosses the launch socket via SCM_RIGHTS. The worker checks the channel family, type, peer UID on the launch connection, release identity and namespace cookie. It closes and unlinks the launch listener after accepting one connection. The app inherits the IPC stream and opens its own Unix HTTP listener. Trust rests on the operator's exclusive mount, service UID and image custody. The checkout exchange detects deployment mistakes. Request identity still comes from Plane and Boundary signatures, and the app receives only verification keys. Its sequence numbers, acknowledgements, counters and drain result travel directly to the collector.
+The supervisor owns a loopback TCP relay that streams bytes to a fixed filesystem Unix socket created by the guarded app. The relay pins the socket inode before serving. Only the connected Unix IPC stream crosses the launch socket via SCM_RIGHTS. The worker checks the channel family, type, peer UID on the launch connection, release identity and namespace cookie. It closes and unlinks the launch listener after accepting one connection. The app inherits the IPC stream and opens its own Unix HTTP listener. Trust rests on the operator's exclusive mount, service UID and image custody. The checkout exchange detects deployment mistakes. Request identity still comes from Plane and Boundary signatures, and the app receives only verification keys. Its sequence numbers, acknowledgements, counters and drain result travel directly to the collector.
 
 ```sh
 # App container
@@ -66,7 +66,9 @@ docker build -f "$context/lab/defense/private-browser/Dockerfile" -t "lm-app-slo
 
 bash tests/private-app-slot.sh "lm-app-slot:$sha" ../slot-read read
 bash tests/private-app-slot.sh "lm-app-slot:$sha" ../slot-loss app-loss
-bash tests/private-app-slot.sh "lm-app-slot:$sha" ../slot-shared shared-net
+for mode in shared-net app-term supervisor-loss legacy; do
+    bash tests/private-app-slot.sh "lm-app-slot:$sha" "../slot-$mode" "$mode"
+done
 ```
 
 The checks use a fresh directory for each result and remove their containers and run volumes on exit. The read test saves the client observations, reconciled decisions, journal, summary and isolation observations. The app-loss test kills the app container after two responses and checks that the run is incomplete. The shared-net test intentionally places both processes in one network namespace and requires startup rejection before ingress is ready. This topology shares a kernel and a trusted Docker operator. Deployment across independent machines requires another transport.

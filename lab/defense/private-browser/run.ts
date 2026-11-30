@@ -2,7 +2,7 @@ import net from "node:net";
 import { once } from "node:events";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { REPOSITORY_ROOT } from "../../evidence/manifest";
 import { assertEvidenceSafe } from "../../evidence/redact";
@@ -38,6 +38,7 @@ async function run(port: number, tlsDir: string, evidenceDir: string, appSlot?: 
   const limits = { replayCapacity: hop.replayCapacity, bodyDeadlineMs: hop.bodyDeadlineMs };
 
   let app: NextAppProcess | undefined;
+  let endpointFd: number | undefined;
   let relay: net.Server | undefined;
   const connections = new Set<net.Socket>();
   let boundary: BoundaryProcess | undefined;
@@ -58,7 +59,12 @@ async function run(port: number, tlsDir: string, evidenceDir: string, appSlot?: 
     app = await NextAppProcess.start(collector, trust.appInit(limits), undefined, appSlot);
     let appPort = app.port;
     if (appSlot) {
-      const socketPath = path.join(appSlot, "http.sock");
+      // Pin the inode before serving. A later rename in the shared slot cannot
+      // redirect the relay. Linux O_PATH opens the socket without connecting.
+      const O_PATH = 0o10000000;
+      endpointFd = openSync(path.join(appSlot, "http.sock"), O_PATH | constants.O_NOFOLLOW);
+      if (!fstatSync(endpointFd).isSocket()) throw new Error("Expected a Unix socket in the private slot");
+      const socketPath = `/proc/self/fd/${endpointFd}`;
       relay = net.createServer(client => {
         const upstream = net.connect(socketPath);
         connections.add(client);
@@ -107,6 +113,7 @@ async function run(port: number, tlsDir: string, evidenceDir: string, appSlot?: 
     await boundary?.stop();
     for (const socket of connections) socket.destroy();
     if (relay?.listening) await new Promise<void>(resolve => relay!.close(() => resolve()));
+    if (endpointFd !== undefined) closeSync(endpointFd);
     await app?.stop();
     collector.freeze();
     journal = await collector.closeJournal();

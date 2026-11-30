@@ -53,7 +53,8 @@ def attach():
         conn.sendmsg([sha], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
         conn.settimeout(None)
         os.close(fd)
-        return 0 if conn.recv(16) == b"clean" else 1
+        require(conn.recv(16) == b"clean", "Private app worker rejected launch or exited unexpectedly")
+        return 0
 
 
 def launch(conn, directory):
@@ -110,6 +111,8 @@ def serve(directory):
             with connection:
                 return launch(connection, directory)
         finally:
+            if server.fileno() != -1:
+                os.unlink(address)
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(os.path.join(directory, "http.sock"))
 
