@@ -11,6 +11,12 @@ const posixPython = spawnSync("python3", ["-I", "-c", "import os, pwd; os.O_DIRE
 const skip = posixPython ? false : "POSIX python3 not available";
 const runtime = "134d71b1-f035-4889-9d29-b09649957a37";
 
+test("retention preserves mutated bytes and resumes interrupted custody transactions without duplicate index entries", { skip }, () => {
+  const result = spawnSync("python3", ["-I", path.resolve("tests/private-retention-fixtures.py"), script]);
+  assert.equal(result.status, 0, result.stderr.toString());
+  assert.match(result.stdout.toString(), /7 retention regression fixtures passed/);
+});
+
 function segment(root: string, name: string, files: { summary?: object; custody?: "match" | "mismatch" }) {
   const dir = path.join(root, "segments", name);
   mkdirSync(dir, { recursive: true });
@@ -38,7 +44,7 @@ const retention = (root: string, ...flags: string[]) => {
 test("retention classifies every segment and prunes only deposited ones whose receipt matches the local bytes", { skip }, () => {
   const root = mkdtempSync(path.join(tmpdir(), "lm-retention-"));
   try {
-    writeFileSync(path.join(root, "status.json"), JSON.stringify({ state: "running", runtime: { runId: runtime } }));
+    writeFileSync(path.join(root, "status.json"), JSON.stringify({ state: "running", updatedAt: new Date().toISOString(), runtime: { runId: runtime } }));
     const id = (n: number) => `00000000-0000-4000-8000-00000000000${n}`;
     segment(root, "20261130T170000Z-134d71b1-000001", { summary: sealed(id(1)), custody: "match" });
     segment(root, "20261130T170500Z-134d71b1-000002", { summary: sealed(id(2)), custody: "mismatch" });
