@@ -37,11 +37,11 @@ The optional fourth runner argument is an absolute directory for a one-use Unix 
 ```text
 Entry container                                App container (loopback only)
 mTLS ingress → Plane → Origin Boundary ───────→ guarded Next.js
-                       TCP to local listener    accepts on inherited socket
+                       TCP to local listener    accepts on private Unix socket
 collector ←──────────────────────────────────── app events over inherited IPC
 ```
 
-The supervisor binds an ephemeral IPv4 loopback port and keeps it reserved through handoff. Linux SCM_RIGHTS transfers the listening socket and the existing Node IPC endpoint. The application accepts connections on that socket in the supervisor's network namespace. Its own namespace has no route to any other service. Each side checks the Unix peer UID and exchanges its checkout SHA. The worker checks the listener address, type and kernel network namespace cookie before launching the app. Trust rests on the operator's exclusive mount, service UID and image custody. The checkout exchange detects deployment mistakes. Request identity still comes from Plane and Boundary signatures, and the app receives only verification keys. Its sequence numbers, acknowledgements, counters and drain result travel directly to the collector.
+The supervisor owns a loopback TCP relay that streams bytes to a fixed filesystem Unix socket created by the guarded app. Only the connected Unix IPC stream crosses the launch socket via SCM_RIGHTS. The worker checks the channel family, type, peer UID on the launch connection, release identity and namespace cookie. It closes and unlinks the launch listener after accepting one connection. The app inherits the IPC stream and opens its own Unix HTTP listener. Trust rests on the operator's exclusive mount, service UID and image custody. The checkout exchange detects deployment mistakes. Request identity still comes from Plane and Boundary signatures, and the app receives only verification keys. Its sequence numbers, acknowledgements, counters and drain result travel directly to the collector.
 
 ```sh
 # App container

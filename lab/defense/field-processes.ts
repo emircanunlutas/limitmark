@@ -47,23 +47,25 @@ class FieldChild<Frame extends EventFrame<BoundaryEvent> | EventFrame<AppEvent>,
     const spawnedAtMs = Date.now();
     const child = fork(entry, [], {
       cwd: REPOSITORY_ROOT, execArgv: process.execArgv, ...launch,
-      stdio: ["ignore", "ignore", "ignore", "ipc"], serialization: "json",
+      stdio: ["ignore", "ignore", launch?.execPath ? "inherit" : "ignore", "ipc"], serialization: "json",
     });
     return new Promise<Self>((resolve, reject) => {
       let instance: Self | null = null;
       const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error(`the ${name} did not become ready`)); }, timeoutMs);
+      const startupError = (error: Error) => { clearTimeout(timer); reject(error); };
       const early = (raw: unknown) => {
         const message = raw as { type: string; port?: number };
         if (message.type === "ready" && typeof message.port === "number") {
           clearTimeout(timer);
           child.off("message", early);
+          child.off("error", startupError);
           instance = make(child, message.port, spawnedAtMs);
           resolve(instance);
         }
       };
       child.on("message", early);
       child.once("exit", () => { if (instance === null) { clearTimeout(timer); reject(new Error(`the ${name} exited before it was ready`)); } });
-      child.once("error", error => { clearTimeout(timer); reject(error); });
+      child.once("error", startupError);
       child.send(init);
     });
   }

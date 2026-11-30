@@ -1,6 +1,7 @@
 #!/usr/bin/python3
-"""One-shot Linux handoff of the app's Node IPC channel and HTTP listener."""
+"""One-shot Linux handoff of the app's Node IPC channel."""
 import array
+import signal
 import contextlib
 import os
 import pathlib
@@ -49,44 +50,37 @@ def attach():
         conn.settimeout(10)
         sha = release()
         require(conn.recv(128) == sha, "Unexpected application release")
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            listener.listen(128)
-            conn.sendmsg([sha], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
-                                         array.array("i", [fd, listener.fileno()]))])
+        conn.sendmsg([sha], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
         conn.settimeout(None)
         os.close(fd)
         return 0 if conn.recv(16) == b"clean" else 1
 
 
-def launch(conn):
+def launch(conn, directory):
     check_peer(conn)
     conn.settimeout(10)
     sha = release()
     conn.sendall(sha)
-    message, entries, flags, _ = conn.recvmsg(128, socket.CMSG_SPACE(8))
+    message, entries, flags, _ = conn.recvmsg(128, socket.CMSG_SPACE(4))
     require(flags == 0 and len(entries) == 1, "Incomplete slot handoff")
     level, kind, data = entries[0]
-    require((level, kind, len(data)) == (socket.SOL_SOCKET, socket.SCM_RIGHTS, 8),
-            "Expected exactly two socket descriptors")
-    ipc, http = struct.unpack("2i", data)
-    with socket.socket(fileno=ipc) as channel, socket.socket(fileno=http) as listener:
+    require((level, kind, len(data)) == (socket.SOL_SOCKET, socket.SCM_RIGHTS, 4),
+            "Expected one IPC descriptor")
+    ipc, = struct.unpack("i", data)
+    with socket.socket(fileno=ipc) as channel:
         require(message == sha, "Unexpected supervisor release")
-        # Linux SO_NETNS_COOKIE identifies the namespace of the open socket itself.
+        require(channel.family == socket.AF_UNIX and channel.type == socket.SOCK_STREAM,
+                "Expected Unix IPC stream")
+        channel.getpeername()
         cookie = getattr(socket, "SO_NETNS_COOKIE", 71)
-        with socket.socket() as local:
-            require(listener.getsockopt(socket.SOL_SOCKET, cookie, 8) != local.getsockopt(socket.SOL_SOCKET, cookie, 8),
-                    "App and listener share a network namespace")
-        require(channel.family == socket.AF_UNIX and channel.type == socket.SOCK_STREAM
-                and listener.family == socket.AF_INET and listener.type == socket.SOCK_STREAM
-                and listener.getsockname()[0] == "127.0.0.1"
-                and listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN),
-                "Unexpected app descriptor type or bind")
+        with socket.socket(socket.AF_UNIX) as local:
+            require(channel.getsockopt(socket.SOL_SOCKET, cookie, 8) != local.getsockopt(socket.SOL_SOCKET, cookie, 8),
+                    "App and supervisor share a network namespace")
         env = {"PATH": os.defpath + ":/usr/local/bin", "NODE_ENV": "production",
                "NEXT_TELEMETRY_DISABLED": "1", "NODE_CHANNEL_FD": str(ipc),
-               "NODE_CHANNEL_SERIALIZATION_MODE": "json", "LIMITMARK_APP_LISTEN_FD": str(http)}
+               "NODE_CHANNEL_SERIALIZATION_MODE": "json", "LIMITMARK_APP_SOCKET": os.path.join(directory, "http.sock")}
         app = subprocess.Popen(["node", "--import", "tsx", str(HERE.parent / "next-app-main.ts")],
-                               pass_fds=(ipc, http), env=env, stdin=subprocess.DEVNULL)
+                               pass_fds=(ipc,), env=env, stdin=subprocess.DEVNULL)
     try:
         while app.poll() is None:
             if select.select([conn], [], [], 0.1)[0]:
@@ -111,14 +105,21 @@ def serve(directory):
             server.listen(1)
             server.settimeout(60)
             connection, _ = server.accept()
+            server.close()
+            os.unlink(address)
             with connection:
-                return launch(connection)
+                return launch(connection, directory)
         finally:
             with contextlib.suppress(FileNotFoundError):
-                os.unlink(address)
+                os.unlink(os.path.join(directory, "http.sock"))
+
+
+def terminate(_signum, _frame):
+    raise SystemExit(1)
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "serve":
+        signal.signal(signal.SIGTERM, terminate)
         sys.exit(serve(sys.argv[2]))
     sys.exit(attach())

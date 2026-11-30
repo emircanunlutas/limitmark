@@ -1,3 +1,5 @@
+import net from "node:net";
+import { once } from "node:events";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -36,6 +38,8 @@ async function run(port: number, tlsDir: string, evidenceDir: string, appSlot?: 
   const limits = { replayCapacity: hop.replayCapacity, bodyDeadlineMs: hop.bodyDeadlineMs };
 
   let app: NextAppProcess | undefined;
+  let relay: net.Server | undefined;
+  const connections = new Set<net.Socket>();
   let boundary: BoundaryProcess | undefined;
   let plane: PlaneProcess | undefined;
   let ingress: ReturnType<typeof createPrivateBrowserIngress> | undefined;
@@ -52,7 +56,28 @@ async function run(port: number, tlsDir: string, evidenceDir: string, appSlot?: 
   let journal: Awaited<ReturnType<Collector["closeJournal"]>>;
   try {
     app = await NextAppProcess.start(collector, trust.appInit(limits), undefined, appSlot);
-    boundary = await BoundaryProcess.start(collector, trust.boundaryInit(app.port, {
+    let appPort = app.port;
+    if (appSlot) {
+      const socketPath = path.join(appSlot, "http.sock");
+      relay = net.createServer(client => {
+        const upstream = net.connect(socketPath);
+        connections.add(client);
+        const close = () => {
+          client.destroy();
+          upstream.destroy();
+          connections.delete(client);
+        };
+        client.on("error", close).once("close", close);
+        upstream.on("error", close).once("close", close);
+        client.setTimeout(8_000, close);
+        client.pipe(upstream).pipe(client);
+      });
+      relay.maxConnections = 256;
+      relay.listen(0, "127.0.0.1");
+      await once(relay, "listening");
+      appPort = (relay.address() as net.AddressInfo).port;
+    }
+    boundary = await BoundaryProcess.start(collector, trust.boundaryInit(appPort, {
       ...limits, forwardTimeoutMs: 5_000, baLifetimeMs: hop.baLifetimeMs,
     }));
     plane = await PlaneProcess.start(collector, {
@@ -80,6 +105,8 @@ async function run(port: number, tlsDir: string, evidenceDir: string, appSlot?: 
     await ingress?.close();
     await plane?.stop();
     await boundary?.stop();
+    for (const socket of connections) socket.destroy();
+    if (relay?.listening) await new Promise<void>(resolve => relay!.close(() => resolve()));
     await app?.stop();
     collector.freeze();
     journal = await collector.closeJournal();

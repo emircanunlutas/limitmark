@@ -4,7 +4,7 @@ set -euo pipefail
 image=${1:?local candidate image}
 output=${2:?new evidence directory}
 mode=${3:-read}
-[[ "$mode" == read || "$mode" == app-loss || "$mode" == shared-net ]]
+[[ "$mode" == read || "$mode" == app-loss || "$mode" == shared-net || "$mode" == supervisor-loss || "$mode" == app-term || "$mode" == legacy ]]
 umask 077
 mkdir "$output"
 run="lm-slot-$(date +%s)-$$-$RANDOM"
@@ -44,6 +44,9 @@ docker run --rm "${runtime[@]}" --network none --user 0:0 --cap-add CHOWN \
     cp /tmp/client.key /tmp/client.crt /tmp/server-ca.crt /client/
     chmod 700 /slot /out /tls /client
     chown -R 1000:1000 /slot /out /tls /client'
+slot_args=()
+if [[ "$mode" != legacy ]]; then
+slot_args=(/slot)
 docker run -d --name "$app" "${runtime[@]}" --network none -v "$run-slot:/slot" "$image" \
     python3 lab/defense/private-browser/app-slot.py serve /slot >/dev/null
 containers+=("$app")
@@ -52,15 +55,16 @@ for _ in {1..40}; do
     sleep .25
 done
 docker exec "$app" test -S /slot/app-slot.sock
+fi
 edge_network=none
 if [[ "$mode" == shared-net ]]; then edge_network="container:$app"; fi
 docker run -d --name "$edge" "${runtime[@]}" --network "$edge_network" -v "$run-slot:/slot:ro" \
     -v "$run-tls:/tls:ro" -v "$run-evidence:/out" "$image" \
-    node --import tsx lab/defense/private-browser/run.ts 18443 /tls /out/run /slot >/dev/null
+    node --import tsx lab/defense/private-browser/run.ts 18443 /tls /out/run "${slot_args[@]}" >/dev/null
 containers+=("$edge")
 if [[ "$mode" == shared-net ]]; then
     [[ $(docker wait "$edge") != 0 && $(docker wait "$app") != 0 ]]
-    docker logs "$app" 2>&1 | grep -q 'App and listener share a network namespace'
+    docker logs "$app" 2>&1 | grep -q 'App and supervisor share a network namespace'
     if docker logs "$edge" 2>&1 | grep -q '"ready":true'; then exit 1; fi
     exit 0
 fi
@@ -70,12 +74,31 @@ for _ in {1..60}; do
     sleep .25
 done
 docker logs "$edge" 2>&1 | grep -q '"ready":true'
+if [[ "$mode" != legacy ]]; then
 for c in "$edge" "$app"; do
     docker inspect -f '{{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.Config.User}}' "$c"
     docker exec "$c" readlink /proc/self/ns/net
 done > "$output/isolation.txt"
 [[ $(docker exec "$edge" readlink /proc/self/ns/net) != "$(docker exec "$app" readlink /proc/self/ns/net)" ]]
 docker exec "$app" sh -ec 'test ! -e /tls/server.key && test ! -d /out/run && test ! -e /var/run/docker.sock'
+
+docker exec "$app" python3 -c '
+import errno, pathlib, socket
+assert not pathlib.Path("/slot/app-slot.sock").exists()
+assert pathlib.Path("/slot/http.sock").is_socket()
+with socket.socket() as client:
+    client.settimeout(2)
+    assert client.connect_ex(("127.0.0.1",18443)) == errno.ECONNREFUSED'
+docker exec "$edge" cat /proc/net/tcp /proc/net/tcp6 > "$output/supervisor-tcp.txt"
+docker exec -i "$app" python3 -c '
+import os, pathlib, sys
+pid, = pathlib.Path("/proc/1/task/1/children").read_text().split()
+fds = [os.readlink(p) for p in pathlib.Path("/proc",pid,"fd").iterdir()]
+sockets = {fd for fd in fds if fd.startswith("socket:[")}
+inet = {"socket:["+line.split()[9]+"]" for line in sys.stdin if line.split()[0]!="sl"}
+assert len(sockets)>=2 and inet and sockets.isdisjoint(inet)
+print("No application FD matches a supervisor TCP socket")' < "$output/supervisor-tcp.txt" >> "$output/isolation.txt"
+fi
 
 # The verifier shares only the entry loopback namespace and client credentials.
 docker run --rm "${runtime[@]}" --network "container:$edge" -v "$run-client:/client:ro" \
@@ -106,15 +129,22 @@ for route in ["/", "/admin"]:
         assert 400 <= status < 500
     rows.append(dict(status=status, receipt=receipt))
 print(json.dumps(rows))' > "$output/client.json"
-if [[ "$mode" == app-loss ]]; then
+if [[ "$mode" == supervisor-loss ]]; then
+    docker kill "$edge" >/dev/null
+    timeout 12 docker wait "$app" >/dev/null
+    exit 0
+elif [[ "$mode" == app-term ]]; then
+    docker kill --signal TERM "$app" >/dev/null
+elif [[ "$mode" == app-loss ]]; then
     docker kill "$app" >/dev/null
 else
     docker kill --signal TERM "$edge" >/dev/null
 fi
 code=$(docker wait "$edge")
 docker cp "$edge:/out/run/." "$output/"
-if [[ "$mode" == read ]]; then
-    [[ "$code" == 0 && $(docker wait "$app") == 0 ]]
+if [[ "$mode" == read || "$mode" == legacy ]]; then
+    [[ "$code" == 0 ]]
+    if [[ "$mode" == read ]]; then [[ $(docker wait "$app") == 0 ]]; fi
     docker run --rm -i "${runtime[@]}" --network none -v "$run-evidence:/out:ro" "$image" sh -ec '
         cat >/tmp/client.json
         node --import tsx lab/defense/private-browser/verify.ts /out/run /tmp/client.json
