@@ -12,7 +12,7 @@ import type { AppEvent, BoundaryEvent, EventFrame } from "../../defense/core/led
 import type { BoundaryInit, BoundaryMessage } from "../../defense/boundary/protocol";
 import type { AppControl, AppFault, AppInit, AppMessage } from "../../defense/origin/app-protocol";
 import { REPOSITORY_ROOT } from "../evidence/manifest";
-import type { CollectorSink } from "./collector";
+import type { Collector } from "./collector";
 
 const BOUNDARY_ENTRY = path.join(REPOSITORY_ROOT, "defense", "boundary", "main.ts");
 const APP_ENTRY = path.join(REPOSITORY_ROOT, "defense", "origin", "app-main.ts");
@@ -109,7 +109,7 @@ type BoundaryFinMessage = Extract<BoundaryMessage, { type: "fin_result" }>;
 type AppFinMessage = Extract<AppMessage, { type: "fin_result" }>;
 
 export class BoundaryProcess extends Child<EventFrame<BoundaryEvent>, BoundaryFinMessage> {
-  static start(collector: CollectorSink, init: Omit<BoundaryInit, "type">, timeoutMs = 20_000): Promise<BoundaryProcess> {
+  static start(collector: Collector, init: Omit<BoundaryInit, "type">, timeoutMs = 20_000): Promise<BoundaryProcess> {
     return Child.spawn<EventFrame<BoundaryEvent>, BoundaryFinMessage, BoundaryProcess>(
       BOUNDARY_ENTRY, { type: "init", ...init } satisfies BoundaryInit, "origin boundary",
       {
@@ -120,7 +120,7 @@ export class BoundaryProcess extends Child<EventFrame<BoundaryEvent>, BoundaryFi
       (child, port, spawnedAtMs) => new BoundaryProcess(child, port, spawnedAtMs, collector), timeoutMs,
     );
   }
-  private constructor(child: ChildProcess, port: number, spawnedAtMs: number, collector: CollectorSink) {
+  private constructor(child: ChildProcess, port: number, spawnedAtMs: number, collector: Collector) {
     super(child, port, spawnedAtMs, {
       frame: (frame) => collector.ingestBoundaryFrame(frame),
       fin: (fin) => collector.boundaryFinished({ drained: fin.drained, channel: fin.channel, stats: fin.stats }),
@@ -130,7 +130,7 @@ export class BoundaryProcess extends Child<EventFrame<BoundaryEvent>, BoundaryFi
 }
 
 export class AppProcess extends Child<EventFrame<AppEvent>, AppFinMessage> {
-  static start(collector: CollectorSink, init: Omit<AppInit, "type">, timeoutMs = 20_000): Promise<AppProcess> {
+  static start(collector: Collector, init: Omit<AppInit, "type">, timeoutMs = 20_000): Promise<AppProcess> {
     return Child.spawn<EventFrame<AppEvent>, AppFinMessage, AppProcess>(
       APP_ENTRY, { type: "init", ...init } satisfies AppInit, "protected app",
       {
@@ -141,7 +141,7 @@ export class AppProcess extends Child<EventFrame<AppEvent>, AppFinMessage> {
       (child, port, spawnedAtMs) => new AppProcess(child, port, spawnedAtMs, collector), timeoutMs,
     );
   }
-  private constructor(child: ChildProcess, port: number, spawnedAtMs: number, collector: CollectorSink) {
+  private constructor(child: ChildProcess, port: number, spawnedAtMs: number, collector: Collector) {
     super(child, port, spawnedAtMs, {
       frame: (frame) => collector.ingestAppFrame(frame),
       fin: (fin) => collector.appFinished({ drained: fin.drained, channel: fin.channel, stats: fin.stats }),

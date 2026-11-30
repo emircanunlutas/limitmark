@@ -7,7 +7,7 @@ import net from "node:net";
 import { once } from "node:events";
 import { closeSync, constants, fstatSync, openSync } from "node:fs";
 import path from "node:path";
-import type { CollectorSink } from "../collector";
+import type { Collector, CollectorSink } from "../collector";
 import { BA0_COLLAPSE_LOCAL_V1 } from "../collapse-thresholds";
 import { NextAppProcess } from "../field-processes";
 import { HopTrustRoot } from "../hop-keys";
@@ -82,7 +82,9 @@ export async function startDefenseChain(sink: CollectorSink, assets: readonly st
       await once(relay, "listening");
       appPort = (relay.address() as net.AddressInfo).port;
     }
-    boundary = await BoundaryProcess.start(sink, trust.boundaryInit(appPort, {
+    // origin-processes.ts is an accepted file pinned byte-identical (tests/defense-slice3-static.test.ts), so it still names the
+    // Collector class. Its handle calls only ingestBoundaryFrame, boundaryFinished and boundaryExited, which every CollectorSink has.
+    boundary = await BoundaryProcess.start(sink as Collector, trust.boundaryInit(appPort, {
       ...limits, forwardTimeoutMs: 5_000, baLifetimeMs: hop.baLifetimeMs,
     }));
     plane = await PlaneProcess.start(sink, {
