@@ -32,6 +32,11 @@ export type BoundaryOptions = {
   appId: string;
   limits: BoundaryLimits;
   emit: (event: Omit<BoundaryEvent, "seq" | "t">) => number;
+  /**
+   * Continuous evidence only (core/finality.ts): false refuses a request of an already fenced evidence segment, without forwarding it
+   * and without any event. It can only add refusals. Absent in every other composition.
+   */
+  admit?: (nonce: string) => boolean;
   /** Injected for tests; the process entry uses the real clocks. */
   now?: () => number;
   mono?: () => number;
@@ -113,6 +118,7 @@ export function createBoundary(options: BoundaryOptions): Boundary {
 
   /** One uniform answer for every authentication failure: same status, no body, connection closed. The reason exists only in telemetry. */
   function refuse(res: http.ServerResponse, refused: Refused): void {
+    if (refused.nonce !== null && options.admit?.(refused.nonce) === false) { refuseFenced(res); return; }
     counters.arrived++;
     counters.rejected++;
     rejectedByReason[refused.reason] = (rejectedByReason[refused.reason] ?? 0) + 1;
@@ -133,6 +139,7 @@ export function createBoundary(options: BoundaryOptions): Boundary {
       crossCheck: (claims) => claims.pairs.every(([name, value]) => req.headers[name] === value) && (["content-type", "host", "origin"] as const).every((name) => req.headers[name] === undefined || claims.pairs.some(([key]) => key === name)),
     });
     if (!outcome.ok) { refuse(res, outcome); return; }
+    if (options.admit?.(outcome.nonce) === false) { refuseFenced(res); return; }
 
     const nonce = outcome.nonce;
     counters.arrived++;
@@ -157,6 +164,13 @@ export function createBoundary(options: BoundaryOptions): Boundary {
     await closed;
     if (res.writableFinished) { counters.responded++; options.emit({ nonce, kind: "BOUNDARY_RESPONDED", status: res.statusCode }); }
     else { counters.aborted++; options.emit({ nonce, kind: "BOUNDARY_ABORTED" }); }
+  }
+
+  /** A request of a fenced segment: the uniform refusal answer, no event and no forward. Synchronous with the admission check. */
+  function refuseFenced(res: http.ServerResponse): void {
+    if (res.writableEnded || res.destroyed) return;
+    res.writeHead(403, { "content-length": 0, connection: "close", "x-ba0-outcome": "refused" });
+    res.end();
   }
 
   function sendStatus(res: http.ServerResponse, status: number, label: string): void {

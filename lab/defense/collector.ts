@@ -23,6 +23,7 @@ import type { PlaneAdvisory } from "../../defense/plane/protocol";
 import type { BoundaryStats } from "../../defense/boundary/protocol";
 import type { AppFinStats } from "../../defense/origin/app-protocol";
 import type { ChannelStats } from "../../defense/core/ledger";
+import type { FinalityReport } from "../../defense/core/finality";
 import { assertEvidenceSafe } from "../evidence/redact";
 import type { ExternalReducer } from "./external-reducer";
 
@@ -93,9 +94,10 @@ class Journal {
   }
 }
 
-export type PlaneFin = { drained: boolean; channel: ChannelStats; advisory: PlaneAdvisory };
-export type BoundaryFin = { drained: boolean; channel: ChannelStats; stats: BoundaryStats };
-export type AppFin = { drained: boolean; channel: ChannelStats; stats: AppFinStats };
+/** `finality` is present only when the FIN carried an evidence-finality fence (continuous evidence; defense/core/finality.ts). */
+export type PlaneFin = { drained: boolean; channel: ChannelStats; advisory: PlaneAdvisory; finality?: FinalityReport };
+export type BoundaryFin = { drained: boolean; channel: ChannelStats; stats: BoundaryStats; finality?: FinalityReport };
+export type AppFin = { drained: boolean; channel: ChannelStats; stats: AppFinStats; finality?: FinalityReport };
 
 /**
  * What the child-process handles deliver to: every frame, FIN and unrequested exit of the Plane, Boundary and App streams. A Collector is
@@ -424,6 +426,15 @@ export class Collector implements CollectorSink {
   }
 
   async closeJournal(): Promise<JournalSummary | null> { return this.journal ? this.journal.close() : null; }
+
+  /**
+   * A journal row that belongs to no request of this ledger (it has no `rid`, so a verifier never joins it to a receipt): the continuous
+   * router records here the events that arrive for in-progress requests of an earlier segment sealed without finality.
+   */
+  note(entry: Record<string, unknown>): void {
+    if (this.frozen) return;
+    this.journal?.append(entry);
+  }
 
   /** Journal bytes accepted so far (0 without a journal); lets a router close a segment before the journal cap. */
   get journalBytes(): number { return this.journal?.size ?? 0; }

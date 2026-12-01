@@ -12,14 +12,18 @@
  *    (pruning of deposited segments happens outside this process; incomplete evidence is never deleted here);
  *  - ingress: 16 requests in flight, 32 connections, 16 requests per connection, 8 s response deadline (ingress.ts).
  *
- * Lifecycle: SIGTERM or SIGINT closes the ingress, seals every segment (reason "operator") and exits 0. If any defensive process exits
- * or a summary cannot be written, the runtime closes the ingress, seals what it has (reason "service-exited", never complete) and exits 1
- * so that the supervisor starts a fresh runtime (new keys, new runtime id). There is no in-process restart of a defensive process.
- * Usage errors exit 64; a runtime that could not start exits 70.
+ * Lifecycle: SIGTERM or SIGINT closes the ingress, seals every segment (reason "operator") and exits 0. If any defensive process exits,
+ * a summary cannot be written or a producer breaks a finality fence, the runtime closes the ingress, seals what it has (reason
+ * "service-exited", never complete) and exits 1 so that the supervisor starts a fresh runtime (new keys, new runtime id). There is no
+ * in-process restart of a defensive process. Usage errors exit 64; a runtime that could not start exits 70.
+ *
+ * Producer finality: every segment is fenced at the Plane, Boundary and app before its summary is written (segments.ts,
+ * defense/core/finality.ts), so ordinary rotation never restarts a process. A segment that a later event contradicts despite its fence
+ * gets a `finality-violation.json` marker in its directory (host retention then holds it; the marker can never authorize a deletion).
  */
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { lstatSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { REPOSITORY_ROOT } from "../../evidence/manifest";
 import { staticAssetTargets } from "../browser-scope";
@@ -94,12 +98,24 @@ async function main(port: number, tlsDir: string, root: string, appSlot: string 
   const log = (event: Record<string, unknown>) => console.log(JSON.stringify({ at: new Date().toISOString(), ...event }));
   const router = new SegmentRouter({
     root, gitSha, runtimeId, ...(appSlot && { appPlacement: "isolated-linux-slot" as const }), limits,
-    checkpoint: timeoutMs => chain ? chain.finish(timeoutMs) : Promise.resolve(),
+    checkpoint: (timeoutMs, fence) => chain ? chain.finish(timeoutMs, fence) : Promise.resolve(),
     store: () => verdict,
     edge: () => ingress?.counts() ?? { tlsErrors: 0, httpRefusals: 0, busyRefusals: 0, evidenceRefusals: 0, admitted: 0 },
     onFailure: detail => { log({ event: "runtime-failure", detail: detail.slice(0, 120) }); stop("service-exited"); },
+    onViolation: violated => markViolation(violated),
     log: event => { log(event); writeStatus(); },
   });
+
+  /** Best effort: a violated segment still on local disk is marked for retention (and the status lists it in any case). */
+  function markViolation(violated: { seq: number; name: string; runId: string }) {
+    if (!/^\d{8}T\d{6}Z-[0-9a-f]{8}-\d{6}$/.test(violated.name)) return;
+    const dir = path.join(root, "segments", violated.name);
+    try {
+      if (!existsSync(dir)) return;
+      const marker = { schema: "private-browser-finality-violation-v1", runId: violated.runId, segment: violated.seq, runtime: { runId: runtimeId }, detectedAt: new Date().toISOString() };
+      writeFileSync(path.join(dir, "finality-violation.json"), JSON.stringify(marker) + "\n", { mode: 0o600, flag: "wx" });
+    } catch { /* the violation is also in the status, every live segment and the runtime's exit status */ }
+  }
 
   function writeStatus() {
     const status = {

@@ -15,15 +15,21 @@ const RESPONSE_DEADLINE_MS = 8_000;
 
 /** Where the ingress records each request it forwards. Admission is refused when no record can be reserved. */
 export type IngressLedger = {
-  /** Reserves the request's evidence record before dispatch. Returns the client receipt, or null when the request cannot be recorded. */
-  reserve(nonce: string, meta: RequestMeta): string | null;
+  /**
+   * Reserves the request's evidence record before dispatch and chooses its correlation id (the continuous ledger puts the evidence
+   * segment in it). Returns the id and the client receipt, or null when the request cannot be recorded.
+   */
+  reserve(meta: RequestMeta): { nonce: string; receipt: string } | null;
   completed(nonce: string, outcome: { result: ClientResultKind; status?: number; outcomeHeader?: string; latencyMs: number }): void;
 };
 
 /** The finite run: one collector for the whole run; receipts are `<runId>.<rid>`. */
 export function runLedger(collector: Collector, runId: string): IngressLedger {
   return {
-    reserve: (nonce, meta) => (collector.sent(nonce, meta) ? runId + "." + collector.recordFor(nonce)!.rid : null),
+    reserve: meta => {
+      const nonce = newNonce();
+      return collector.sent(nonce, meta) ? { nonce, receipt: runId + "." + collector.recordFor(nonce)!.rid } : null;
+    },
     completed: (nonce, outcome) => collector.clientCompleted(nonce, outcome),
   };
 }
@@ -94,14 +100,13 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
       return empty(res, 503);
     }
 
-    const nonce = newNonce();
     const scenario = pages.has(target) ? "document" : assets.has(target) ? "static-asset" : "other-read";
-    const reserved = ledger.reserve(nonce, { lane: "protected", phase: "private-browser", cls: "canary", scenario, journey: null, step: null, method: "GET" });
+    const reserved = ledger.reserve({ lane: "protected", phase: "private-browser", cls: "canary", scenario, journey: null, step: null, method: "GET" });
     if (reserved === null) {
       counts.evidenceRefusals++;
       return empty(res, 503);
     }
-    const receipt: string = reserved;
+    const { nonce, receipt } = reserved;
     counts.admitted++;
     const started = performance.now();
     inFlight++;

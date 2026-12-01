@@ -2,28 +2,34 @@
  * The private-browser defense chain behind the HTTPS ingress: the guarded Next app, an optional relay to its isolated Unix socket, the
  * Origin Boundary and the Plane (L1/L2). Shared by the finite run (run.ts) and the continuous runtime (continuous.ts) so that both start
  * and stop exactly the same processes with the same limits. Every event of every process goes to `sink`.
+ *
+ * The continuous runtime passes an evidence-finality fence with each checkpoint (defense/core/finality.ts); the finite run never does, and
+ * then every process answers exactly as before.
  */
 import net from "node:net";
 import { once } from "node:events";
 import { closeSync, constants, fstatSync, openSync } from "node:fs";
 import path from "node:path";
-import type { Collector, CollectorSink } from "../collector";
+import type { FenceRequest } from "../../../defense/core/finality";
+import type { CollectorSink } from "../collector";
 import { BA0_COLLAPSE_LOCAL_V1 } from "../collapse-thresholds";
-import { NextAppProcess } from "../field-processes";
+import { ChainBoundaryProcess, NextAppProcess } from "../field-processes";
 import { HopTrustRoot } from "../hop-keys";
-import { BoundaryProcess } from "../origin-processes";
 import { PLANE_L2_ENTRY, PlaneProcess } from "../plane-process";
 
 export type DefenseChain = {
   readonly plane: PlaneProcess;
-  readonly boundary: BoundaryProcess;
+  readonly boundary: ChainBoundaryProcess;
   readonly app: NextAppProcess;
   /** True once any of the three processes exited. */
   readonly exited: boolean;
-  /** Asks each process to drain its event channel and report its counters. The processes keep serving. */
-  finish(timeoutMs: number): Promise<{
+  /**
+   * Asks each process to drain its event channel and report its counters. The processes keep serving. With a `fence`, each process
+   * first fences that evidence segment and reports its finality.
+   */
+  finish(timeoutMs: number, fence?: FenceRequest): Promise<{
     plane: Awaited<ReturnType<PlaneProcess["finish"]>>;
-    boundary: Awaited<ReturnType<BoundaryProcess["finish"]>>;
+    boundary: Awaited<ReturnType<ChainBoundaryProcess["finish"]>>;
     app: Awaited<ReturnType<NextAppProcess["finish"]>>;
   }>;
   /** Stops the Plane, then the Boundary, then the relay, then the app. */
@@ -39,7 +45,7 @@ export async function startDefenseChain(sink: CollectorSink, assets: readonly st
   let endpointFd: number | undefined;
   let relay: net.Server | undefined;
   const connections = new Set<net.Socket>();
-  let boundary: BoundaryProcess | undefined;
+  let boundary: ChainBoundaryProcess | undefined;
   let plane: PlaneProcess | undefined;
 
   async function stop() {
@@ -82,9 +88,8 @@ export async function startDefenseChain(sink: CollectorSink, assets: readonly st
       await once(relay, "listening");
       appPort = (relay.address() as net.AddressInfo).port;
     }
-    // origin-processes.ts is an accepted file pinned byte-identical (tests/defense-slice3-static.test.ts), so it still names the
-    // Collector class. Its handle calls only ingestBoundaryFrame, boundaryFinished and boundaryExited, which every CollectorSink has.
-    boundary = await BoundaryProcess.start(sink as Collector, trust.boundaryInit(appPort, {
+    // The same Slice-2 boundary entry as origin-processes.ts (pinned byte-identical), through a handle that can carry a fence.
+    boundary = await ChainBoundaryProcess.start(sink, trust.boundaryInit(appPort, {
       ...limits, forwardTimeoutMs: 5_000, baLifetimeMs: hop.baLifetimeMs,
     }));
     plane = await PlaneProcess.start(sink, {
@@ -99,9 +104,9 @@ export async function startDefenseChain(sink: CollectorSink, assets: readonly st
   return {
     ...started,
     get exited() { return started.app.hasExited || started.boundary.hasExited || started.plane.hasExited; },
-    async finish(timeoutMs) {
+    async finish(timeoutMs, fence) {
       const [planeFin, boundaryFin, appFin] = await Promise.all([
-        started.plane.finish(timeoutMs), started.boundary.finish(timeoutMs), started.app.finish(timeoutMs),
+        started.plane.finish(timeoutMs, fence), started.boundary.finish(timeoutMs, fence), started.app.finish(timeoutMs, fence),
       ]);
       return { plane: planeFin, boundary: boundaryFin, app: appFin };
     },

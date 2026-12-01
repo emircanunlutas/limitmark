@@ -64,10 +64,45 @@ const CLOCK_SECURITY_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
   "defense/core/replay-guard.ts": "37b3955b44a85fe39dd55479f32a10e248f5b43d361d7baa7aa6d258c05f3659",
 };
 
-test("Slice-1/2 files retain exact baseline pins except the reviewed, exactly pinned clock security amendment", () => {
+/**
+ * PR #86 evidence-finality amendment (contract `producer-fence-v1`, defense/core/finality.ts). The continuous runtime must be able to
+ * fence a sealed evidence segment at every producer: without it, a request whose Plane egress had already failed could still be admitted,
+ * forwarded and executed by the Boundary and App after its segment was sealed as complete (reproduced with the real processes). These three
+ * Boundary files add only: an OPTIONAL `admit` predicate that can turn an admission or an attributed refusal into an unattributed 403
+ * (never the reverse), the FIN's optional fence and its report, and the bookkeeping wrapper around the existing emitter. No signing, proof,
+ * replay, lifetime, routing, listener or control-message rule changes; without a fence (every other composition) behaviour is identical.
+ * The original baseline hashes remain above; the new bytes are pinned exactly, and the structural test below pins the amendment's shape.
+ */
+const FINALITY_FENCE_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
+  "defense/boundary/boundary.ts": "96250a8dd1010ad039a5d05b29d5d10dd61cf1159a3f4d415eddbfb44c7a31ac",
+  "defense/boundary/main.ts": "e96ba3f12fdb456104d9d723187c1e825b8b4961860bb68289beb4c4e9804b5c",
+  "defense/boundary/protocol.ts": "b764f762f343ae4b781685b0274c39f9082bbdb157cab77811090e08412c63c2",
+};
+
+test("Slice-1/2 files retain exact baseline pins except the reviewed, exactly pinned clock security and evidence-finality amendments", () => {
   for (const [file, expected] of Object.entries(BASELINE_SHA256)) {
-    assert.equal(createHash("sha256").update(read(file)).digest("hex"), CLOCK_SECURITY_AMENDMENT_SHA256[file] ?? expected, `${file} changed`);
+    const pinned = FINALITY_FENCE_AMENDMENT_SHA256[file] ?? CLOCK_SECURITY_AMENDMENT_SHA256[file] ?? expected;
+    assert.equal(createHash("sha256").update(read(file)).digest("hex"), pinned, `${file} changed`);
   }
+  for (const file of Object.keys(FINALITY_FENCE_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256, `${file} amends a baseline pin`);
+});
+
+test("the evidence-finality amendment of the Boundary can only add unattributed refusals", () => {
+  const boundary = code("defense/boundary/boundary.ts");
+  // Exactly two admission checks, each followed only by the fenced refusal and a return.
+  assert.deepEqual([...boundary.matchAll(/options\.admit\?\.\(([^)]*)\) === false\) \{ refuseFenced\(res\); return; \}/g)].map((match) => match[1]), ["refused.nonce", "outcome.nonce"]);
+  assert.equal([...boundary.matchAll(/options\.admit/g)].length, 2);
+  const fenced = /function refuseFenced\(res: http\.ServerResponse\): void \{([\s\S]*?)\n  \}/.exec(boundary)?.[1] ?? "";
+  assert.match(fenced, /res\.writeHead\(403, \{ "content-length": 0, connection: "close", "x-ba0-outcome": "refused" \}\);/);
+  assert.doesNotMatch(fenced, /emit|forward|issueBa|counters/, "a fenced refusal has no event, no forward, no proof and no counter");
+  assert.match(boundary, /admit\?: \(nonce: string\) => boolean;/, "the predicate is optional: every other composition is unchanged");
+  const main = code("defense/boundary/main.ts");
+  assert.deepEqual([...main.matchAll(/raw\.type === "([a-z_]+)"/g)].map((match) => match[1]), ["init", "ack", "fin", "stop"]);
+  assert.match(main, /emit: \(event\) => \{ finality\.observe\(event\); return ch\.emit\(event\); \}/);
+  assert.match(main, /admit: \(nonce\) => finality\.admit\(nonce\)/);
+  assert.match(code("defense/boundary/protocol.ts"), /\{ type: "fin"; fence\?: FenceRequest \}/);
+  // The finality module is pure bookkeeping, like the rest of defense/core.
+  assert.doesNotMatch(code("defense/core/finality.ts"), /from\s+["']node:|process\.|Date\.|performance\.|Math\.random|randomBytes|setTimeout|setInterval/);
 });
 
 // ---------------------------------------------------------------------------

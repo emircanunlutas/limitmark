@@ -91,7 +91,7 @@ test("a request without an evidence record is refused before the Plane and count
   let open = false;
   const ingress = createPrivateBrowserIngress({
     port, planePort: (plane.address() as net.AddressInfo).port, assets: new Set<string>(),
-    ledger: { reserve: () => (open ? runId + ".r1" : null), completed: nonce => { completed.push(nonce); } },
+    ledger: { reserve: () => (open ? { nonce: "AAAAAAAB" + "a".repeat(14), receipt: runId + ".r1" } : null), completed: nonce => { completed.push(nonce); } },
     tls: { ca: client.cert, cert: server.cert, key: server.key },
   });
   await ingress.listen();

@@ -12,6 +12,7 @@ import type { InquiryLabConfig } from "./protected-inquiry";
 import { fork, type ChildProcess, type ForkOptions } from "node:child_process";
 import path from "node:path";
 import type { AppEvent, BoundaryEvent, EventFrame } from "../../defense/core/ledger";
+import type { FenceRequest, FinalityReport } from "../../defense/core/finality";
 import type { BoundaryFieldInit, BoundaryTick } from "../../defense/boundary/field-protocol";
 import type { AppFieldInit, AppTick } from "../../defense/origin/app-field-protocol";
 import type { BoundaryInit, BoundaryMessage } from "../../defense/boundary/protocol";
@@ -22,6 +23,7 @@ import type { CollectorSink } from "./collector";
 const BOUNDARY_FIELD_ENTRY = path.join(REPOSITORY_ROOT, "defense", "boundary", "main-field.ts");
 const APP_FIELD_ENTRY = path.join(REPOSITORY_ROOT, "defense", "origin", "app-main-field.ts");
 const NEXT_APP_ENTRY = path.join(REPOSITORY_ROOT, "lab", "defense", "next-app-main.ts");
+const BOUNDARY_ENTRY = path.join(REPOSITORY_ROOT, "defense", "boundary", "main.ts");
 
 type Hooks<Frame, Fin, Tick> = { frame: (frame: Frame) => number; fin: (fin: Fin) => void; exited: (detail: string) => void; tick: (tick: Tick) => void };
 
@@ -85,12 +87,13 @@ class FieldChild<Frame extends EventFrame<BoundaryEvent> | EventFrame<AppEvent>,
   send(message: object): void { if (!this.exited && this.child.connected) this.child.send(message, () => undefined); }
   get hasExited(): boolean { return this.exited; }
 
-  async finish(timeoutMs: number): Promise<Fin | null> {
+  /** With a `fence` (continuous evidence), the child first fences that segment and reports its finality (defense/core/finality.ts). */
+  async finish(timeoutMs: number, fence?: FenceRequest): Promise<Fin | null> {
     if (this.exited) return null;
     return new Promise<Fin | null>((resolve) => {
       const timer = setTimeout(() => { this.finWaiter = null; resolve(null); }, timeoutMs);
       this.finWaiter = (fin) => { clearTimeout(timer); this.finWaiter = null; resolve(fin); };
-      this.send({ type: "fin" });
+      this.send({ type: "fin", ...(fence !== undefined && { fence }) });
     });
   }
 
@@ -108,7 +111,7 @@ class FieldChild<Frame extends EventFrame<BoundaryEvent> | EventFrame<AppEvent>,
 }
 
 type BoundaryFinMessage = Extract<BoundaryMessage, { type: "fin_result" }>;
-type AppFinMessage = Extract<AppMessage, { type: "fin_result" }>;
+type AppFinMessage = Extract<AppMessage, { type: "fin_result" }> & { finality?: FinalityReport };
 
 export class FieldBoundaryProcess extends FieldChild<EventFrame<BoundaryEvent>, BoundaryFinMessage, BoundaryTick> {
   static start(collector: CollectorSink, init: Omit<BoundaryInit, "type"> & { telemetry: { tickMs: number } }, onTick: (tick: BoundaryTick) => void, timeoutMs = 20_000): Promise<FieldBoundaryProcess> {
@@ -140,12 +143,31 @@ export class FieldAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMess
   }
 }
 
+/**
+ * The Slice-2 Origin Boundary entry (defense/boundary/main.ts) for the private-browser chain. It is the pinned `BoundaryProcess` of
+ * origin-processes.ts plus a fenced FIN and the finality report of continuous evidence; without a fence it behaves exactly the same.
+ */
+export class ChainBoundaryProcess extends FieldChild<EventFrame<BoundaryEvent>, BoundaryFinMessage, never> {
+  static start(collector: CollectorSink, init: Omit<BoundaryInit, "type">, timeoutMs = 20_000): Promise<ChainBoundaryProcess> {
+    const hooks: Hooks<EventFrame<BoundaryEvent>, BoundaryFinMessage, never> = {
+      frame: (frame) => collector.ingestBoundaryFrame(frame),
+      fin: (fin) => collector.boundaryFinished({ drained: fin.drained, channel: fin.channel, stats: fin.stats, ...(fin.finality !== undefined && { finality: fin.finality }) }),
+      exited: (detail) => collector.boundaryExited(detail),
+      tick: () => undefined,
+    };
+    return FieldChild.spawn<EventFrame<BoundaryEvent>, BoundaryFinMessage, never, ChainBoundaryProcess>(
+      BOUNDARY_ENTRY, { type: "init", ...init } satisfies BoundaryInit, "origin boundary", hooks,
+      (child, port, spawnedAtMs) => new ChainBoundaryProcess(child, port, spawnedAtMs, hooks, "origin boundary"), timeoutMs,
+    );
+  }
+}
+
 export class NextAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMessage, never> {
   static start(collector: CollectorSink, init: Omit<AppInit, "type">, inquiry?: InquiryLabConfig, appSlot?: string): Promise<NextAppProcess> {
     if (appSlot && inquiry) throw new Error("Isolated app placement supports the private read deployment");
     const hooks: Hooks<EventFrame<AppEvent>, AppFinMessage, never> = {
       frame: (frame) => collector.ingestAppFrame(frame),
-      fin: (fin) => collector.appFinished({ drained: fin.drained, channel: fin.channel, stats: fin.stats }),
+      fin: (fin) => collector.appFinished({ drained: fin.drained, channel: fin.channel, stats: fin.stats, ...(fin.finality !== undefined && { finality: fin.finality }) }),
       exited: (detail) => collector.appExited(detail),
       tick: () => undefined,
     };

@@ -1,26 +1,38 @@
 /**
  * Evidence segments for the continuous private-browser runtime.
  *
- * The finite run (run.ts) records a whole process lifetime in one collector and finalizes it when the processes stop. The continuous
- * runtime keeps the Plane, Boundary and app running and records consecutive SEGMENTS instead. Each segment is an ordinary
- * `private-browser-v1` evidence directory (journal.jsonl + summary.json, its own runId) with the same completeness rule, scoped to the
- * requests it recorded:
+ * The finite run (run.ts) records a whole process lifetime in one collector and finalizes it when the processes stop: process exit is
+ * its producer finality. The continuous runtime keeps the Plane, Boundary and app running and records consecutive SEGMENTS instead.
+ * Each segment is an ordinary `private-browser-v1` evidence directory (journal.jsonl + summary.json, its own runId) with the same
+ * completeness rule, scoped to the requests it recorded, plus an explicit producer-finality record:
  *
- *  - Admission: every request the ingress forwards has exactly one record, in the segment open at reservation time. With no open
- *    segment the ingress refuses the request (empty 503, counted as an evidence refusal) before the Plane; it is never forwarded unrecorded.
+ *  - Admission: every request the ingress forwards has exactly one record, in the segment open at reservation time, and a correlation
+ *    id that carries that segment's number (defense/core/finality.ts). With no open segment the ingress refuses the request (empty
+ *    503, counted as an evidence refusal) before the Plane; it is never forwarded unrecorded.
  *  - Closing admission: after `segmentMs` (only once the segment recorded something), at `maxRecords`, at `softJournalBytes`, when the
  *    evidence store reaches its bound, or at shutdown. A new segment opens at once unless storage forbids it or two closed segments are
  *    already waiting (backpressure).
- *  - Sealing, one segment at a time: wait for the segment's in-flight requests (bounded by `settleMs`), ask every process to drain its
- *    event channel (a FIN checkpoint; the processes keep serving), check each stream, validate every recorded lifecycle, write the summary.
+ *  - Sealing, one segment at a time, in order: wait for the segment's requests at the ingress (bounded by `settleMs`), then FENCE the
+ *    segment at every producer (a FIN that carries the fence; the processes keep serving). Each producer, at that instant, starts
+ *    refusing every later arrival of the segment's requests before processing them and reports how many of them it is still
+ *    processing; its queue drain then delivers every earlier event. The fence is retried (bounded by `finalityMs`) until no producer
+ *    and not the ingress has a request of the segment in progress.
+ *  - FINALITY of segment k is established when every producer answered the fence for k with a matching report, drained, and nothing of
+ *    k in progress, and the ingress has nothing of k in flight. Then no event can ever again be attributed to a request of k under the
+ *    contract. A segment whose finality could not be established records `producer_not_final` and is never complete.
+ *  - complete = finality established, not service-exited, every checkpoint drained, no mutation, at least one request, zero anomalies.
  *  - Stream integrity belongs to the router because the streams outlive segments: a sequence gap, a reported drop, a crash or a failed
  *    checkpoint is recorded in EVERY segment live at that moment (the lost event could belong to any of them), and in the next segment
- *    when none is live. An event for a request of the last sealed segment is a late event in the current segment. Nothing is silently lost.
- *  - complete = not service-exited, every checkpoint drained, no mutation, at least one request, and zero anomalies.
+ *    when none is live. Nothing is silently lost.
+ *  - After a seal: an event for a request of a sealed NON-final segment is expected (that request was reported in progress); it is
+ *    journaled in the live segment as a post-seal row and counted, never attributed to the live segment's requests. An event for a
+ *    request of a FINAL segment breaks the producers' contract: it is a `finality_violation`, recorded in every live segment and
+ *    reported for the violated segment, and the runtime stops (fail closed).
  */
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { FINALITY_CONTRACT, nonceSegment, segmentNonce, type FenceRequest, type FinalityReport } from "../../../defense/core/finality";
 import type { AnomalyCode, AppEvent, BoundaryEvent, ClientResultKind, EventFrame, PlaneEvent } from "../../../defense/core/ledger";
 import { assertEvidenceSafe } from "../../evidence/redact";
 import { Collector, DEFAULT_COLLECTOR_LIMITS, type AppFin, type BoundaryFin, type CollectorSink, type PlaneFin, type RequestMeta } from "../collector";
@@ -33,11 +45,14 @@ export type SegmentLimits = {
   maxRecords: number;
   /** Admission closes once the journal passed this many bytes; the collector's hard cap is `DEFAULT_COLLECTOR_LIMITS.maxJournalBytes`. */
   softJournalBytes: number;
-  /** Longest wait for a closed segment's in-flight requests before it is sealed anyway (their lifecycles are then incomplete). */
+  /** Longest wait for a closed segment's in-flight requests before it is fenced anyway (it is then never final). */
   settleMs: number;
   /** Timeout of one checkpoint answer, and the number of attempts while a stream reports it could not drain. */
   checkpointMs: number;
   checkpointAttempts: number;
+  /** Longest time to establish finality after the first fence, and the pause between fences while requests are in progress. */
+  finalityMs: number;
+  finalityRetryMs: number;
 };
 
 export const DEFAULT_SEGMENT_LIMITS: SegmentLimits = Object.freeze({
@@ -48,6 +63,9 @@ export const DEFAULT_SEGMENT_LIMITS: SegmentLimits = Object.freeze({
   settleMs: 10_000,
   checkpointMs: 5_000,
   checkpointAttempts: 3,
+  // Liveness only: a segment that is not final by then is sealed without finality (never complete). Correctness never depends on it.
+  finalityMs: 10_000,
+  finalityRetryMs: 250,
 });
 
 export type CloseReason = "segment-ended" | "segment-records" | "segment-journal" | "evidence-storage" | "operator" | "service-exited";
@@ -61,12 +79,17 @@ const CODES = {
   boundary: { crashed: "boundary_crashed", notFinal: "boundary_not_finalized", loss: "boundary_channel_loss" },
   app: { crashed: "app_crashed", notFinal: "app_not_finalized", loss: "app_channel_loss" },
 } as const satisfies Record<StreamName, { crashed: AnomalyCode; notFinal: AnomalyCode; loss: AnomalyCode }>;
+/** Journal `src` of a post-seal row, by the stream that delivered it. */
+const SOURCE = { plane: "p", boundary: "b", app: "a", ingress: "h" } as const;
 
-class StreamWatch<F extends { drained: boolean; channel: { emitted: number; dropped: number; sent: number; queued: number } }> {
+class StreamWatch<F extends { drained: boolean; channel: { emitted: number; dropped: number; sent: number; queued: number }; finality?: FinalityReport }> {
   received = 0;
   lastSeq = 0;
   /** Highest cumulative drop count already recorded as an anomaly. */
   droppedAccounted = 0;
+  /** Highest cumulative fenced-arrival and violation counts already accounted. */
+  fencedAccounted = 0;
+  violationsAccounted = 0;
   crashed: string | null = null;
   checkpoint: Checkpoint<F> | null = null;
   constructor(readonly name: StreamName) {}
@@ -78,6 +101,10 @@ class Segment {
   admissionClosedAt: number | null = null;
   reason: CloseReason | null = null;
   inFlight = 0;
+  /** Post-seal rows journaled here: events of in-progress requests of earlier segments sealed without finality. */
+  postSeal = 0;
+  /** Set the instant its finality is established: from then on no event may be attributed to its requests. */
+  final = false;
   timer: NodeJS.Timeout | undefined;
   edgeAtClose: IngressCounts | null = null;
   constructor(readonly seq: number, readonly name: string, readonly collector: Collector, readonly edgeAtOpen: IngressCounts, now: number) {
@@ -86,9 +113,12 @@ class Segment {
 }
 
 export type SealedSegment = {
-  seq: number; name: string; runId: string; complete: boolean; reason: CloseReason; requests: number; anomalyTotal: number;
+  seq: number; name: string; runId: string; complete: boolean; final: boolean; reason: CloseReason; requests: number; anomalyTotal: number;
   anomalyCodes: string[]; drained: boolean; sealedAt: number;
 };
+
+/** A sealed segment the router remembers for classifying later events. */
+export type SealedIdentity = { seq: number; name: string; runId: string; final: boolean };
 
 export type RouterOptions = {
   /** The evidence root; segments are written to `<root>/segments/<name>/`. */
@@ -97,14 +127,19 @@ export type RouterOptions = {
   runtimeId: string;
   appPlacement?: "isolated-linux-slot";
   limits: SegmentLimits;
-  /** Asks every process for a FIN; the answers arrive through the sink callbacks before this resolves (or never, on timeout). */
-  checkpoint: (timeoutMs: number) => Promise<unknown>;
+  /**
+   * Fences `fence.segment` at every process (a FIN carrying the fence); the answers arrive through the sink callbacks before this
+   * resolves (or never, on timeout).
+   */
+  checkpoint: (timeoutMs: number, fence: FenceRequest) => Promise<unknown>;
   /** The latest evidence-store verdict (the caller refreshes it and calls `storeChanged`). */
   store: () => StoreVerdict;
   /** Cumulative ingress counters, for the per-segment edge counts. */
   edge: () => IngressCounts;
-  /** A process exited without being asked to, or a summary could not be written: the runtime must stop. */
+  /** A process exited without being asked to, a summary could not be written, or a fence was broken: the runtime must stop. */
   onFailure?: (detail: string) => void;
+  /** An event was attributed to a request of a FINAL segment (called once per violated segment, before `onFailure`). */
+  onViolation?: (violated: SealedIdentity) => void;
   log?: (event: Record<string, unknown>) => void;
   now?: () => number;
 };
@@ -112,6 +147,8 @@ export type RouterOptions = {
 const ZERO_EDGE: IngressCounts = { tlsErrors: 0, httpRefusals: 0, busyRefusals: 0, evidenceRefusals: 0, admitted: 0 };
 const MAX_PENDING = 64;
 const MAX_CLOSED = 2;
+/** Sealed segments remembered for classifying later events. An older segment is treated as final (a later event then stops the runtime). */
+const MAX_REMEMBERED = 4_096;
 
 function compactUtc(ms: number): string {
   return new Date(ms).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
@@ -121,8 +158,12 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
   private open: Segment | null = null;
   /** Admission closed, oldest first; sealed one at a time. */
   private readonly closed: Segment[] = [];
-  private sealedLast: Segment | null = null;
+  /** Highest sealed segment number, and the most recent sealed segments by number. */
+  private sealedThrough = 0;
+  private readonly sealed = new Map<number, SealedIdentity>();
+  private readonly violated = new Set<number>();
   private seq = 0;
+  private fenceIds = 0;
   private previousRunId: string | null = null;
   private suspension: Suspension | null = "starting";
   private stopping = false;
@@ -140,6 +181,7 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
   };
   readonly totals = {
     opened: 0, sealed: 0, complete: 0, incomplete: 0, empty: 0, sealFailures: 0, lateEvents: 0, unattributedAnomalies: 0,
+    final: 0, notFinal: 0, postSealEvents: 0, fencedArrivals: 0, finalityViolations: 0,
     refusals: { suspended: 0, backpressure: 0, ledger: 0 },
   };
   lastSealed: SealedSegment | null = null;
@@ -148,7 +190,8 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
   constructor(private readonly options: RouterOptions) {
     this.now = options.now ?? Date.now;
     const { limits } = options;
-    if (!(limits.maxRecords >= 1 && limits.softJournalBytes <= DEFAULT_COLLECTOR_LIMITS.maxJournalBytes && limits.checkpointAttempts >= 1)) {
+    if (!(limits.maxRecords >= 1 && limits.softJournalBytes <= DEFAULT_COLLECTOR_LIMITS.maxJournalBytes && limits.checkpointAttempts >= 1
+        && limits.finalityMs >= 0 && limits.finalityRetryMs >= 1)) {
       throw new Error("Invalid segment limits");
     }
     mkdirSync(path.join(options.root, "segments"), { recursive: true, mode: 0o700 });
@@ -156,7 +199,7 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
 
   // ---- admission (IngressLedger)
 
-  reserve(nonce: string, meta: RequestMeta): string | null {
+  reserve(meta: RequestMeta): { nonce: string; receipt: string } | null {
     // A segment that reached a budget closes when the NEXT request arrives, so the ingress has already counted every request it recorded
     // (the edge counts of a segment are exact) and the collector never reaches its own capacity refusal.
     const full = this.open;
@@ -168,21 +211,25 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
       else this.totals.refusals.suspended++;
       return null;
     }
+    // The correlation id carries the segment that records the request: every producer can fence it without any other state.
+    const nonce = segmentNonce(segment.seq, randomBytes(10));
     if (!segment.collector.sent(nonce, meta)) {
       this.totals.refusals.ledger++;
       return null;
     }
     segment.inFlight++;
-    return segment.runId + "." + segment.collector.recordFor(nonce)!.rid;
+    return { nonce, receipt: segment.runId + "." + segment.collector.recordFor(nonce)!.rid };
   }
 
   completed(nonce: string, outcome: { result: ClientResultKind; status?: number; outcomeHeader?: string; latencyMs: number }): void {
     const owner = this.owner(nonce);
-    if (owner) {
+    if (owner?.final) {
+      this.violation(owner.seq, { seq: owner.seq, name: owner.name, runId: owner.runId, final: true }, "ingress CLIENT_COMPLETED");
+    } else if (owner) {
       owner.collector.clientCompleted(nonce, outcome);
       owner.inFlight--;
-    } else {
-      this.late("CLIENT_COMPLETED", nonce);
+    } else if (!this.afterSeal("ingress", "CLIENT_COMPLETED", nonce)) {
+      this.everyLive("unknown_nonce", "CLIENT_COMPLETED has no live request owner");
     }
   }
 
@@ -237,6 +284,7 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
     });
     const stream = (watch: StreamWatch<PlaneFin> | StreamWatch<BoundaryFin> | StreamWatch<AppFin>) => ({
       received: watch.received, lastSeq: watch.lastSeq, dropped: watch.droppedAccounted, crashed: watch.crashed !== null,
+      fenced: watch.fencedAccounted, violations: watch.violationsAccounted,
     });
     return {
       admission: this.open ? "open" as const : "refusing" as const,
@@ -245,6 +293,7 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
       closed: this.closed.map(describe),
       lastSealed: this.lastSealed,
       totals: this.totals,
+      finality: { contract: FINALITY_CONTRACT, sealedThrough: this.sealedThrough, violatedSegments: [...this.violated] },
       pendingAnomalies: this.pending.length + this.pendingOverflow,
       streams: { plane: stream(this.streams.plane), boundary: stream(this.streams.boundary), app: stream(this.streams.app) },
       limits: this.options.limits,
@@ -267,18 +316,19 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
       else if (event.seq > watch.lastSeq + 1) this.everyLive(codes.loss, `${watch.name} gap of ${event.seq - watch.lastSeq - 1} before seq ${event.seq}`);
       watch.lastSeq = Math.max(watch.lastSeq, event.seq);
       const owner = event.nonce === null ? null : this.owner(event.nonce);
+      if (owner?.final) {
+        // Finality was established and the summary is being written: nothing may be attributed to the segment any more.
+        this.violation(owner.seq, { seq: owner.seq, name: owner.name, runId: owner.runId, final: true }, `${watch.name} ${event.kind}`);
+        continue;
+      }
       if (owner) {
         accept(owner.collector, event);
         continue;
       }
-      if (event.nonce !== null && this.sealedLast?.collector.recordFor(event.nonce)) {
-        this.late(event.kind, event.nonce);
-        continue;
-      }
-      // Every non-null nonce in this profile must have been reserved before dispatch. In particular an old APP_REFUSED must not
-      // become an innocuous anonymous refusal merely because its segment is no longer retained in memory.
+      // Every non-null nonce in this profile was reserved before dispatch and names its segment. In particular an old APP_REFUSED
+      // must not become an innocuous anonymous refusal merely because its segment is no longer retained in memory.
       if (event.nonce !== null) {
-        this.everyLive("unknown_nonce", `${watch.name} ${event.kind} has no live request owner`);
+        if (!this.afterSeal(watch.name, event.kind, event.nonce)) this.everyLive("unknown_nonce", `${watch.name} ${event.kind} has no live request owner`);
         continue;
       }
       // Anonymous events: the newest live segment applies the collector's own rules to them.
@@ -299,12 +349,37 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
     return this.open ?? this.closed[this.closed.length - 1] ?? null;
   }
 
-  private late(kind: string, nonce: string): void {
+  /**
+   * An event (or client completion) whose request belongs to an already sealed segment. False when the id names no sealed segment.
+   * Non-final segment: an expected post-seal event, journaled and counted in the live segment. Final segment: a contract violation.
+   */
+  private afterSeal(stream: StreamName | "ingress", kind: string, nonce: string): boolean {
+    const seq = nonceSegment(nonce);
+    if (seq === null || seq < 1 || seq > this.sealedThrough) return false;
     this.totals.lateEvents++;
-    const target = this.newestLive();
-    const detail = `${kind} after its segment ${this.sealedLast?.seq ?? "unknown"} was sealed`;
-    if (target) target.collector.anomaly("late_event_after_finalization", nonce, detail);
-    else this.pendingAnomaly("late_event_after_finalization", detail);
+    const sealed = this.sealed.get(seq);
+    if (sealed && !sealed.final) {
+      this.totals.postSealEvents++;
+      const target = this.newestLive();
+      if (target) {
+        target.postSeal++;
+        target.collector.note({ src: SOURCE[stream], k: kind, post: seq });
+      }
+      return true;
+    }
+    this.violation(seq, sealed ?? null, `${stream} ${kind}`);
+    return true;
+  }
+
+  private violation(seq: number, sealed: SealedIdentity | null, detail: string): void {
+    this.totals.finalityViolations++;
+    this.everyLive("finality_violation", `${detail} for a request of final segment ${seq}`);
+    if (!this.violated.has(seq)) {
+      this.violated.add(seq);
+      this.options.log?.({ event: "finality-violation", seq, segment: sealed?.name ?? null });
+      this.options.onViolation?.(sealed ?? { seq, name: "", runId: "", final: true });
+    }
+    this.fail(`finality violation for segment ${seq}`);
   }
 
   private attributed(nonce: string | null, code: AnomalyCode, detail: string): void {
@@ -424,8 +499,9 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
     while (this.closed.length > 0) {
       const segment = this.closed[0];
       await this.settle(segment);
+      let final = false;
       try {
-        await this.seal(segment);
+        final = await this.seal(segment);
       } catch (error) {
         // A summary that cannot be written leaves the segment unfinalized on disk; it is never reported as sealed. Evidence can no
         // longer be finalized, so the runtime stops (fail closed) instead of admitting requests it may not be able to account for.
@@ -433,11 +509,18 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
         this.totals.sealFailures++;
         this.everyLive("event_channel_loss", "segment summary could not be written");
         this.fail("segment summary could not be written");
+        final = false;
       }
       this.closed.shift();
-      this.sealedLast = segment;
+      this.remember({ seq: segment.seq, name: segment.name, runId: segment.runId, final });
       if (!this.open) this.openNext();
     }
+  }
+
+  private remember(identity: SealedIdentity): void {
+    this.sealedThrough = Math.max(this.sealedThrough, identity.seq);
+    this.sealed.set(identity.seq, identity);
+    if (this.sealed.size > MAX_REMEMBERED) this.sealed.delete(this.sealed.keys().next().value!);
   }
 
   private async settle(segment: Segment): Promise<void> {
@@ -445,27 +528,49 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
     while (segment.inFlight > 0 && this.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
   }
 
-  private async seal(segment: Segment): Promise<void> {
+  /** Fences the segment until finality is established or its time is up, then writes the summary. Resolves to the segment's finality. */
+  private async seal(segment: Segment): Promise<boolean> {
     const { limits } = this.options;
     let attempts = 0;
+    let undrainedAttempts = 0;
+    let final = false;
+    let unresolved: string[] = [];
     if (this.terminalFailure === null) {
-      do {
+      const deadline = this.now() + limits.finalityMs;
+      for (;;) {
         attempts++;
+        const fence: FenceRequest = { segment: segment.seq, id: ++this.fenceIds };
         for (const watch of Object.values(this.streams)) watch.checkpoint = null;
         this.checkpointActive = true;
         try {
-          await this.options.checkpoint(limits.checkpointMs);
+          await this.options.checkpoint(limits.checkpointMs, fence);
         } catch {
           this.everyLive("event_channel_loss", "checkpoint operation failed");
           this.fail("checkpoint operation failed");
         } finally {
           this.checkpointActive = false;
         }
-        const retryUndrained = attempts < limits.checkpointAttempts;
-        this.checkStream(this.streams.plane, retryUndrained);
-        this.checkStream(this.streams.boundary, retryUndrained);
-        this.checkStream(this.streams.app, retryUndrained);
-      } while (this.terminalFailure === null && attempts < limits.checkpointAttempts && this.anyUndrained());
+        const retryUndrained = undrainedAttempts + 1 < limits.checkpointAttempts;
+        this.checkStream(this.streams.plane, fence, retryUndrained);
+        this.checkStream(this.streams.boundary, fence, retryUndrained);
+        this.checkStream(this.streams.app, fence, retryUndrained);
+        if (this.terminalFailure !== null) break;
+        if (this.anyUndrained()) {
+          undrainedAttempts++;
+          continue;
+        }
+        unresolved = this.unresolved(segment);
+        if (unresolved.length === 0) {
+          final = true;
+          segment.final = true;
+          break;
+        }
+        if (this.now() >= deadline) break;
+        await new Promise(resolve => setTimeout(resolve, limits.finalityRetryMs));
+      }
+    }
+    if (!final && this.terminalFailure === null) {
+      for (const detail of unresolved) segment.collector.anomaly("producer_not_final", null, detail);
     }
     const drained = this.terminalFailure === null && Object.values(this.streams).every(watch => watch.checkpoint?.fin.drained === true);
     const appFin = this.terminalFailure === null ? this.streams.app.checkpoint?.fin : undefined;
@@ -474,15 +579,24 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
       mutations = appFin.stats.counters.stateMutations - this.mutationsSeen;
       this.mutationsSeen = appFin.stats.counters.stateMutations;
     }
+    const producers = Object.fromEntries(Object.values(this.streams).map(watch => {
+      const report = this.terminalFailure === null ? watch.checkpoint?.fin.finality : undefined;
+      if (!report) return [watch.name, null];
+      const fenced = report.fenced - watch.fencedAccounted;
+      watch.fencedAccounted = report.fenced;
+      this.totals.fencedArrivals += fenced;
+      return [watch.name, { open: report.open, openEarlier: report.openEarlier, fenced }];
+    }));
 
     segment.collector.freeze();
     const journal = await segment.collector.closeJournal();
     if (!journal) throw new Error("Expected a segment journal");
     // Child frames and exits can arrive while the journal's final write is pending. Include those anomalies in the summary too.
     const { anomalies, anomalyTotal } = segment.collector.finalize({ streams: false });
+    final &&= this.terminalFailure === null;
     const reason = this.terminalFailure !== null ? "service-exited" : segment.reason ?? "service-exited";
     const requests = segment.collector.size;
-    const complete = reason !== "service-exited" && drained && mutations === 0 && requests > 0 && anomalyTotal === 0;
+    const complete = final && reason !== "service-exited" && drained && mutations === 0 && requests > 0 && anomalyTotal === 0;
     const sealedAt = this.now();
     const edgeAtClose = segment.edgeAtClose ?? this.options.edge();
     const edge = Object.fromEntries(Object.keys(ZERO_EDGE).map(key => {
@@ -494,6 +608,11 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
       ...(this.options.appPlacement && { appPlacement: this.options.appPlacement }),
       complete, reason, edge, drained, mutations, requests, anomalyTotal,
       anomalyCodes: [...new Set(anomalies.map(anomaly => anomaly.code))], journal,
+      // Producer finality (defense/core/finality.ts): what makes `complete` final while the producers keep running.
+      finality: {
+        contract: FINALITY_CONTRACT, established: final, fence: segment.seq, attempts,
+        ingress: { inFlight: segment.inFlight }, producers, postSeal: segment.postSeal,
+      },
       continuous: {
         runtime: { runId: this.options.runtimeId },
         segment: segment.seq,
@@ -515,14 +634,28 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
 
     this.previousRunId = segment.runId;
     this.totals.sealed++;
+    if (final) this.totals.final++;
+    else this.totals.notFinal++;
     if (complete) this.totals.complete++;
     else if (requests === 0 && anomalyTotal === 0) this.totals.empty++;
     else this.totals.incomplete++;
     this.lastSealed = {
-      seq: segment.seq, name: segment.name, runId: segment.runId, complete, reason, requests, anomalyTotal,
+      seq: segment.seq, name: segment.name, runId: segment.runId, complete, final, reason, requests, anomalyTotal,
       anomalyCodes: summary.anomalyCodes, drained, sealedAt,
     };
-    this.options.log?.({ event: "segment-sealed", seq: segment.seq, runId: segment.runId, complete, reason, requests, anomalyTotal, attempts });
+    this.options.log?.({ event: "segment-sealed", seq: segment.seq, runId: segment.runId, complete, final, reason, requests, anomalyTotal, attempts });
+    return final;
+  }
+
+  /** What still keeps the segment from being final: requests of it in progress at the ingress or at a producer's last fence. */
+  private unresolved(segment: Segment): string[] {
+    const found: string[] = [];
+    if (segment.inFlight > 0) found.push(`ingress has ${segment.inFlight} request(s) of the segment in flight`);
+    for (const watch of Object.values(this.streams)) {
+      const open = watch.checkpoint?.fin.finality?.open ?? 0;
+      if (open > 0) found.push(`${watch.name} has ${open} request(s) of the segment in progress at its fence`);
+    }
+    return found;
   }
 
   private anyUndrained(): boolean {
@@ -530,7 +663,7 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
   }
 
   /** The checkpoint checks apply to EVERY live segment; a stream fault cannot be placed more precisely. */
-  private checkStream<F extends PlaneFin | BoundaryFin | AppFin>(watch: StreamWatch<F>, retryUndrained: boolean): void {
+  private checkStream<F extends PlaneFin | BoundaryFin | AppFin>(watch: StreamWatch<F>, fence: FenceRequest, retryUndrained: boolean): void {
     const codes = CODES[watch.name];
     const record = (code: AnomalyCode, detail: string) => {
       this.everyLive(code, detail);
@@ -554,6 +687,19 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
     if (channel.dropped === 0 && point.lastSeq !== channel.sent) record(codes.loss, `${watch.name} last seq ${point.lastSeq}, sent ${channel.sent}`);
     if (point.fin.drained && (channel.queued !== 0 || channel.unacknowledged !== 0 || channel.received !== channel.sent)) {
       record(codes.loss, `${watch.name} reports a drained checkpoint with pending events`);
+    }
+    // The finality report must answer exactly this fence. Anything else (missing, another contract, another segment or attempt, a
+    // watermark below the fence, an overflowed table) means the producer cannot vouch for the segment: fail closed.
+    const report = point.fin.finality;
+    if (!report || report.contract !== FINALITY_CONTRACT || report.segment !== fence.segment || report.id !== fence.id || report.watermark < fence.segment) {
+      record("producer_not_final", `${watch.name} answered the fence without a matching finality report`);
+      return;
+    }
+    if (report.overflow) record("producer_not_final", `${watch.name} could not track its requests in progress`);
+    if (report.violations > watch.violationsAccounted) {
+      this.totals.finalityViolations += report.violations - watch.violationsAccounted;
+      record("finality_violation", `${watch.name} attributed ${report.violations - watch.violationsAccounted} event(s) to fenced requests`);
+      watch.violationsAccounted = report.violations;
     }
   }
 }

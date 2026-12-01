@@ -10,6 +10,7 @@ import path from "node:path";
 import { REPOSITORY_ROOT } from "../evidence/manifest";
 import type { PlaneControl, PlaneInit, PlaneMessage } from "../../defense/plane/protocol";
 import type { L2Params } from "../../defense/plane/l2-protocol";
+import type { FenceRequest, FinalityReport } from "../../defense/core/finality";
 import type { CollectorSink, PlaneFin } from "./collector";
 
 const PLANE_ENTRY = path.join(REPOSITORY_ROOT, "defense", "plane", "main.ts");
@@ -65,7 +66,9 @@ export class PlaneProcess {
       const received = this.collector.ingestFrame(message);
       this.send({ type: "ack", received });
     } else if (message.type === "fin_result") {
-      const fin: PlaneFin = { drained: message.drained, channel: message.channel, advisory: message.advisory };
+      // A fenced FIN (continuous evidence) is answered with the producer's finality report; it is passed on unchanged.
+      const finality = (message as { finality?: FinalityReport }).finality;
+      const fin: PlaneFin = { drained: message.drained, channel: message.channel, advisory: message.advisory, ...(finality !== undefined && { finality }) };
       this.collector.planeFinished(fin);
       this.finWaiter?.(fin);
     } else if (typeof (message as { type?: unknown }).type === "string") {
@@ -91,13 +94,16 @@ export class PlaneProcess {
   /** Test/lab control: arms an L1 fault on the next `remaining` evaluations. Only reachable through this IPC pipe. */
   injectFault(kind: "throw" | "hang" | "sign", remaining: number): void { this.send({ type: "fault", kind, remaining }); }
 
-  /** Asks the plane to drain its channel and report its final state. Null when the plane is gone or does not answer in time. */
-  async finish(timeoutMs: number): Promise<PlaneFin | null> {
+  /**
+   * Asks the plane to drain its channel and report its final state. Null when the plane is gone or does not answer in time. With a
+   * `fence` (continuous evidence), the plane first fences that segment and reports its finality (defense/core/finality.ts).
+   */
+  async finish(timeoutMs: number, fence?: FenceRequest): Promise<PlaneFin | null> {
     if (this.exited) return null;
     return new Promise<PlaneFin | null>((resolve) => {
       const timer = setTimeout(() => { this.finWaiter = null; resolve(null); }, timeoutMs);
       this.finWaiter = (fin) => { clearTimeout(timer); this.finWaiter = null; resolve(fin); };
-      this.send({ type: "fin" });
+      this.send({ type: "fin", ...(fence !== undefined && { fence }) } as PlaneControl);
     });
   }
 

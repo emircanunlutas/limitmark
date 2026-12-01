@@ -4,11 +4,14 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type { ChannelStats, PlaneEvent, PlaneEventKind } from "../defense/core/ledger";
+import {
+  APP_FINALITY_KINDS, BOUNDARY_FINALITY_KINDS, PLANE_FINALITY_KINDS, ProducerFinality, nonceSegment, type FenceRequest, type FinalityReport,
+} from "../defense/core/finality";
+import type { AppEvent, BoundaryEvent, BoundaryEventKind, ChannelStats, PlaneEvent, PlaneEventKind } from "../defense/core/ledger";
 import { Collector, type RequestMeta } from "../lab/defense/collector";
 import type { IngressCounts } from "../lab/defense/private-browser/ingress";
 import { reconcilePrivateBrowser } from "../lab/defense/private-browser/reconcile";
-import { DEFAULT_SEGMENT_LIMITS, SegmentRouter, type SegmentLimits, type StoreVerdict } from "../lab/defense/private-browser/segments";
+import { DEFAULT_SEGMENT_LIMITS, SegmentRouter, type SealedIdentity, type SegmentLimits, type StoreVerdict } from "../lab/defense/private-browser/segments";
 import { scanStore, storeVerdict } from "../lab/defense/private-browser/store";
 
 const META: RequestMeta = { lane: "protected", phase: "private-browser", cls: "canary", scenario: "other-read", journey: null, step: null, method: "GET" };
@@ -16,59 +19,99 @@ const SHA = "a".repeat(40);
 type Summary = {
   runId: string; complete: boolean; reason: string; requests: number; anomalyTotal: number; anomalyCodes: string[]; drained: boolean;
   mutations: number | null; edge: IngressCounts; journal: { lines: number; bytes: number; sha256: string; overflow: boolean };
+  finality: {
+    contract: string; established: boolean; fence: number; attempts: number; ingress: { inFlight: number }; postSeal: number;
+    producers: Record<"plane" | "boundary" | "app", { open: number; openEarlier: number; fenced: number } | null>;
+  };
   continuous: { runtime: { runId: string }; segment: number; previous: { runId: string } | null };
 };
+type Producers = { plane: ProducerFinality; boundary: ProducerFinality; app: ProducerFinality };
+type CheckpointContext = {
+  router: SegmentRouter; call: number; fence: FenceRequest; channel: (count: number) => ChannelStats; sent: { plane: number; boundary: number; app: number };
+  producers: Producers;
+};
 
-/** One fake runtime: the router plus three child streams whose sequence numbers and FIN counters behave like BoundedEventChannel's. */
+/**
+ * One fake runtime: the router plus three child streams whose sequence numbers, FIN counters and finality reports behave like the real
+ * producers'. Each fake producer keeps a REAL `ProducerFinality`: it observes every event the harness sends for it and answers fences.
+ */
 function harness(options: {
   limits?: Partial<SegmentLimits>; store?: StoreVerdict; answer?: boolean; mutations?: () => number;
-  checkpoint?: (context: { router: SegmentRouter; call: number; channel: (count: number) => ChannelStats; sent: { plane: number; boundary: number; app: number } }) => void;
+  checkpoint?: (context: CheckpointContext) => void | Promise<void>;
 } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "lm-continuous-"));
   let verdict: StoreVerdict = options.store ?? { ok: true };
   const edge: IngressCounts = { tlsErrors: 0, httpRefusals: 0, busyRefusals: 0, evidenceRefusals: 0, admitted: 0 };
   const sent = { plane: 0, boundary: 0, app: 0 };
   const failures: string[] = [];
+  const violations: SealedIdentity[] = [];
+  const fences: FenceRequest[] = [];
+  const producers: Producers = {
+    plane: new ProducerFinality(PLANE_FINALITY_KINDS), boundary: new ProducerFinality(BOUNDARY_FINALITY_KINDS), app: new ProducerFinality(APP_FINALITY_KINDS),
+  };
   let release: (() => void) | null = null;
   let hold = false;
   let checkpoints = 0;
   const channel = (count: number): ChannelStats => ({ emitted: count, dropped: 0, sent: count, received: count, queued: 0, unacknowledged: 0, queueHighWater: 1, lastSeq: count });
+  const answer = (router: SegmentRouter, fence: FenceRequest, overrides: { plane?: Partial<FinalityReport> | null } = {}) => {
+    const plane = overrides.plane === null ? undefined : { ...producers.plane.fence(fence), ...overrides.plane };
+    router.planeFinished({ drained: true, channel: channel(sent.plane), advisory: {} as never, ...(plane && { finality: plane }) });
+    router.boundaryFinished({ drained: true, channel: channel(sent.boundary), stats: { clockStepMs: 0 } as never, finality: producers.boundary.fence(fence) });
+    router.appFinished({ drained: true, channel: channel(sent.app), stats: { counters: { stateMutations: options.mutations?.() ?? 0 }, guard: { clockStepMs: 0 } } as never, finality: producers.app.fence(fence) });
+  };
   const router: SegmentRouter = new SegmentRouter({
     root, gitSha: SHA, runtimeId: "6924111b-0e3f-42da-b5c1-0ffbbb517462",
-    limits: { ...DEFAULT_SEGMENT_LIMITS, settleMs: 500, checkpointMs: 50, ...options.limits },
+    limits: { ...DEFAULT_SEGMENT_LIMITS, settleMs: 500, checkpointMs: 50, finalityMs: 200, finalityRetryMs: 10, ...options.limits },
     store: () => verdict,
     edge: () => ({ ...edge }),
     onFailure: detail => failures.push(detail),
-    checkpoint: async (): Promise<void> => {
+    onViolation: violated => violations.push(violated),
+    checkpoint: async (_timeoutMs, fence): Promise<void> => {
       checkpoints++;
+      fences.push(fence);
       if (hold) await new Promise<void>(resolve => { release = resolve; });
-      if (options.checkpoint) return options.checkpoint({ router, call: checkpoints, channel, sent });
+      if (options.checkpoint) return options.checkpoint({ router, call: checkpoints, fence, channel, sent, producers });
       if (options.answer === false) return;
-      router.planeFinished({ drained: true, channel: channel(sent.plane), advisory: {} as never });
-      router.boundaryFinished({ drained: true, channel: channel(sent.boundary), stats: { clockStepMs: 0 } as never });
-      router.appFinished({ drained: true, channel: channel(sent.app), stats: { counters: { stateMutations: options.mutations?.() ?? 0 }, guard: { clockStepMs: 0 } } as never });
+      answer(router, fence);
     },
   });
   const plane = (nonce: string | null, kind: PlaneEventKind, extra: Partial<PlaneEvent> = {}, seq = ++sent.plane): PlaneEvent => ({ seq, nonce, kind, t: 0, ...extra });
-  let nonces = 0;
+  const boundary = (nonce: string | null, kind: BoundaryEventKind, extra: Partial<BoundaryEvent> = {}, seq = ++sent.boundary): BoundaryEvent => ({ seq, nonce, kind, t: 0, ...extra });
   return {
-    root, router, edge, failures, sent,
+    root, router, edge, failures, violations, fences, sent, producers, answer,
     get checkpoints() { return checkpoints; },
     setStore(next: StoreVerdict) { verdict = next; router.storeChanged(); },
     holdCheckpoints() { hold = true; },
     releaseCheckpoint() { hold = false; release?.(); },
-    planeFrame(events: PlaneEvent[], dropped = 0) { router.ingestFrame({ type: "events", events, dropped }); },
-    plane,
-    /** A request the Plane refuses at L1, delivered and completed as the ingress would. */
-    refused(): { nonce: string; receipt: string | null } {
-      const nonce = `nonce${String(++nonces).padStart(17, "0")}`;
-      const receipt = router.reserve(nonce, META);
-      if (receipt === null) return { nonce, receipt };
-      edge.admitted++;
+    /** A frame from the fake Plane: every event passes its finality bookkeeping first, as in defense/plane/runtime.ts. */
+    planeFrame(events: PlaneEvent[], dropped = 0) {
+      for (const event of events) producers.plane.observe(event);
+      router.ingestFrame({ type: "events", events, dropped });
+    },
+    boundaryFrame(events: BoundaryEvent[]) {
+      for (const event of events) producers.boundary.observe(event);
+      router.ingestBoundaryFrame({ type: "events", events, dropped: 0 });
+    },
+    appFrame(events: AppEvent[]) {
+      for (const event of events) producers.app.observe(event);
+      router.ingestAppFrame({ type: "events", events, dropped: 0 });
+    },
+    plane, boundary,
+    /** The Plane's L1 refusal of `nonce` (404), as the real front emits it. False when the fake Plane's fence refuses it instead. */
+    planeRefusal(nonce: string): boolean {
+      if (!producers.plane.admit(nonce)) return false;
       this.planeFrame([plane(nonce, "INGRESS_ACCEPTED", { stripped: 0 }), plane(nonce, "L1_ENTERED"),
         plane(nonce, "L1_REJECTED", { reason: "a7.path_not_allowed", stage: "pre_parse" }), plane(nonce, "INGRESS_RESPONDED", { status: 404 })]);
-      router.completed(nonce, { result: "response", status: 404, outcomeHeader: "rejected", latencyMs: 1 });
-      return { nonce, receipt };
+      return true;
+    },
+    /** A request the Plane refuses at L1, delivered and completed as the ingress would. */
+    refused(): { nonce: string | null; receipt: string | null } {
+      const reserved = router.reserve(META);
+      if (reserved === null) return { nonce: null, receipt: null };
+      edge.admitted++;
+      this.planeRefusal(reserved.nonce);
+      router.completed(reserved.nonce, { result: "response", status: 404, outcomeHeader: "rejected", latencyMs: 1 });
+      return reserved;
     },
     summaries(): (Summary & { dir: string })[] {
       return readdirSync(path.join(root, "segments")).sort().flatMap(name => {
@@ -76,11 +119,16 @@ function harness(options: {
         try { return [{ ...JSON.parse(readFileSync(path.join(dir, "summary.json"), "utf8")) as Summary, dir }]; } catch { return []; }
       });
     },
+    journalRows(dir: string): Record<string, unknown>[] {
+      return readFileSync(path.join(dir, "journal.jsonl"), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>);
+    },
     cleanup() { rmSync(root, { recursive: true, force: true }); },
   };
 }
 
-test("consecutive segments are complete, verifier-compatible bundles chained by runtime and previous run", async () => {
+const until = async (condition: () => boolean) => { while (!condition()) await new Promise(resolve => setTimeout(resolve, 5)); };
+
+test("consecutive segments are complete, final, verifier-compatible bundles chained by runtime and previous run", async () => {
   const h = harness({ limits: { maxRecords: 2 } });
   try {
     h.router.start();
@@ -91,18 +139,26 @@ test("consecutive segments are complete, verifier-compatible bundles chained by 
     assert.equal(h.summaries().length, 2);
     assert.deepEqual([one.complete, one.reason, one.requests, one.anomalyTotal, one.drained, one.mutations], [true, "segment-records", 2, 0, true, 0]);
     assert.deepEqual([two.complete, two.reason, two.requests, two.continuous.segment], [true, "operator", 1, 2]);
+    assert.deepEqual(one.finality, {
+      contract: "producer-fence-v1", established: true, fence: 1, attempts: 1, ingress: { inFlight: 0 }, postSeal: 0,
+      producers: { plane: { open: 0, openEarlier: 0, fenced: 0 }, boundary: { open: 0, openEarlier: 0, fenced: 0 }, app: { open: 0, openEarlier: 0, fenced: 0 } },
+    });
+    assert.deepEqual([two.finality.established, two.finality.fence], [true, 2]);
     assert.equal(one.continuous.previous, null);
     assert.equal(two.continuous.previous?.runId, one.runId);
     assert.equal(two.continuous.runtime.runId, one.continuous.runtime.runId);
     assert.deepEqual(first.map(request => request.receipt), [one.runId + ".r1", one.runId + ".r2"]);
     assert.equal(third.receipt, two.runId + ".r1");
+    // Every correlation id carries the segment that recorded it.
+    assert.deepEqual([...first, third].map(request => nonceSegment(request.nonce!)), [1, 1, 2]);
+    assert.deepEqual(h.fences.map(fence => fence.segment), [1, 2]);
     assert.equal(one.edge.admitted, 2);
     // The bundle is the finite run's format: the existing verifier joins receipts to it unchanged.
     const journal = readFileSync(path.join(one.dir, "journal.jsonl"));
     assert.equal(createHash("sha256").update(journal).digest("hex"), one.journal.sha256);
     const joined = reconcilePrivateBrowser(one, journal, first.map(request => ({ receipt: request.receipt!, status: 404 })));
     assert.deepEqual(joined.matches.map(match => match.decision), ["plane-l1-refusal", "plane-l1-refusal"]);
-    assert.deepEqual(h.router.totals, { ...h.router.totals, sealed: 2, complete: 2, incomplete: 0, opened: 2 });
+    assert.deepEqual(h.router.totals, { ...h.router.totals, sealed: 2, complete: 2, incomplete: 0, opened: 2, final: 2, notFinal: 0, finalityViolations: 0 });
   } finally { h.cleanup(); }
 });
 
@@ -122,20 +178,209 @@ test("a sequence gap or a reported drop makes every live segment incomplete", as
   }
 });
 
-test("an event for a request of a sealed segment is a late event in the segment that is live", async () => {
+test("ACCEPTANCE PROBE: a contradictory event for a request of a FINAL segment is a finality violation that stops the runtime", async () => {
+  // The reproduced blocker: a valid refusal, its segment sealed complete, then a contradictory response for the same request.
   const h = harness({ limits: { maxRecords: 1 } });
   try {
     h.router.start();
-    const { nonce } = h.refused();
+    const first = h.refused();
     h.refused();
-    while (h.router.totals.sealed < 1) await new Promise(resolve => setTimeout(resolve, 10));
-    h.planeFrame([h.plane(nonce, "INGRESS_RESPONDED", { status: 404 })]);
+    await until(() => h.router.totals.sealed >= 1);
+    const [sealed] = h.summaries();
+    assert.deepEqual([sealed.complete, sealed.finality.established], [true, true]);
+    // A producer that breaks the contract (a correct producer would refuse a second delivery: see the next test).
+    h.planeFrame([h.plane(first.nonce, "INGRESS_RESPONDED", { status: 403 })]);
+    assert.equal(h.failures.length, 1, "the runtime stops at once");
+    assert.equal(h.router.status().admission, "refusing");
+    assert.deepEqual(h.violations.map(violated => [violated.seq, violated.runId, violated.final]), [[1, sealed.runId, true]]);
     await h.router.shutdown("operator");
-    const [first, second] = h.summaries();
-    assert.equal(first.complete, true);
-    assert.equal(second.complete, false);
-    assert.ok(second.anomalyCodes.includes("late_event_after_finalization"));
-    assert.equal(h.router.totals.lateEvents, 1);
+    const [, two] = h.summaries();
+    assert.deepEqual([two.complete, two.reason, two.finality.established], [false, "service-exited", false]);
+    assert.ok(two.anomalyCodes.includes("finality_violation"));
+    assert.equal(h.router.totals.finalityViolations, 1);
+    assert.deepEqual(h.router.status().finality.violatedSegments, [1]);
+    // The fake Plane's own bookkeeping counted the same event as a violation of its fence.
+    assert.equal(h.producers.plane.fence({ segment: 2, id: 99 }).violations, 1);
+    // The older bundle is still byte-verifiable; its contradiction is reported (status, marker, monitoring), never silently kept.
+    reconcilePrivateBrowser(sealed, readFileSync(path.join(sealed.dir, "journal.jsonl")), [{ receipt: first.receipt!, status: 404 }]);
+  } finally { h.cleanup(); }
+});
+
+test("a correct producer refuses a later delivery of a fenced request: no event, the newer segment stays complete, the refusal is counted", async () => {
+  const h = harness({ limits: { maxRecords: 1 } });
+  try {
+    h.router.start();
+    const first = h.refused();
+    h.refused();
+    await until(() => h.router.totals.sealed >= 1);
+    // The same request arrives at the Plane again (a duplicate or delayed delivery): its segment is fenced, so it is refused unprocessed.
+    assert.equal(h.planeRefusal(first.nonce!), false);
+    await h.router.shutdown("operator");
+    const [one, two] = h.summaries();
+    assert.deepEqual([one.complete, two.complete, two.anomalyTotal], [true, true, 0]);
+    assert.deepEqual(two.finality.producers.plane, { open: 0, openEarlier: 0, fenced: 1 });
+    assert.deepEqual([h.failures.length, h.router.totals.fencedArrivals, h.router.totals.finalityViolations], [0, 1, 0]);
+  } finally { h.cleanup(); }
+});
+
+test("a request in progress at a producer keeps its segment from being final until the producer finishes it", async () => {
+  let nonce = "";
+  const h = harness({
+    checkpoint: ({ router, call, fence, producers, channel, sent }) => {
+      // The Boundary is still processing the request at the first fence; it finishes before the second.
+      if (call === 2) h.boundaryFrame([h.boundary(nonce, "BOUNDARY_RESPONDED", { status: 403 })]);
+      h.answer(router, fence);
+      void producers; void channel; void sent;
+    },
+  });
+  try {
+    h.router.start();
+    const reserved = h.router.reserve(META)!;
+    nonce = reserved.nonce;
+    h.edge.admitted++;
+    h.planeRefusal(nonce);
+    h.boundaryFrame([h.boundary(nonce, "BOUNDARY_ARRIVED"), h.boundary(nonce, "BOUNDARY_REJECTED", { reason: "ob.expired" })]);
+    h.router.completed(nonce, { result: "response", status: 404, outcomeHeader: "rejected", latencyMs: 1 });
+    await h.router.shutdown("operator");
+    const [only] = h.summaries();
+    assert.equal(h.checkpoints, 2);
+    assert.deepEqual([only.finality.established, only.finality.attempts], [true, 2]);
+    assert.deepEqual(h.fences.map(fence => fence.segment), [1, 1]);
+    assert.notEqual(h.fences[0].id, h.fences[1].id, "every fence attempt has its own correlation id");
+    // Final, but its record is what it is: a Boundary refusal of a request the Plane never forwarded is an anomaly of its own.
+    assert.equal(only.complete, false);
+    assert.ok(!only.anomalyCodes.includes("producer_not_final"));
+  } finally { h.cleanup(); }
+});
+
+test("a request still in progress when finality time is up: the segment is never final; its later events are post-seal rows, not violations", async () => {
+  const h = harness({ limits: { maxRecords: 1, finalityMs: 30 } });
+  try {
+    h.router.start();
+    const stuck = h.router.reserve(META)!;
+    h.edge.admitted++;
+    h.planeRefusal(stuck.nonce);
+    h.appFrame([{ seq: ++h.sent.app, t: 0, nonce: stuck.nonce, kind: "APP_ADMITTED", hop: 1 }]);
+    h.router.completed(stuck.nonce, { result: "response", status: 404, outcomeHeader: "rejected", latencyMs: 1 });
+    h.refused(); // closes segment 1
+    await until(() => h.router.totals.sealed >= 1);
+    const [one] = h.summaries();
+    assert.deepEqual([one.complete, one.finality.established], [false, false]);
+    assert.ok(one.anomalyCodes.includes("producer_not_final"));
+    assert.deepEqual(one.finality.producers.app, { open: 1, openEarlier: 0, fenced: 0 });
+    // The app finishes the request after the seal: expected (it was reported in progress), recorded in the live segment.
+    h.appFrame([{ seq: ++h.sent.app, t: 0, nonce: stuck.nonce, kind: "APP_ABORTED", hop: 1 }]);
+    h.refused();
+    await h.router.shutdown("operator");
+    const [, two] = h.summaries();
+    assert.deepEqual([two.complete, two.finality.established, two.finality.postSeal], [true, true, 1]);
+    assert.deepEqual(h.journalRows(two.dir).filter(row => "post" in row), [{ src: "a", k: "APP_ABORTED", post: 1 }]);
+    // The post-seal row has no rid: the verifier never joins it to this segment's receipts.
+    reconcilePrivateBrowser(two, readFileSync(path.join(two.dir, "journal.jsonl")), [{ receipt: two.runId + ".r1", status: 404 }]);
+    // Segment 2's fence reported the straggler as an earlier segment's request, not as its own.
+    assert.deepEqual([h.failures.length, h.router.totals.postSealEvents, h.router.totals.finalityViolations, h.router.totals.notFinal], [0, 1, 0, 1]);
+  } finally { h.cleanup(); }
+});
+
+test("an ingress request still in flight leaves the segment not final; its late completion is a post-seal row", async () => {
+  const h = harness({ limits: { maxRecords: 1, settleMs: 20, finalityMs: 20 } });
+  try {
+    h.router.start();
+    const slow = h.router.reserve(META)!;
+    h.edge.admitted++;
+    h.planeRefusal(slow.nonce);
+    h.refused();
+    await until(() => h.router.totals.sealed >= 1);
+    const [one] = h.summaries();
+    assert.deepEqual([one.complete, one.finality.established, one.finality.ingress.inFlight], [false, false, 1]);
+    assert.ok(one.anomalyCodes.includes("producer_not_final"));
+    h.router.completed(slow.nonce, { result: "timeout", latencyMs: 9_000 });
+    await h.router.shutdown("operator");
+    const [, two] = h.summaries();
+    assert.deepEqual([two.complete, two.finality.postSeal], [true, 1]);
+    assert.deepEqual(h.journalRows(two.dir).filter(row => "post" in row), [{ src: "h", k: "CLIENT_COMPLETED", post: 1 }]);
+  } finally { h.cleanup(); }
+});
+
+test("missing, stale, mismatched, overflowed or violated finality reports fail closed", async () => {
+  const faults: [string, Partial<FinalityReport> | null, string][] = [
+    ["missing", null, "producer_not_final"],
+    ["stale attempt", { id: 0 }, "producer_not_final"],
+    ["other segment", { segment: 7 }, "producer_not_final"],
+    ["other contract", { contract: "drain-only" as never }, "producer_not_final"],
+    ["watermark below the fence", { watermark: 0 }, "producer_not_final"],
+    ["overflowed table", { overflow: true }, "producer_not_final"],
+    ["violation", { violations: 1 }, "finality_violation"],
+  ];
+  for (const [name, override, code] of faults) {
+    const h = harness({ checkpoint: ({ router, fence }) => h.answer(router, fence, { plane: override }) });
+    try {
+      h.router.start();
+      h.refused();
+      await h.router.shutdown("operator");
+      const [only] = h.summaries();
+      assert.deepEqual([only.complete, only.reason, only.finality.established], [false, "service-exited", false], name);
+      assert.ok(only.anomalyCodes.includes(code), name);
+      assert.equal(h.failures.length, 1, name);
+    } finally { h.cleanup(); }
+  }
+});
+
+test("an event for a request of a closed, not yet sealed segment is routed to that segment across the boundary", async () => {
+  const h = harness({ limits: { maxRecords: 1 } });
+  try {
+    h.holdCheckpoints();
+    h.router.start();
+    const reserved = h.router.reserve(META)!;
+    h.edge.admitted++;
+    h.refused(); // segment 1 closes; its checkpoint is held, segment 2 is open
+    // Segment 1's request is processed now, while segment 2 admits.
+    h.planeRefusal(reserved.nonce);
+    h.router.completed(reserved.nonce, { result: "response", status: 404, outcomeHeader: "rejected", latencyMs: 1 });
+    h.releaseCheckpoint();
+    await h.router.shutdown("operator");
+    const [one, two] = h.summaries();
+    assert.deepEqual([one.complete, one.requests, two.complete, two.requests], [true, 1, true, 1]);
+    reconcilePrivateBrowser(one, readFileSync(path.join(one.dir, "journal.jsonl")), [{ receipt: reserved.receipt, status: 404 }]);
+  } finally { h.cleanup(); }
+});
+
+test("duplicated and reordered producer events are anomalies of the segment that owns the request", async () => {
+  for (const fault of ["duplicate", "reordered"] as const) {
+    const h = harness();
+    try {
+      h.router.start();
+      const reserved = h.router.reserve(META)!;
+      h.edge.admitted++;
+      const events = [h.plane(reserved.nonce, "INGRESS_ACCEPTED", { stripped: 0 }), h.plane(reserved.nonce, "L1_ENTERED"),
+        h.plane(reserved.nonce, "L1_REJECTED", { reason: "a7.path_not_allowed", stage: "pre_parse" }), h.plane(reserved.nonce, "INGRESS_RESPONDED", { status: 404 })];
+      if (fault === "duplicate") h.planeFrame([...events, events[3]]);
+      else h.planeFrame([events[0], events[2], events[1], events[3]]);
+      h.router.completed(reserved.nonce, { result: "response", status: 404, outcomeHeader: "rejected", latencyMs: 1 });
+      await h.router.shutdown("operator");
+      const [only] = h.summaries();
+      assert.equal(only.complete, false, fault);
+      assert.ok(only.anomalyCodes.includes(fault === "duplicate" ? "duplicate_sequence" : "impossible_order"), fault);
+    } finally { h.cleanup(); }
+  }
+});
+
+test("a producer exit while finality is being established leaves every live segment not final and stops the runtime", async () => {
+  const h = harness({
+    limits: { maxRecords: 1 },
+    checkpoint: ({ router, call }) => { if (call === 1) router.boundaryExited("origin boundary exited unexpectedly: code none signal SIGKILL"); },
+  });
+  try {
+    h.router.start();
+    h.refused();
+    h.refused();
+    await until(() => h.failures.length > 0);
+    await h.router.shutdown("operator");
+    assert.equal(h.checkpoints, 1);
+    for (const summary of h.summaries()) {
+      assert.deepEqual([summary.complete, summary.reason, summary.finality.established], [false, "service-exited", false]);
+      assert.ok(summary.anomalyCodes.includes("boundary_crashed"));
+    }
   } finally { h.cleanup(); }
 });
 
@@ -179,7 +424,7 @@ test("a checkpoint without answers or with a mutation is incomplete", async () =
     silent.refused();
     await silent.router.shutdown("operator");
     const [only] = silent.summaries();
-    assert.deepEqual([only.complete, only.drained, only.mutations], [false, false, null]);
+    assert.deepEqual([only.complete, only.drained, only.mutations, only.finality.established], [false, false, null, false]);
     for (const code of ["plane_not_finalized", "boundary_not_finalized", "app_not_finalized"]) assert.ok(only.anomalyCodes.includes(code), code);
   } finally { silent.cleanup(); }
   let mutations = 0;
@@ -256,7 +501,7 @@ test("a missing checkpoint stops admission and no later segment can reuse its de
     assert.equal(h.router.status().admission, "refusing");
     assert.equal(h.refused().receipt, null);
     // A reply to that timed-out checkpoint must never become a checkpoint for the next segment.
-    h.router.planeFinished({ drained: true, channel: {} as never, advisory: {} as never });
+    h.router.planeFinished({ drained: true, channel: {} as never, advisory: {} as never, finality: h.producers.plane.fence(h.fences[0]) });
     await h.router.shutdown("operator");
     assert.equal(h.checkpoints, 1);
     assert.equal(h.failures.length, 1);
@@ -265,6 +510,7 @@ test("a missing checkpoint stops admission and no later segment can reuse its de
       assert.equal(summary.complete, false);
       assert.equal(summary.reason, "service-exited");
       assert.equal(summary.drained, false);
+      assert.equal(summary.finality.established, false);
       assert.ok(summary.anomalyCodes.includes("plane_not_finalized"));
     }
   } finally { h.cleanup(); }
@@ -274,10 +520,13 @@ test("checkpoint counter loss and exhausted drain retries make all closed and op
   for (const fault of ["counters", "undrained"] as const) {
     const h = harness({
       limits: { maxRecords: 1, checkpointAttempts: 2 },
-      checkpoint: ({ router, channel, sent }) => {
-        router.planeFinished({ drained: fault !== "undrained", channel: { ...channel(sent.plane), ...(fault === "counters" ? { emitted: sent.plane + 1 } : {}) }, advisory: {} as never });
-        router.boundaryFinished({ drained: true, channel: channel(sent.boundary), stats: { clockStepMs: 0 } as never });
-        router.appFinished({ drained: true, channel: channel(sent.app), stats: { counters: { stateMutations: 0 }, guard: { clockStepMs: 0 } } as never });
+      checkpoint: ({ router, channel, sent, fence, producers }) => {
+        router.planeFinished({
+          drained: fault !== "undrained", channel: { ...channel(sent.plane), ...(fault === "counters" ? { emitted: sent.plane + 1 } : {}) }, advisory: {} as never,
+          finality: producers.plane.fence(fence),
+        });
+        router.boundaryFinished({ drained: true, channel: channel(sent.boundary), stats: { clockStepMs: 0 } as never, finality: producers.boundary.fence(fence) });
+        router.appFinished({ drained: true, channel: channel(sent.app), stats: { counters: { stateMutations: 0 }, guard: { clockStepMs: 0 } } as never, finality: producers.app.fence(fence) });
       },
     });
     try {
@@ -300,7 +549,7 @@ test("checkpoint counter loss and exhausted drain retries make all closed and op
   }
 });
 
-test("an anomaly arriving during the final journal flush is included in the sealed summary", async () => {
+test("an event arriving during the final journal flush of a fenced segment is a violation included in its summary", async () => {
   const h = harness();
   const original = Collector.prototype.closeJournal;
   let inject = true;
@@ -317,17 +566,18 @@ test("an anomaly arriving during the final journal flush is included in the seal
     };
     await h.router.shutdown("operator");
     const [only] = h.summaries();
-    assert.equal(only.complete, false);
-    assert.ok(only.anomalyCodes.includes("late_event_after_finalization"));
+    assert.deepEqual([only.complete, only.finality.established], [false, false]);
+    assert.ok(only.anomalyCodes.includes("finality_violation"));
+    assert.equal(h.failures.length, 1);
   } finally { Collector.prototype.closeJournal = original; h.cleanup(); }
 });
 
 test("an answered undrained checkpoint can retry before its streams become terminal", async () => {
   const h = harness({
-    checkpoint: ({ router, call, channel, sent }) => {
-      router.planeFinished({ drained: call > 1, channel: channel(sent.plane), advisory: {} as never });
-      router.boundaryFinished({ drained: true, channel: channel(sent.boundary), stats: { clockStepMs: 0 } as never });
-      router.appFinished({ drained: true, channel: channel(sent.app), stats: { counters: { stateMutations: 0 }, guard: { clockStepMs: 0 } } as never });
+    checkpoint: ({ router, call, channel, sent, fence, producers }) => {
+      router.planeFinished({ drained: call > 1, channel: channel(sent.plane), advisory: {} as never, finality: producers.plane.fence(fence) });
+      router.boundaryFinished({ drained: true, channel: channel(sent.boundary), stats: { clockStepMs: 0 } as never, finality: producers.boundary.fence(fence) });
+      router.appFinished({ drained: true, channel: channel(sent.app), stats: { counters: { stateMutations: 0 }, guard: { clockStepMs: 0 } } as never, finality: producers.app.fence(fence) });
     },
   });
   try {
@@ -336,7 +586,7 @@ test("an answered undrained checkpoint can retry before its streams become termi
     await h.router.shutdown("operator");
     assert.equal(h.checkpoints, 2);
     assert.equal(h.failures.length, 0);
-    assert.equal(h.summaries()[0].complete, true);
+    assert.deepEqual([h.summaries()[0].complete, h.summaries()[0].finality.established], [true, true]);
   } finally { h.cleanup(); }
 });
 
@@ -371,6 +621,7 @@ test("a non-null nonce without a live owner cannot be downgraded to an anonymous
   try {
     h.router.start();
     h.refused();
+    // An id that names no segment of this runtime (and one that names a segment not yet sealed) is unknown, never anonymous.
     h.router.ingestAppFrame({ type: "events", events: [{ nonce: "oldnonce00000000000000", kind: "APP_REFUSED", seq: 1, t: 0, reason: "ob.expired" }], dropped: 0 });
     h.sent.app = 1;
     await h.router.shutdown("operator");
