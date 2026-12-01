@@ -282,6 +282,40 @@ test("a request still in progress when finality time is up: the segment is never
   } finally { h.cleanup(); }
 });
 
+test("a post-seal event that arrives while the only live segment is being sealed is journaled in the next segment", async () => {
+  const h = harness({ limits: { maxRecords: 1, finalityMs: 30 } });
+  const original = Collector.prototype.closeJournal;
+  try {
+    h.router.start();
+    const stuck = h.router.reserve(META)!;
+    h.edge.admitted++;
+    h.planeRefusal(stuck.nonce);
+    h.appFrame([{ seq: ++h.sent.app, t: 0, nonce: stuck.nonce, kind: "APP_ADMITTED", hop: 1 }]);
+    h.router.completed(stuck.nonce, { result: "response", status: 404, outcomeHeader: "rejected", latencyMs: 1 });
+    h.refused(); // segment 1 (never final) closes; segment 2 opens
+    await until(() => h.router.totals.sealed >= 1);
+    let inject = true;
+    Collector.prototype.closeJournal = async function () {
+      if (inject) {
+        inject = false;
+        // Segment 2 is the only live segment and its journal is closing: the row must not be lost or counted twice.
+        h.appFrame([{ seq: ++h.sent.app, t: 0, nonce: stuck.nonce, kind: "APP_ABORTED", hop: 1 }]);
+      }
+      return original.call(this);
+    };
+    h.setStore({ ok: false, reason: "store-bytes" }); // segment 2 closes, nothing opens
+    await until(() => h.router.totals.sealed >= 2);
+    Collector.prototype.closeJournal = original;
+    h.setStore({ ok: true });
+    h.refused();
+    await h.router.shutdown("operator");
+    const [, two, three] = h.summaries();
+    assert.deepEqual([two.complete, two.finality.postSeal, three.complete, three.finality.postSeal], [true, 0, true, 1]);
+    assert.deepEqual(h.journalRows(three.dir).filter(row => "post" in row), [{ src: "a", k: "APP_ABORTED", post: 1 }]);
+    assert.equal(h.router.totals.postSealEvents, 1);
+  } finally { Collector.prototype.closeJournal = original; h.cleanup(); }
+});
+
 test("an ingress request still in flight leaves the segment not final; its late completion is a post-seal row", async () => {
   const h = harness({ limits: { maxRecords: 1, settleMs: 20, finalityMs: 20 } });
   try {

@@ -174,6 +174,9 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
   private mutationsSeen = 0;
   private readonly pending: { code: AnomalyCode; detail: string }[] = [];
   private pendingOverflow = 0;
+  /** Post-seal rows that arrived while no segment could take them (bounded; an overflow is an anomaly of the next segment). */
+  private readonly pendingPostSeal: { src: string; k: string; post: number }[] = [];
+  private pendingPostSealOverflow = 0;
   private readonly streams = {
     plane: new StreamWatch<PlaneFin>("plane"),
     boundary: new StreamWatch<BoundaryFin>("boundary"),
@@ -360,15 +363,21 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
     const sealed = this.sealed.get(seq);
     if (sealed && !sealed.final) {
       this.totals.postSealEvents++;
+      const row = { src: SOURCE[stream], k: kind, post: seq };
       const target = this.newestLive();
-      if (target) {
-        target.postSeal++;
-        target.collector.note({ src: SOURCE[stream], k: kind, post: seq });
-      }
+      // A segment whose journal is already closing cannot take the row: it goes to the next segment instead (bounded).
+      if (target && !target.collector.isFrozen) this.postSeal(target, row);
+      else if (this.pendingPostSeal.length < MAX_PENDING) this.pendingPostSeal.push(row);
+      else this.pendingPostSealOverflow++;
       return true;
     }
     this.violation(seq, sealed ?? null, `${stream} ${kind}`);
     return true;
+  }
+
+  private postSeal(segment: Segment, row: { src: string; k: string; post: number }): void {
+    segment.postSeal++;
+    segment.collector.note(row);
   }
 
   private violation(seq: number, sealed: SealedIdentity | null, detail: string): void {
@@ -457,6 +466,12 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
     if (this.pendingOverflow > 0) {
       collector.anomaly("event_channel_loss", null, `${this.pendingOverflow} more anomalies while no segment was live`);
       this.pendingOverflow = 0;
+    }
+    for (const row of this.pendingPostSeal.splice(0)) this.postSeal(segment, row);
+    if (this.pendingPostSealOverflow > 0) {
+      // Rows that could not be kept are never silently dropped: their loss is an anomaly here.
+      collector.anomaly("event_channel_loss", null, `${this.pendingPostSealOverflow} post-seal events while no segment could record them`);
+      this.pendingPostSealOverflow = 0;
     }
     this.arm(segment);
     this.open = segment;

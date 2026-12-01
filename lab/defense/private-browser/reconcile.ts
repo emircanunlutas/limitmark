@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 
@@ -10,13 +10,16 @@ import { z } from "zod";
  *    had exited before its summary was written. A continuous segment is final only with an established producer-fence finality record
  *    for exactly its own segment (defense/core/finality.ts). A continuous segment that claims completeness without one (written before
  *    the fence contract existed) is "complete-unfenced": its bytes may verify, but its completeness is unresolved and it is never joined.
+ *    A segment directory that holds the runtime's `finality-violation.json` marker (a later event contradicted it despite its fence)
+ *    is "finality-violated". The marker can only make a verdict stricter.
  */
 export type EvidenceVerdict = {
   runId: string;
   integrity: "verified";
-  completeness: "complete-final" | "complete-unfenced" | "incomplete";
+  completeness: "complete-final" | "complete-unfenced" | "incomplete" | "finality-violated";
   finality: "process-exit" | "producer-fence-v1" | "absent";
 };
+export const FINALITY_VIOLATION_MARKER = "finality-violation.json";
 
 const integritySchema = z.object({
   schema: z.literal("private-browser-v1"),
@@ -155,7 +158,19 @@ export function reconcilePrivateBrowser(summaryInput: unknown, journal: Buffer, 
   return { runId: summary.runId, gitSha: summary.gitSha, requests: summary.requests, evidence, matches };
 }
 
+/** The verdict for an evidence DIRECTORY: the bundle's own verdict, made stricter by a finality-violation marker beside it. */
+export function classifyPrivateBrowserEvidenceDirectory(evidenceDir: string): EvidenceVerdict {
+  const verdict = classifyPrivateBrowserEvidence(
+    JSON.parse(readFileSync(path.join(evidenceDir, "summary.json"), "utf8")), readFileSync(path.join(evidenceDir, "journal.jsonl")),
+  );
+  let marked = true;
+  try { lstatSync(path.join(evidenceDir, FINALITY_VIOLATION_MARKER)); } catch { marked = false; }
+  return marked ? { ...verdict, completeness: "finality-violated" } : verdict;
+}
+
 export function reconcilePrivateBrowserFiles(evidenceDir: string, observationsFile: string) {
+  const evidence = classifyPrivateBrowserEvidenceDirectory(evidenceDir);
+  if (evidence.completeness !== "complete-final") throw new Error(`Evidence is ${evidence.completeness}, not a final complete record`);
   return reconcilePrivateBrowser(
     JSON.parse(readFileSync(path.join(evidenceDir, "summary.json"), "utf8")),
     readFileSync(path.join(evidenceDir, "journal.jsonl")),

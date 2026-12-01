@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { classifyPrivateBrowserEvidence, reconcilePrivateBrowser } from "../lab/defense/private-browser/reconcile";
+import { classifyPrivateBrowserEvidence, classifyPrivateBrowserEvidenceDirectory, reconcilePrivateBrowser, reconcilePrivateBrowserFiles } from "../lab/defense/private-browser/reconcile";
 
 const RUN = "9625d95d-659a-4e14-bdf6-414d7426d9aa";
 const rows = [
@@ -87,5 +87,17 @@ test("the verifier CLI names the failed question: integrity, or the completeness
     const tampered = run("tampered", changed);
     assert.equal(tampered.status, 1);
     assert.match(tampered.stderr, /failed integrity/);
+    // A final, complete segment whose directory carries the runtime's violation marker is refused, not joined.
+    const dir = path.join(root, "marked");
+    mkdirSync(dir);
+    const made = bundle();
+    writeFileSync(path.join(dir, "summary.json"), JSON.stringify(made.summary));
+    writeFileSync(path.join(dir, "journal.jsonl"), made.journal);
+    writeFileSync(path.join(dir, "finality-violation.json"), JSON.stringify({ schema: "private-browser-finality-violation-v1" }));
+    assert.equal(classifyPrivateBrowserEvidenceDirectory(dir).completeness, "finality-violated");
+    assert.throws(() => reconcilePrivateBrowserFiles(dir, path.join(root, "observations.json")), /finality-violated/);
+    const marked = spawnSync(process.execPath, ["--import", "tsx", path.join(__dirname, "..", "lab", "defense", "private-browser", "verify.ts"), dir, path.join(root, "observations.json")], { encoding: "utf8" });
+    assert.equal(marked.status, 1);
+    assert.match(marked.stderr, /the record is finality-violated/);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
