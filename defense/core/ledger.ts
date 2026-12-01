@@ -222,6 +222,8 @@ export const ANOMALY_CODES = [
   "override_applied_without_arm", "l2_decision_untraced",
   // Field qualification: the bounded external-request state, and downstream events that no plane ingress ever claimed.
   "external_state_overflow", "external_unresolved", "external_unclaimed_downstream", "external_late_event", "external_duplicate_nonce",
+  // Continuous evidence (core/finality.ts): a segment whose producers could not be fenced, and an event that breaks a fence.
+  "producer_not_final", "finality_violation",
 ] as const;
 export type AnomalyCode = (typeof ANOMALY_CODES)[number];
 export type Anomaly = { code: AnomalyCode; nonce: string | null; detail: string };

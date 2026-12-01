@@ -6,6 +6,7 @@
  * never receives K_P's private half. Delivered over IPC only: never env, argv, a file, a log or evidence.
  */
 import type { BoundaryEvent, ChannelOptions, ChannelStats, EventFrame, EgressErrorKind } from "../core/ledger";
+import type { FenceRequest, FinalityReport } from "../core/finality";
 import type { ReplayStats } from "../core/replay-guard";
 import type { ObReason } from "../core/types";
 
@@ -31,7 +32,8 @@ export type BoundaryInit = {
   channel?: ChannelOptions;
 };
 
-export type BoundaryControl = BoundaryInit | { type: "ack"; received: number } | { type: "fin" } | { type: "stop" };
+/** A fin may carry an evidence-finality fence (core/finality.ts, continuous evidence only); the reply then carries its report. */
+export type BoundaryControl = BoundaryInit | { type: "ack"; received: number } | { type: "fin"; fence?: FenceRequest } | { type: "stop" };
 
 /** The boundary's own independent counters. The ledger is authoritative; these are cross-checked against it, never trusted alone. */
 export type BoundaryStats = {
@@ -58,6 +60,6 @@ export type BoundaryStats = {
 export type BoundaryMessage =
   | { type: "ready"; port: number }
   | EventFrame<BoundaryEvent>
-  | { type: "fin_result"; drained: boolean; channel: ChannelStats; stats: BoundaryStats };
+  | { type: "fin_result"; drained: boolean; channel: ChannelStats; stats: BoundaryStats; finality?: FinalityReport };
 
 export type { ObReason };

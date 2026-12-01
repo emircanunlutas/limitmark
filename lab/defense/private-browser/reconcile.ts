@@ -1,7 +1,53 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
+import { MAX_SEGMENT } from "../../../defense/core/finality";
+
+/**
+ * Two separate questions about a summary + journal pair:
+ *  - INTEGRITY: the journal bytes are exactly the ones the summary describes (size, line count, SHA-256);
+ *  - COMPLETENESS: the summary claims a complete record AND that claim is final. A finite run is final because every producer process
+ *    had exited before its summary was written. A continuous segment is final only with an established producer-fence finality record
+ *    for exactly its own segment (defense/core/finality.ts). A continuous segment that claims completeness without one (written before
+ *    the fence contract existed) is "complete-unfenced": its bytes may verify, but its completeness is unresolved and it is never joined.
+ *    A segment directory that holds the runtime's `finality-violation.json` marker (a later event contradicted it despite its fence)
+ *    is "finality-violated". The marker can only make a verdict stricter.
+ */
+export type EvidenceVerdict = {
+  runId: string;
+  integrity: "verified";
+  completeness: "complete-final" | "complete-unfenced" | "incomplete" | "finality-violated";
+  finality: "process-exit" | "producer-fence-v1" | "absent";
+};
+export const FINALITY_VIOLATION_MARKER = "finality-violation.json";
+
+const integritySchema = z.object({
+  schema: z.literal("private-browser-v1"),
+  runId: z.uuid(),
+  journal: z.object({
+    lines: z.number().int().nonnegative(),
+    bytes: z.number().int().nonnegative(),
+    sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  }),
+});
+const countSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+const producerFinalitySchema = z.object({
+  open: z.literal(0),
+  // Older non-final segments may still have work in progress; it cannot affect this segment's finality.
+  openEarlier: countSchema,
+  fenced: countSchema,
+});
+const finalitySchema = z.object({
+  contract: z.literal("producer-fence-v1"),
+  established: z.literal(true),
+  fence: z.number().int().positive().max(MAX_SEGMENT),
+  attempts: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  ingress: z.object({ inFlight: z.literal(0) }),
+  producers: z.object({ plane: producerFinalitySchema, boundary: producerFinalitySchema, app: producerFinalitySchema }),
+  postSeal: countSchema,
+});
+const continuousSchema = z.object({ segment: z.number().int().positive().max(MAX_SEGMENT) });
 
 const summarySchema = z.object({
   schema: z.literal("private-browser-v1"),
@@ -46,14 +92,33 @@ function sameKinds(present: string[], expected: readonly string[], ordered = fal
   return ordered ? present.every((kind, index) => kind === expected[index]) : expected.every(kind => present.filter(seen => seen === kind).length === 1);
 }
 
-export function reconcilePrivateBrowser(summaryInput: unknown, journal: Buffer, observationsInput: unknown) {
-  const summary = summarySchema.parse(summaryInput);
-  const observations = observationSchema.parse(observationsInput);
-  if (journal.length !== summary.journal.bytes || createHash("sha256").update(journal).digest("hex") !== summary.journal.sha256) {
+/** Byte integrity, then the finality of the completeness claim. Throws only when the bytes do not match the summary. */
+export function classifyPrivateBrowserEvidence(summaryInput: unknown, journal: Buffer): EvidenceVerdict {
+  const described = integritySchema.parse(summaryInput);
+  if (journal.length !== described.journal.bytes || createHash("sha256").update(journal).digest("hex") !== described.journal.sha256) {
     throw new Error("Journal checksum or size mismatch");
   }
+  const lines = journal.length === 0 ? [""] : journal.toString("utf8").split("\n");
+  if (lines.pop() !== "" || lines.length !== described.journal.lines) throw new Error("Journal line count mismatch");
+  const verdict = { runId: described.runId, integrity: "verified" as const };
+  if (!summarySchema.safeParse(summaryInput).success) return { ...verdict, completeness: "incomplete", finality: "absent" };
+  const continuous = (summaryInput as { continuous?: unknown }).continuous;
+  if (continuous === undefined) return { ...verdict, completeness: "complete-final", finality: "process-exit" };
+  const segment = continuousSchema.safeParse(continuous);
+  const finality = finalitySchema.safeParse((summaryInput as { finality?: unknown }).finality);
+  if (segment.success && finality.success && finality.data.fence === segment.data.segment) {
+    return { ...verdict, completeness: "complete-final", finality: "producer-fence-v1" };
+  }
+  return { ...verdict, completeness: "complete-unfenced", finality: "absent" };
+}
+
+export function reconcilePrivateBrowser(summaryInput: unknown, journal: Buffer, observationsInput: unknown) {
+  const evidence = classifyPrivateBrowserEvidence(summaryInput, journal);
+  if (evidence.completeness !== "complete-final") throw new Error(`Evidence is ${evidence.completeness}, not a final complete record`);
+  const summary = summarySchema.parse(summaryInput);
+  const observations = observationSchema.parse(observationsInput);
   const lines = journal.toString("utf8").split("\n");
-  if (lines.pop() !== "" || lines.length !== summary.journal.lines) throw new Error("Journal line count mismatch");
+  lines.pop();
   const records = new Map<string, z.infer<typeof rowSchema>[]>();
   for (const line of lines) {
     const row = rowSchema.parse(JSON.parse(line));
@@ -102,10 +167,22 @@ export function reconcilePrivateBrowser(summaryInput: unknown, journal: Buffer, 
     }
     return { rid, scenario: sent.scn, status, decision: "other-plane-response" };
   });
-  return { runId: summary.runId, gitSha: summary.gitSha, requests: summary.requests, matches };
+  return { runId: summary.runId, gitSha: summary.gitSha, requests: summary.requests, evidence, matches };
+}
+
+/** The verdict for an evidence DIRECTORY: the bundle's own verdict, made stricter by a finality-violation marker beside it. */
+export function classifyPrivateBrowserEvidenceDirectory(evidenceDir: string): EvidenceVerdict {
+  const verdict = classifyPrivateBrowserEvidence(
+    JSON.parse(readFileSync(path.join(evidenceDir, "summary.json"), "utf8")), readFileSync(path.join(evidenceDir, "journal.jsonl")),
+  );
+  let marked = true;
+  try { lstatSync(path.join(evidenceDir, FINALITY_VIOLATION_MARKER)); } catch { marked = false; }
+  return marked ? { ...verdict, completeness: "finality-violated" } : verdict;
 }
 
 export function reconcilePrivateBrowserFiles(evidenceDir: string, observationsFile: string) {
+  const evidence = classifyPrivateBrowserEvidenceDirectory(evidenceDir);
+  if (evidence.completeness !== "complete-final") throw new Error(`Evidence is ${evidence.completeness}, not a final complete record`);
   return reconcilePrivateBrowser(
     JSON.parse(readFileSync(path.join(evidenceDir, "summary.json"), "utf8")),
     readFileSync(path.join(evidenceDir, "journal.jsonl")),

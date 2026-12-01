@@ -12,6 +12,7 @@
 import { randomBytes } from "node:crypto";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { BoundedEventChannel } from "../core/ledger";
+import { PLANE_FINALITY_KINDS, ProducerFinality, parseFence } from "../core/finality";
 import { JourneyLanes } from "../core/lanes";
 import type { VerdictOverridePort } from "../core/override-port";
 import type { Layer } from "../core/types";
@@ -45,8 +46,11 @@ export type PlaneRuntimeHandle = {
   send(message: unknown): void;
 };
 
-/** init | ack | fin | close_ingress | stop. close_ingress only stops the listener accepting; it is reachable over the IPC pipe alone. */
-type Control = PlaneL2Init | { type: "ack"; received: number } | { type: "fin" } | { type: "close_ingress" } | { type: "stop" };
+/**
+ * init | ack | fin | close_ingress | stop. close_ingress only stops the listener accepting; it is reachable over the IPC pipe alone. A fin may
+ * carry an evidence-finality fence (core/finality.ts): it only adds refusals for requests of already sealed segments.
+ */
+type Control = PlaneL2Init | { type: "ack"; received: number } | { type: "fin"; fence?: unknown } | { type: "close_ingress" } | { type: "stop" };
 
 export function startPlane(deps: PlaneRuntimeDeps = {}): PlaneRuntimeHandle {
   if (typeof process.send !== "function") throw new Error("the defense plane must be started with an IPC channel");
@@ -57,6 +61,7 @@ export function startPlane(deps: PlaneRuntimeDeps = {}): PlaneRuntimeHandle {
   let stage: L2Stage | null = null;
   let ticks: TickSource<PlaneTickData> | null = null;
   let tickTimer: NodeJS.Timeout | null = null;
+  const finality = new ProducerFinality(PLANE_FINALITY_KINDS);
   const loop = monitorEventLoopDelay({ resolution: 10 });
   loop.enable();
   let rssMax = 0;
@@ -86,7 +91,7 @@ export function startPlane(deps: PlaneRuntimeDeps = {}): PlaneRuntimeHandle {
         });
         stage = new L2Stage(lanes, { composer: raw.l2.stage, wrapLayer: deps.wrapL2, maxResponseBytes: MAX_RESPONSE_BYTES });
         front = createFront({
-          upstream: { host: "127.0.0.1", port: raw.upstreamPort }, emit: (event) => ch.emit(event), layer: l1, hop, l2: stage, verdictOverride: deps.verdictOverride,
+          upstream: { host: "127.0.0.1", port: raw.upstreamPort }, emit: (event) => { finality.observe(event); return ch.emit(event); }, admit: (nonce) => finality.admit(nonce), layer: l1, hop, l2: stage, verdictOverride: deps.verdictOverride,
           composer: raw.composer, bodyDeadlineMs: raw.bodyDeadlineMs, egressTimeoutMs: raw.egressTimeoutMs, maxResponseBytes: MAX_RESPONSE_BYTES, ingress: raw.ingress,
         });
         const ready = await front.listen();
@@ -112,6 +117,9 @@ export function startPlane(deps: PlaneRuntimeDeps = {}): PlaneRuntimeHandle {
       } else if (raw.type === "close_ingress" && front) {
         send({ type: "ingress_closed", closed: front.closeIngress() });
       } else if (raw.type === "fin" && channel && front && gate && stage) {
+        // The fence is applied and reported at the instant the message is handled; the drain then delivers every earlier event first.
+        const fence = parseFence(raw.fence);
+        const report = fence === null ? null : finality.fence(fence);
         const drained = await channel.drain(3_000);
         if (ticks) { try { send(ticks.next(true)); } catch { /* see above */ } }
         rssMax = Math.max(rssMax, process.memoryUsage.rss());
@@ -122,7 +130,7 @@ export function startPlane(deps: PlaneRuntimeDeps = {}): PlaneRuntimeHandle {
           front: front.stats(), composer: front.layerComposerStats(), l1: gate.stats(), hop: front.hopStats(),
           l2: stage.stats(), overrideInjected: deps.verdictOverride !== undefined, channelNow: channel.stats(),
         };
-        send({ type: "fin_result", drained, channel: channel.stats(), advisory });
+        send({ type: "fin_result", drained, channel: channel.stats(), advisory, ...(report !== null && { finality: report }) });
       } else if (raw.type === "stop") {
         if (tickTimer) clearInterval(tickTimer);
         await front?.close();

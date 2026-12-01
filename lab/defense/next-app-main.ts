@@ -4,6 +4,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import next from "next";
 import { importPublicKey } from "../../defense/core/hop-proof";
+import { APP_FINALITY_KINDS, ProducerFinality, parseFence, type FinalityReport } from "../../defense/core/finality";
 import { BoundedEventChannel, type AppEvent } from "../../defense/core/ledger";
 import { readMeasurementTag } from "../../defense/core/semantic-request";
 import { OUTCOME_HEADER, type ObReason } from "../../defense/core/types";
@@ -14,7 +15,9 @@ import { READ_ONLY_PAGE_TARGETS, staticAssetTargets } from "./browser-scope";
 import { openInquiryLab, type InquiryLabConfig } from "./protected-inquiry";
 import { MUTATION_TARGET } from "../../defense/core/lanes";
 
-type Control = Exclude<AppControl, { type: "fault" }>;
+/** A fin may carry an evidence-finality fence (defense/core/finality.ts); the reply then carries its report. */
+type Control = Exclude<AppControl, { type: "fault" } | { type: "fin" }> | { type: "fin"; fence?: unknown };
+type Message = AppMessage | (Extract<AppMessage, { type: "fin_result" }> & { finality: FinalityReport });
 
 
 function empty(res: http.ServerResponse, status: number, refused = false): void {
@@ -28,7 +31,7 @@ function empty(res: http.ServerResponse, status: number, refused = false): void 
   res.end();
 }
 
-async function start(init: AppInit & { inquiry?: InquiryLabConfig }, send: (message: AppMessage) => void) {
+async function start(init: AppInit & { inquiry?: InquiryLabConfig }, send: (message: Message) => void) {
   const inquiry = init.inquiry && openInquiryLab(init.inquiry);
   if (inquiry) {
     process.env.REQUEST_SUBMISSION_MODE = "demo";
@@ -36,13 +39,16 @@ async function start(init: AppInit & { inquiry?: InquiryLabConfig }, send: (mess
     Reflect.set(globalThis, Symbol.for("limitmark.lab.protectedInquiry"), true);
   }
   const targets = new Set([...READ_ONLY_PAGE_TARGETS, ...staticAssetTargets(process.cwd())]);
-  const { guard, stats } = createAppGuard({
+  const { guard, stats: guardStats } = createAppGuard({
     keyB: importPublicKey(init.publicKeyB), kidB: init.kidB,
     keyP: importPublicKey(init.publicKeyP), kidP: init.kidP,
     appId: init.appId, boundaryId: init.boundaryId,
     ...init.limits,
   });
   const channel = new BoundedEventChannel<AppEvent>({ send }, init.channel);
+  // Every event passes the finality bookkeeping first. A request of a fenced evidence segment is refused before any event or execution.
+  const finality = new ProducerFinality(APP_FINALITY_KINDS);
+  const emit = (event: Omit<AppEvent, "seq" | "t">) => { finality.observe(event); return channel.emit(event); };
   const counters: AppFinStats["counters"] = {
     admitted: 0, refused: 0, executed: 0, stateMutations: 0,
     parserRejected: 0, protocolRefused: 0, refusedByReason: {},
@@ -75,10 +81,16 @@ async function start(init: AppInit & { inquiry?: InquiryLabConfig }, send: (mess
   });
 
   function refuse(res: http.ServerResponse, reason: ObReason, nonce: string | null): void {
+    if (nonce !== null && !finality.admit(nonce)) return fenced(res);
     counters.refused++;
     counters.refusedByReason[reason] = (counters.refusedByReason[reason] ?? 0) + 1;
-    channel.emit({ kind: "APP_REFUSED", reason, nonce });
+    emit({ kind: "APP_REFUSED", reason, nonce });
     empty(res, reason === "ob.replay_cache_full" ? 503 : 403, true);
+  }
+
+  /** A request of a fenced evidence segment: refused before any event, guard counter or execution. */
+  function fenced(res: http.ServerResponse): void {
+    empty(res, 403, true);
   }
 
   function refuseExpectation(req: http.IncomingMessage, res: http.ServerResponse): void {
@@ -90,28 +102,29 @@ async function start(init: AppInit & { inquiry?: InquiryLabConfig }, send: (mess
     const decision = await guard(req);
     if (!decision.ok) return refuse(res, decision.reason, decision.nonce);
     const { facts, identity } = decision;
+    if (!finality.admit(identity.nonce)) return fenced(res);
     counters.admitted++;
     served.received++;
     served.activeHighWater = Math.max(served.activeHighWater, served.received - served.completed - served.aborted);
     // A successful guard has already rejected every unbound input header.
-    channel.emit({ ...identity, kind: "APP_ADMITTED", spoofed: 0 });
+    emit({ ...identity, kind: "APP_ADMITTED", spoofed: 0 });
     res.once("finish", () => {
       served.completed++;
-      channel.emit({ ...identity, kind: "APP_COMPLETED", status: res.statusCode });
+      emit({ ...identity, kind: "APP_COMPLETED", status: res.statusCode });
     });
     const abort = () => {
       if (res.writableFinished) return;
       served.aborted++;
-      channel.emit({ ...identity, kind: "APP_ABORTED" });
+      emit({ ...identity, kind: "APP_ABORTED" });
     };
     if (res.destroyed) return abort();
     res.once("close", abort);
     if (inquiry && facts.method === "POST" && facts.url === MUTATION_TARGET) {
       counters.executed++;
-      channel.emit({ ...identity, kind: "APP_EXECUTED" });
+      emit({ ...identity, kind: "APP_EXECUTED" });
       const result = await inquiry.submit(facts, () => {
         counters.stateMutations++;
-        channel.emit({ ...identity, kind: "APP_MUTATED" });
+        emit({ ...identity, kind: "APP_MUTATED" });
       });
       res.writeHead(result.status, { "content-type": "application/json", "cache-control": "private, no-store" });
       res.end(JSON.stringify(result.body));
@@ -126,7 +139,7 @@ async function start(init: AppInit & { inquiry?: InquiryLabConfig }, send: (mess
     req.headers = { host: facts.host, ...(facts.origin === undefined ? {} : { origin: facts.origin }) };
     req.rawHeaders = Object.entries(req.headers).flatMap(([name, value]) => typeof value === "string" ? [name, value] : []);
     counters.executed++;
-    channel.emit({ ...identity, kind: "APP_EXECUTED" });
+    emit({ ...identity, kind: "APP_EXECUTED" });
     await render(req, res);
   }
 
@@ -137,9 +150,13 @@ async function start(init: AppInit & { inquiry?: InquiryLabConfig }, send: (mess
   return {
     port: appSocket ? 0 : (server.address() as AddressInfo).port,
     acknowledge: (received: number) => channel.acknowledge(received),
-    async finish() {
+    async finish(rawFence: unknown) {
+      // The fence is applied and reported at the instant the message is handled; the drain then delivers every earlier event first.
+      const fence = parseFence(rawFence);
+      const report = fence === null ? null : finality.fence(fence);
       const drained = await channel.drain(3_000);
-      send({ type: "fin_result", drained, channel: channel.stats(), stats: { counters, served, guard: stats() } });
+      const stats = { counters, served, guard: guardStats() };
+      send(report === null ? { type: "fin_result", drained, channel: channel.stats(), stats } : { type: "fin_result", drained, channel: channel.stats(), stats, finality: report });
     },
     async close() {
       const closed = new Promise<void>((resolve) => server.close(() => resolve()));
@@ -162,14 +179,14 @@ async function main(): Promise<void> {
     throw new Error("This private probe requires Node 22.21+, 24.9+, or newer");
   }
   process.on("disconnect", () => process.exit(1));
-  const send = (message: AppMessage) => { process.send!(message); };
+  const send = (message: Message) => { process.send!(message); };
   const [init] = await once(process, "message") as [AppInit];
   if (init.type !== "init") throw new Error("Expected application guard configuration");
   const app = await start(init, send);
   process.on("message", (control: Control) => {
     if (control.type === "stop") void app.close().then(() => process.exit(0), () => process.exit(1));
     if (control.type === "ack") app.acknowledge(control.received);
-    if (control.type === "fin") void app.finish().catch(() => process.exit(1));
+    if (control.type === "fin") void app.finish(control.fence).catch(() => process.exit(1));
   });
   send({ type: "ready", port: app.port });
 }

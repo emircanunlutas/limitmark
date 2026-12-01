@@ -117,11 +117,15 @@ export class ReplayGuard {
 export class ClockFence {
   readonly fenceMs: number;
   private readonly startOffset: number;
+  private stepped = false;
   constructor(private readonly wall: () => number, private readonly mono: () => number, private readonly stepThresholdMs = 250) {
     this.fenceMs = wall();
     this.startOffset = this.fenceMs - mono();
   }
-  /** The wall clock moved relative to the monotonic clock by more than the threshold since this verifier started. */
-  stepDetected(): boolean { return Math.abs(this.wall() - this.mono() - this.startOffset) > this.stepThresholdMs; }
+  /** Latched until this verifier is replaced: recovering the wall offset cannot undo an unsafe proof-clock interval. */
+  stepDetected(): boolean {
+    this.stepped ||= Math.abs(this.wall() - this.mono() - this.startOffset) > this.stepThresholdMs;
+    return this.stepped;
+  }
   stepMs(): number { return Math.round(this.wall() - this.mono() - this.startOffset); }
 }

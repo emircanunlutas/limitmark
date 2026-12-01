@@ -9,7 +9,9 @@
  *   -> [EGRESS_ATTEMPTED -> EGRESS_RESPONDED|EGRESS_FAILED] -> INGRESS_RESPONDED|INGRESS_ABORTED
  *
  * The correlation nonce is read here, for measurement only, and is removed with every other spoofable internal/forwarding header
- * BEFORE any layer sees the request. Layers never see it and nothing is decided from it.
+ * BEFORE any layer sees the request. Layers never see it and no defense decision is made from it. The one use besides measurement is
+ * the optional evidence-finality fence (core/finality.ts, continuous evidence only): it can only REFUSE a request whose evidence segment
+ * was already sealed, before any event and any layer. It never admits, routes or labels anything.
  */
 import http from "node:http";
 import type { AddressInfo, Socket } from "node:net";
@@ -64,6 +66,11 @@ export type FrontOptions = {
   peerClass?: (socket: Socket) => PeerClass;
   /** Server timeouts (defaults 10 s headers, 15 s request, 5 s keep-alive). Overridable so a raw-socket test can observe them. */
   serverTimeouts?: { headersTimeoutMs?: number; requestTimeoutMs?: number; keepAliveTimeoutMs?: number; connectionsCheckingIntervalMs?: number };
+  /**
+   * Continuous evidence only (core/finality.ts `ProducerFinality.admit`): false refuses the request before its first event, without
+   * processing it, because its evidence segment is already fenced. Absent in every other composition.
+   */
+  admit?: (nonce: string) => boolean;
 };
 
 export type FrontStats = {
@@ -291,6 +298,13 @@ export function createFront(options: FrontOptions): Front {
     }
     const correlated = !remote && rawNonces.length === 1 && NONCE_PATTERN.test(rawNonces[0]);
     const nonce = correlated ? rawNonces[0] : mintNonce();
+    // Evidence finality: a request of an already fenced segment is refused here, synchronously before its first event. Its sender
+    // already completed it (that is what let the segment be fenced), so nobody waits for this answer.
+    if (options.admit !== undefined && !options.admit(nonce)) {
+      if (served) served.active--;
+      if (!res.destroyed) { res.writeHead(503, { "content-length": 0, connection: "close", "cache-control": "no-store" }); res.end(); }
+      return;
+    }
     stats.accepted++;
     stats.strippedHeaders += stripped;
     stats.inFlight++;

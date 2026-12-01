@@ -64,6 +64,39 @@ const withChain = (headers: Header[], chain: { pb: Minted; ba: Minted }): Header
 const reasonOf = (outcome: AdmissionOutcome) => (outcome.ok ? "admitted" : outcome.reason);
 const tick = (ms = 0) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+test("long-lived verifiers refuse purged PB and BA replays after wall rollback, and latch the clock fault", async () => {
+  let wall = 1_800_000_000_000;
+  let mono = 0;
+  const root = new HopTrustRoot();
+  const material = root.keyMaterial();
+  const fence = new ClockFence(() => wall, () => mono);
+  const shared = { fence, now: () => wall, bodyDeadlineMs: 100 };
+  const pb: PbAdmissionConfig = { ...shared, role: "pb", keyP: importPublicKey(material.publicP), kidP: root.kidP,
+    boundaryId: root.boundaryId, guard: new ReplayGuard(16, () => mono) };
+  const ba: BaAdmissionConfig = { ...shared, role: "ba", keyB: importPublicKey(material.publicB), kidB: root.kidB,
+    keyP: pb.keyP, kidP: root.kidP, boundaryId: root.boundaryId, appId: root.appId, guard: new ReplayGuard(16, () => mono) };
+  // Ordinary proofs still work days after the runtime start, without key or application restart.
+  wall += 7 * 86_400_000; mono += 7 * 86_400_000;
+  const issuedAt = wall;
+  const tag = nonce();
+  const mintedPb = root.mintPb({ request: GET, corr: tag, iat: wall, exp: wall + 4_000 });
+  const chain = { pb: mintedPb, ba: root.mintBa({ request: GET, corr: tag, hop: mintedPb.hop, pb: mintedPb, iat: wall, exp: wall + 1_500 }) };
+  const invokePb = () => admitHopRequest(pb, fake(GET, withPb(headersFor(GET, tag), mintedPb.header)).request);
+  const invokeBa = () => admitHopRequest(ba, fake(GET, withChain(headersFor(GET, tag), chain)).request);
+  for (const invoke of [invokePb, invokeBa]) {
+    assert.equal(reasonOf(await invoke()), "admitted");
+    assert.equal(reasonOf(await invoke()), "ob.replayed");
+  }
+  mono += 8_001;
+  wall = issuedAt; // the identical proof looks fresh to Date.now(), but its monotonic replay retention elapsed
+  for (const invoke of [invokePb, invokeBa]) assert.equal(reasonOf(await invoke()), "ob.clock_step");
+  wall += 8_001; // repairing wall time does not clear a detected security fault
+  assert.equal(fence.stepDetected(), true);
+  for (const invoke of [invokePb, invokeBa]) assert.equal(reasonOf(await invoke()), "ob.clock_step");
+  assert.equal(pb.guard.stats().committed, 1);
+  assert.equal(ba.guard.stats().committed, 2); // BA identity plus PB lineage identity
+});
+
 // ---------------------------------------------------------------------------
 // The Boundary role (PB)
 // ---------------------------------------------------------------------------

@@ -1,0 +1,115 @@
+/**
+ * The private-browser defense chain behind the HTTPS ingress: the guarded Next app, an optional relay to its isolated Unix socket, the
+ * Origin Boundary and the Plane (L1/L2). Shared by the finite run (run.ts) and the continuous runtime (continuous.ts) so that both start
+ * and stop exactly the same processes with the same limits. Every event of every process goes to `sink`.
+ *
+ * The continuous runtime passes an evidence-finality fence with each checkpoint (defense/core/finality.ts); the finite run never does, and
+ * then every process answers exactly as before.
+ */
+import net from "node:net";
+import { once } from "node:events";
+import { closeSync, constants, fstatSync, openSync } from "node:fs";
+import path from "node:path";
+import type { FenceRequest } from "../../../defense/core/finality";
+import type { CollectorSink } from "../collector";
+import { BA0_COLLAPSE_LOCAL_V1 } from "../collapse-thresholds";
+import { ChainBoundaryProcess, NextAppProcess } from "../field-processes";
+import { HopTrustRoot } from "../hop-keys";
+import { PLANE_L2_ENTRY, PlaneProcess } from "../plane-process";
+
+export type DefenseChain = {
+  readonly plane: PlaneProcess;
+  readonly boundary: ChainBoundaryProcess;
+  readonly app: NextAppProcess;
+  /** True once any of the three processes exited. */
+  readonly exited: boolean;
+  /**
+   * Asks each process to drain its event channel and report its counters. The processes keep serving. With a `fence`, each process
+   * first fences that evidence segment and reports its finality.
+   */
+  finish(timeoutMs: number, fence?: FenceRequest): Promise<{
+    plane: Awaited<ReturnType<PlaneProcess["finish"]>>;
+    boundary: Awaited<ReturnType<ChainBoundaryProcess["finish"]>>;
+    app: Awaited<ReturnType<NextAppProcess["finish"]>>;
+  }>;
+  /** Stops the Plane, then the Boundary, then the relay, then the app. */
+  stop(): Promise<void>;
+};
+
+export async function startDefenseChain(sink: CollectorSink, assets: readonly string[], appSlot?: string): Promise<DefenseChain> {
+  const trust = new HopTrustRoot();
+  const { hop, l2 } = BA0_COLLAPSE_LOCAL_V1;
+  const limits = { replayCapacity: hop.replayCapacity, bodyDeadlineMs: hop.bodyDeadlineMs };
+
+  let app: NextAppProcess | undefined;
+  let endpointFd: number | undefined;
+  let relay: net.Server | undefined;
+  const connections = new Set<net.Socket>();
+  let boundary: ChainBoundaryProcess | undefined;
+  let plane: PlaneProcess | undefined;
+
+  async function stop() {
+    await plane?.stop();
+    await boundary?.stop();
+    for (const socket of connections) socket.destroy();
+    if (relay?.listening) await new Promise<void>(resolve => relay!.close(() => resolve()));
+    if (endpointFd !== undefined) {
+      closeSync(endpointFd);
+      endpointFd = undefined;
+    }
+    await app?.stop();
+  }
+
+  try {
+    app = await NextAppProcess.start(sink, trust.appInit(limits), undefined, appSlot);
+    let appPort = app.port;
+    if (appSlot) {
+      // Pin the inode before serving. A later rename in the shared slot cannot
+      // redirect the relay. Linux O_PATH opens the socket without connecting.
+      const O_PATH = 0o10000000;
+      endpointFd = openSync(path.join(appSlot, "http.sock"), O_PATH | constants.O_NOFOLLOW);
+      if (!fstatSync(endpointFd).isSocket()) throw new Error("Expected a Unix socket in the private slot");
+      const socketPath = `/proc/self/fd/${endpointFd}`;
+      relay = net.createServer(client => {
+        const upstream = net.connect(socketPath);
+        connections.add(client);
+        const close = () => {
+          client.destroy();
+          upstream.destroy();
+          connections.delete(client);
+        };
+        client.on("error", close).once("close", close);
+        upstream.on("error", close).once("close", close);
+        client.setTimeout(8_000, close);
+        client.pipe(upstream).pipe(client);
+      });
+      relay.maxConnections = 256;
+      relay.listen(0, "127.0.0.1");
+      await once(relay, "listening");
+      appPort = (relay.address() as net.AddressInfo).port;
+    }
+    // The same Slice-2 boundary entry as origin-processes.ts (pinned byte-identical), through a handle that can carry a fence.
+    boundary = await ChainBoundaryProcess.start(sink, trust.boundaryInit(appPort, {
+      ...limits, forwardTimeoutMs: 5_000, baLifetimeMs: hop.baLifetimeMs,
+    }));
+    plane = await PlaneProcess.start(sink, {
+      upstreamPort: boundary.port, hop: trust.planeInit(hop.pbLifetimeMs), l2, egressTimeoutMs: 6_000, assets: [...assets], authorizationPage: true,
+    }, 20_000, PLANE_L2_ENTRY);
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+
+  const started = { app, boundary, plane };
+  return {
+    ...started,
+    get exited() { return started.app.hasExited || started.boundary.hasExited || started.plane.hasExited; },
+    async finish(timeoutMs, fence) {
+      const [planeFin, boundaryFin, appFin] = await Promise.all([
+        started.plane.finish(timeoutMs, fence), started.boundary.finish(timeoutMs, fence), started.app.finish(timeoutMs, fence),
+      ]);
+      return { plane: planeFin, boundary: boundaryFin, app: appFin };
+    },
+    stop,
+  };
+}
