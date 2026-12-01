@@ -17,10 +17,11 @@ export async function scanStore(root: string): Promise<StoreUsage> {
   const entries = (await readdir(segmentsDir, { withFileTypes: true })).filter(entry => entry.isDirectory());
   segments = entries.length;
   let next = 0;
+  let failed = false;
   // A fixed worker bound keeps mature stores from serializing thousands of filesystem round trips without launching one promise
   // per file. No cached sizes or directory timestamps are trusted: every scan still observes every retained entry's current size.
   async function worker(): Promise<void> {
-    while (next < entries.length) {
+    while (!failed && next < entries.length) {
       const entry = entries[next++];
       let files: string[];
       try {
@@ -40,7 +41,10 @@ export async function scanStore(root: string): Promise<StoreUsage> {
     }
   }
   // Drain every worker before returning or rejecting; a failed scan cannot leave work overlapping the next refresh.
-  const results = await Promise.allSettled(Array.from({ length: Math.min(8, entries.length) }, worker));
+  const results = await Promise.allSettled(Array.from({ length: Math.min(8, entries.length) }, () => worker().catch(error => {
+    failed = true;
+    throw error;
+  })));
   for (const result of results) if (result.status === "rejected") throw result.reason;
   const fs = await statfs(root);
   return { bytes, segments, freeBytes: fs.bavail * fs.bsize };
