@@ -23,12 +23,13 @@
  */
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { lstatSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { REPOSITORY_ROOT } from "../../evidence/manifest";
 import { staticAssetTargets } from "../browser-scope";
 import { startDefenseChain, type DefenseChain } from "./chain";
 import { createPrivateBrowserIngress } from "./ingress";
+import { recordFinalityViolation } from "./finality-violation";
 import { DEFAULT_SEGMENT_LIMITS, SegmentRouter, type StoreVerdict } from "./segments";
 import { scanStore, storeVerdict, type StoreLimits, type StoreUsage } from "./store";
 
@@ -106,20 +107,15 @@ async function main(port: number, tlsDir: string, root: string, appSlot: string 
     log: event => { log(event); writeStatus(); },
   });
 
-  /** Best effort: a violated segment still on local disk is marked for retention (and the status lists it in any case). */
+  /** The fixed root latch survives segment pruning and runtime replacement; segment markers also add retention holds. */
   function markViolation(violated: { seq: number; name: string; runId: string }) {
-    if (!/^\d{8}T\d{6}Z-[0-9a-f]{8}-\d{6}$/.test(violated.name)) return;
-    const dir = path.join(root, "segments", violated.name);
-    try {
-      if (!existsSync(dir)) return;
-      const marker = { schema: "private-browser-finality-violation-v1", runId: violated.runId, segment: violated.seq, runtime: { runId: runtimeId }, detectedAt: new Date().toISOString() };
-      writeFileSync(path.join(dir, "finality-violation.json"), JSON.stringify(marker) + "\n", { mode: 0o600, flag: "wx" });
-    } catch { /* the violation is also in the status, every live segment and the runtime's exit status */ }
+    if (!recordFinalityViolation(root, runtimeId, violated)) log({ event: "finality-violation-latch-write-failed", seq: violated.seq });
   }
 
   function writeStatus() {
     const status = {
       schema: "private-browser-continuous-status-v1",
+      finalityViolationLatchSupported: true,
       runtime: { runId: runtimeId, gitSha, startedAt, ...(appSlot && { appPlacement: "isolated-linux-slot" }) },
       updatedAt: new Date().toISOString(),
       state, stopReason,
