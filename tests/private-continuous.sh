@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Continuous private-browser runtime, container integration. Invoke once per mode with a new output directory.
 #   continuity  reads across several 15 s segment boundaries; same app container throughout; every segment complete,
-#               chained and reconciled by verify.ts; SIGTERM seals the last segment and exits 0
+#               final for its own producer fence, chained and reconciled by verify.ts; SIGTERM seals the last segment and exits 0
 #   app-loss    kills the app container; the runtime exits 1 with an incomplete service-exited segment
 #   storage     starts one directory below the store's segment bound; reads are refused (evidence 503, no receipt) once
 #               it is reached and admitted again after directories are removed
@@ -186,6 +186,12 @@ for (const [i, s] of summaries.entries()) {
   assert.equal(s.continuous.segment, i + 1, s.name);
   assert.equal(s.continuous.previous?.runId ?? null, i ? summaries[i - 1].runId : null, s.name);
   assert.equal(s.continuous.runtime.runId, summaries[0].continuous.runtime.runId);
+  // Producer finality: every complete segment was fenced at every producer, for its own segment, with nothing in progress.
+  if (s.complete) {
+    assert.equal(s.finality.contract, "producer-fence-v1", s.name);
+    assert.deepEqual([s.finality.established, s.finality.fence, s.finality.ingress.inFlight], [true, s.continuous.segment, 0], s.name);
+    for (const producer of ["plane", "boundary", "app"]) assert.equal(s.finality.producers[producer].open, 0, s.name + " " + producer);
+  }
   const mine = rows.filter(r => r.receipt?.startsWith(s.runId + ".")).map(r => ({ receipt: r.receipt, status: r.status }));
   if (mine.length) fs.writeFileSync(path.join(out, "observations", s.name + ".json"), JSON.stringify(mine));
 }
@@ -222,6 +228,7 @@ for observations in "$output"/observations/*.json; do
 const x = JSON.parse(require("fs").readFileSync(process.argv[1]));
 const rows = JSON.parse(require("fs").readFileSync(process.argv[2]));
 const route = Object.fromEntries(rows.map(r => [r.receipt.split(".")[1], r.status]));
+require("assert").deepEqual([x.evidence.integrity, x.evidence.completeness, x.evidence.finality], ["verified", "complete-final", "producer-fence-v1"]);
 for (const m of x.matches) require("assert").equal(m.decision, route[m.rid] === 200 ? "application-response" : "plane-l1-refusal", m.rid);' \
         "$output/reconciliation/$name.json" "$observations"
 done

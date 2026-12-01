@@ -18,11 +18,17 @@ retention = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(retention)
 
 
-def fixture(root, trusted=True):
+FINAL = {"contract": "producer-fence-v1", "established": True, "fence": 1}
+
+
+def fixture(root, trusted=True, finality=FINAL):
+    """A continuous segment whose completeness is final (producer fence for its own segment) unless `finality` says otherwise."""
     directory = root / "segments" / "20261130T170000Z-134d71b1-000001"
     directory.mkdir(parents=True)
     summary = {"schema": "private-browser-v1", "runId": "00000000-0000-4000-8000-000000000001", "complete": True,
-               "requests": 1, "anomalyTotal": 0, "journal": {"overflow": False}}
+               "requests": 1, "anomalyTotal": 0, "journal": {"overflow": False}, "continuous": {"segment": 1}}
+    if finality is not None:
+        summary["finality"] = finality
     data = json.dumps(summary).encode()
     journal = b'{"src":"h","rid":"r1","k":"SENT"}\n'
     (directory / "summary.json").write_bytes(data)
@@ -215,4 +221,53 @@ with tempfile.TemporaryDirectory(prefix="lm-retention-regression-") as temp:
     else:
         raise AssertionError("symlink state ancestry was trusted")
 
-print("12 retention regression fixtures passed")
+    # Producer finality. A completeness claim without a fence for its own segment is never deletion authority, receipt or not.
+    for label, finality in (("legacy-unfenced", None), ("not-established", dict(FINAL, established=False)),
+                            ("other-fence", dict(FINAL, fence=2)), ("other-contract", dict(FINAL, contract="drain-only"))):
+        root = base / ("unresolved-" + label)
+        directory, summary = fixture(root, finality=finality)
+        assert retention.classify(directory, None)[0] == "unresolved", label
+        try:
+            retention.prune(root, directory, summary)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("an unresolved completeness claim was pruned: " + label)
+        inventory = retention.run(arguments(root))
+        assert inventory["unresolved"] == 1 and inventory["deposited"] == 0 and inventory["pruned_this_pass"] == 0, label
+        assert (directory / "summary.json").exists() and (directory / "journal.jsonl").exists(), label
+        assert not (retention.host_state(root) / "custody-index.jsonl").exists(), label
+
+    # A violation marker (written by the runtime into a contradicted segment) holds it, whatever receipt or summary it has.
+    root = base / "violated"
+    directory, summary = fixture(root)
+    (directory / "finality-violation.json").write_text('{"schema":"private-browser-finality-violation-v1"}\n')
+    assert retention.classify(directory, None)[0] == "finality_violated"
+    try:
+        retention.prune(root, directory, summary)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a violated segment was pruned")
+    inventory = retention.run(arguments(root))
+    assert inventory["finality_violated"] == 1 and inventory["pruned_this_pass"] == 0 and inventory["deposited"] == 0
+    assert (directory / "summary.json").exists() and (directory / "finality-violation.json").exists()
+
+    # An interrupted deletion whose intent predates the finality contract is never resumed.
+    root = base / "pre-finality-intent"
+    directory, summary = fixture(root)
+    files = {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in ("summary.json", "journal.jsonl", "custody.json")}
+    entry = {"segment": directory.name, "runId": summary["runId"], "requests": 1, "sealedAt": None, "receiptSha256": "0" * 64, "prunedAt": "2026-11-30T18:00:00Z"}
+    (retention.host_state(root) / ".prune-intents" / (directory.name + ".json")).write_text(json.dumps({"entry": entry, "files": files}))
+    inventory = retention.run(arguments(root))
+    assert inventory["prune_pending"] == 1 and inventory["prune_failures"] == 1 and inventory["pruned_this_pass"] == 0
+    assert (directory / "summary.json").exists() and not (retention.host_state(root) / "custody-index.jsonl").exists()
+    # A current intent records the finality its deletion rested on, and resumes.
+    root = base / "final-intent"
+    directory, summary = fixture(root)
+    interrupt_after_summary(root, directory, summary)
+    intent = json.loads(next((retention.host_state(root) / ".prune-intents").glob("*.json")).read_text())
+    assert intent["finality"] == "producer-fence-v1"
+    assert retention.run(arguments(root))["pruned_this_pass"] == 1 and not directory.exists()
+
+print("16 retention regression fixtures passed")

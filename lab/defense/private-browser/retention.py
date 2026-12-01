@@ -13,6 +13,12 @@ Run as root on the collector host, outside the runtime container, after or betwe
 
 Nothing else is ever deleted: undeposited, incomplete, empty, unfinalized and abandoned segments stay until an operator
 acts, and count against the runtime's own store bound (the runtime then refuses new requests instead of losing evidence).
+
+Deletion authority also requires a FINAL completeness claim. A continuous segment is final only with an established
+producer-fence record for its own segment (contract producer-fence-v1, defense/core/finality.ts); a finite run is final by
+process exit. A continuous segment that claims completeness without that record (written before the fence contract) is
+"unresolved", and a segment whose directory holds the runtime's finality-violation marker is "finality_violated": both are held,
+never deposited and never pruned, whatever receipt exists. A marker can only add holds; it can never authorize a deletion.
 """
 import argparse
 from contextlib import contextmanager
@@ -34,8 +40,12 @@ MIB = 1024 * 1024
 SUMMARY_LIMIT = 16 * 1024
 JOURNAL_LIMIT = 16 * 1024 * 1024
 INDEX_LINE_LIMIT = 16 * 1024
-STATES = ("deposited", "complete", "incomplete", "empty", "unfinalized", "abandoned", "custody_mismatch", "prune_pending")
+STATES = ("deposited", "complete", "incomplete", "empty", "unfinalized", "abandoned", "custody_mismatch", "prune_pending",
+          "unresolved", "finality_violated")
 SEGMENT_FILES = ("summary.json", "journal.jsonl", "custody.json", "deposit-failed")
+# Written by the runtime into a segment that a later event contradicted despite its fence. Never a SEGMENT_FILE: it blocks pruning.
+VIOLATION_MARKER = "finality-violation.json"
+FINALITY_CONTRACT = "producer-fence-v1"
 
 
 def read_limited(path, limit):
@@ -130,6 +140,18 @@ def current_runtime(root):
     return None
 
 
+def producer_final(summary):
+    """Whether a summary's completeness claim is final: by process exit (finite run) or by its own producer fence (continuous)."""
+    continuous = summary.get("continuous")
+    if continuous is None:
+        return True
+    finality = summary.get("finality")
+    return (isinstance(continuous, dict) and isinstance(finality, dict)
+            and finality.get("contract") == FINALITY_CONTRACT and finality.get("established") is True
+            and type(finality.get("fence")) is int and type(continuous.get("segment")) is int
+            and finality["fence"] == continuous["segment"] > 0)
+
+
 def classify(directory, runtime, state=None):
     state = state if state is not None else host_state(directory.parent.parent)
     with pinned_directory(directory) as pinned:
@@ -138,6 +160,8 @@ def classify(directory, runtime, state=None):
 
 def classify_pinned(directory, name, runtime, state):
     summary_path = directory / "summary.json"
+    if os.path.lexists(directory / VIOLATION_MARKER):
+        return "finality_violated", None
     if not summary_path.is_file():
         parts = name.split("-")
         return "unfinalized" if runtime is not None and len(parts) == 3 and parts[1] == runtime else "abandoned", None
@@ -149,7 +173,11 @@ def classify_pinned(directory, name, runtime, state):
             return "incomplete", summary
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return "incomplete", None
-    eligible = summary.get("complete") is True and isinstance(summary.get("journal"), dict) and summary["journal"].get("overflow") is False
+    claimed = summary.get("complete") is True and isinstance(summary.get("journal"), dict) and summary["journal"].get("overflow") is False
+    if claimed and not producer_final(summary):
+        # A completeness claim without producer finality is not deletion authority, even when a custodian holds the same bytes.
+        return "unresolved", summary
+    eligible = claimed
     receipt_path = state / "receipts" / (summary["runId"] + ".json")
     if receipt_path.is_file():
         try:
@@ -260,6 +288,10 @@ def finish_prune(root, intent_path, state=None):
     name = entry["segment"]
     if Path(name).name != name or name in (".", "..") or not set(expected).issubset(SEGMENT_FILES):
         raise ValueError("invalid prune intent")
+    # An intent records the finality its deletion authority rested on. One without it (written before the fence contract) is never
+    # resumed: an interrupted deletion must not complete on an unresolved completeness claim. It stays held as prune_pending.
+    if intent.get("finality") not in ("process-exit", FINALITY_CONTRACT):
+        raise ValueError("prune intent has no final completeness claim")
     with pinned_directory(root / "segments") as segments:
         directory = segments / name
         if directory.is_symlink():
@@ -318,7 +350,8 @@ def prune_pinned(root, directory, name, summary, state):
     intents = state / ".prune-intents"
     intent_path = intents / (name + ".json")
     if not intent_path.exists():
-        atomic_write(intent_path, json.dumps({"entry": entry, "files": files}, sort_keys=True).encode())
+        finality = FINALITY_CONTRACT if "continuous" in current else "process-exit"
+        atomic_write(intent_path, json.dumps({"entry": entry, "files": files, "finality": finality}, sort_keys=True).encode())
     finish_prune(root, intent_path, state)
 
 
