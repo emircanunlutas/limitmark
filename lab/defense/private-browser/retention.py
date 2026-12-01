@@ -46,6 +46,8 @@ SEGMENT_FILES = ("summary.json", "journal.jsonl", "custody.json", "deposit-faile
 # Written by the runtime into a segment that a later event contradicted despite its fence. Never a SEGMENT_FILE: it blocks pruning.
 VIOLATION_MARKER = "finality-violation.json"
 FINALITY_CONTRACT = "producer-fence-v1"
+MAX_SAFE_INTEGER = 2 ** 53 - 1
+MAX_SEGMENT = 2 ** 48 - 1
 
 
 def read_limited(path, limit):
@@ -142,14 +144,28 @@ def current_runtime(root):
 
 def producer_final(summary):
     """Whether a summary's completeness claim is final: by process exit (finite run) or by its own producer fence (continuous)."""
-    continuous = summary.get("continuous")
-    if continuous is None:
+    if "continuous" not in summary:
         return True
+    continuous = summary["continuous"]
     finality = summary.get("finality")
-    return (isinstance(continuous, dict) and isinstance(finality, dict)
+    def count(value):
+        return type(value) is int and 0 <= value <= MAX_SAFE_INTEGER
+
+    if not (isinstance(continuous, dict) and isinstance(finality, dict)
             and finality.get("contract") == FINALITY_CONTRACT and finality.get("established") is True
             and type(finality.get("fence")) is int and type(continuous.get("segment")) is int
-            and finality["fence"] == continuous["segment"] > 0)
+            and 0 < finality["fence"] == continuous["segment"] <= MAX_SEGMENT
+            and count(finality.get("attempts")) and finality["attempts"] > 0
+            and isinstance(finality.get("ingress"), dict)
+            and type(finality["ingress"].get("inFlight")) is int and finality["ingress"]["inFlight"] == 0
+            and count(finality.get("postSeal")) and isinstance(finality.get("producers"), dict)):
+        return False
+    for name in ("plane", "boundary", "app"):
+        producer = finality["producers"].get(name)
+        if not (isinstance(producer, dict) and type(producer.get("open")) is int and producer["open"] == 0
+                and count(producer.get("openEarlier")) and count(producer.get("fenced"))):
+            return False
+    return True
 
 
 def classify(directory, runtime, state=None):

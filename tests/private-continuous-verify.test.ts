@@ -23,7 +23,8 @@ function bundle(overrides: Record<string, unknown> = {}, journalRows: Record<str
     schema: "private-browser-v1", runId: RUN, gitSha: "a".repeat(40), complete: true, reason: "segment-ended", drained: true, mutations: 0,
     requests: 1, anomalyTotal: 0, anomalyCodes: [],
     journal: { lines: journalRows.length, bytes: journal.length, sha256: createHash("sha256").update(journal).digest("hex"), overflow: false },
-    finality: { contract: "producer-fence-v1", established: true, fence: 3, attempts: 1, ingress: { inFlight: 0 }, producers: {}, postSeal: 0 },
+    finality: { contract: "producer-fence-v1", established: true, fence: 3, attempts: 1, ingress: { inFlight: 0 },
+      producers: Object.fromEntries(["plane", "boundary", "app"].map(name => [name, { open: 0, openEarlier: 0, fenced: 0 }])), postSeal: 0 },
     continuous: { runtime: { runId: RUN }, segment: 3, previous: null },
     ...overrides,
   };
@@ -48,6 +49,38 @@ test("a continuous segment is final only with an established producer fence for 
     assert.deepEqual(classifyPrivateBrowserEvidence(summary, journal), { runId: RUN, integrity: "verified", completeness: "complete-unfenced", finality: "absent" }, name);
     assert.throws(() => reconcilePrivateBrowser(summary, journal, receipt), /complete-unfenced/, name);
   }
+});
+
+test("partial or contradictory producer finality cannot promote byte-verified evidence", () => {
+  const valid = bundle().summary.finality as Record<string, unknown>;
+  const producer = { open: 0, openEarlier: 0, fenced: 0 };
+  const invalid: [string, Record<string, unknown>][] = [
+    ["missing producers", { producers: undefined }],
+    ["empty producers", { producers: {} }],
+    ["missing boundary", { producers: { plane: producer, app: producer } }],
+    ["null boundary", { producers: { plane: producer, boundary: null, app: producer } }],
+    ["boundary in progress", { producers: { plane: producer, boundary: { ...producer, open: 1 }, app: producer } }],
+    ["negative earlier count", { producers: { plane: { ...producer, openEarlier: -1 }, boundary: producer, app: producer } }],
+    ["unsafe fenced count", { producers: { plane: producer, boundary: producer, app: { ...producer, fenced: Number.MAX_SAFE_INTEGER + 1 } } }],
+    ["ingress in progress", { ingress: { inFlight: 1 } }],
+    ["missing ingress", { ingress: undefined }],
+    ["missing attempts", { attempts: undefined }],
+    ["zero attempts", { attempts: 0 }],
+    ["unsafe attempts", { attempts: Number.MAX_SAFE_INTEGER + 1 }],
+    ["missing post-seal count", { postSeal: undefined }],
+    ["negative post-seal count", { postSeal: -1 }],
+    ["unsafe fence", { fence: 2 ** 48 }],
+  ];
+  for (const [name, change] of invalid) {
+    const { summary, journal } = bundle({ finality: { ...valid, ...change } });
+    assert.equal(classifyPrivateBrowserEvidence(summary, journal).completeness, "complete-unfenced", name);
+    assert.throws(() => reconcilePrivateBrowser(summary, journal, receipt), /complete-unfenced/, name);
+  }
+  const nullContinuous = bundle({ continuous: null, finality: undefined });
+  assert.equal(classifyPrivateBrowserEvidence(nullContinuous.summary, nullContinuous.journal).completeness, "complete-unfenced");
+  // Work in an older, explicitly non-final segment does not prevent this segment from becoming final.
+  const earlier = bundle({ finality: { ...valid, producers: { plane: { ...producer, openEarlier: 2 }, boundary: producer, app: producer } } });
+  assert.equal(classifyPrivateBrowserEvidence(earlier.summary, earlier.journal).completeness, "complete-final");
 });
 
 test("a finite run is final by process exit; an incomplete record and changed bytes are distinguished", () => {

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
+import { MAX_SEGMENT } from "../../../defense/core/finality";
 
 /**
  * Two separate questions about a summary + journal pair:
@@ -30,12 +31,23 @@ const integritySchema = z.object({
     sha256: z.string().regex(/^[0-9a-f]{64}$/),
   }),
 });
+const countSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+const producerFinalitySchema = z.object({
+  open: z.literal(0),
+  // Older non-final segments may still have work in progress; it cannot affect this segment's finality.
+  openEarlier: countSchema,
+  fenced: countSchema,
+});
 const finalitySchema = z.object({
   contract: z.literal("producer-fence-v1"),
   established: z.literal(true),
-  fence: z.number().int().positive(),
+  fence: z.number().int().positive().max(MAX_SEGMENT),
+  attempts: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  ingress: z.object({ inFlight: z.literal(0) }),
+  producers: z.object({ plane: producerFinalitySchema, boundary: producerFinalitySchema, app: producerFinalitySchema }),
+  postSeal: countSchema,
 });
-const continuousSchema = z.object({ segment: z.number().int().positive() });
+const continuousSchema = z.object({ segment: z.number().int().positive().max(MAX_SEGMENT) });
 
 const summarySchema = z.object({
   schema: z.literal("private-browser-v1"),

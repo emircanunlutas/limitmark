@@ -39,7 +39,9 @@ function segment(root: string, name: string, files: { summary?: object; custody?
 
 const sealed = (runId: string, extra: object = {}) => ({
   schema: "private-browser-v1", runId, complete: true, requests: 1, anomalyTotal: 0, journal: { overflow: false },
-  finality: { contract: "producer-fence-v1", established: true, fence: 1 }, continuous: { sealedAt: "2026-11-30T18:00:00.000Z", segment: 1 }, ...extra,
+  finality: { contract: "producer-fence-v1", established: true, fence: 1, attempts: 1, ingress: { inFlight: 0 },
+    producers: Object.fromEntries(["plane", "boundary", "app"].map(name => [name, { open: 0, openEarlier: 0, fenced: 0 }])), postSeal: 0 },
+  continuous: { sealedAt: "2026-11-30T18:00:00.000Z", segment: 1 }, ...extra,
 });
 const retention = (root: string, ...flags: string[]) => {
   const result = spawnSync("python3", ["-I", script, root, "--inventory", path.join(root, "inventory.json"), ...flags]);

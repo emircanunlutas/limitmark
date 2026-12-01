@@ -18,15 +18,17 @@ retention = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(retention)
 
 
-FINAL = {"contract": "producer-fence-v1", "established": True, "fence": 1}
+FINAL = {"contract": "producer-fence-v1", "established": True, "fence": 1, "attempts": 1, "ingress": {"inFlight": 0},
+         "producers": {name: {"open": 0, "openEarlier": 0, "fenced": 0} for name in ("plane", "boundary", "app")}, "postSeal": 0}
 
 
-def fixture(root, trusted=True, finality=FINAL):
+def fixture(root, trusted=True, finality=FINAL, continuous=None, null_continuous=False):
     """A continuous segment whose completeness is final (producer fence for its own segment) unless `finality` says otherwise."""
     directory = root / "segments" / "20261130T170000Z-134d71b1-000001"
     directory.mkdir(parents=True)
     summary = {"schema": "private-browser-v1", "runId": "00000000-0000-4000-8000-000000000001", "complete": True,
-               "requests": 1, "anomalyTotal": 0, "journal": {"overflow": False}, "continuous": {"segment": 1}}
+               "requests": 1, "anomalyTotal": 0, "journal": {"overflow": False},
+               "continuous": None if null_continuous else continuous if continuous is not None else {"segment": 1}}
     if finality is not None:
         summary["finality"] = finality
     data = json.dumps(summary).encode()
@@ -222,8 +224,20 @@ with tempfile.TemporaryDirectory(prefix="lm-retention-regression-") as temp:
         raise AssertionError("symlink state ancestry was trusted")
 
     # Producer finality. A completeness claim without a fence for its own segment is never deletion authority, receipt or not.
-    for label, finality in (("legacy-unfenced", None), ("not-established", dict(FINAL, established=False)),
-                            ("other-fence", dict(FINAL, fence=2)), ("other-contract", dict(FINAL, contract="drain-only"))):
+    invalid_finality = (("legacy-unfenced", None), ("not-established", dict(FINAL, established=False)),
+                        ("other-fence", dict(FINAL, fence=2)), ("other-contract", dict(FINAL, contract="drain-only")),
+                        ("minimal", {"contract": "producer-fence-v1", "established": True, "fence": 1}),
+                        ("missing-producers", dict(FINAL, producers=None)), ("empty-producers", dict(FINAL, producers={})),
+                        ("missing-boundary", dict(FINAL, producers={name: FINAL["producers"][name] for name in ("plane", "app")})),
+                        ("null-boundary", dict(FINAL, producers=dict(FINAL["producers"], boundary=None))),
+                        ("open-boundary", dict(FINAL, producers=dict(FINAL["producers"], boundary={"open": 1, "openEarlier": 0, "fenced": 0}))),
+                        ("negative-earlier", dict(FINAL, producers=dict(FINAL["producers"], plane={"open": 0, "openEarlier": -1, "fenced": 0}))),
+                        ("unsafe-fenced", dict(FINAL, producers=dict(FINAL["producers"], app={"open": 0, "openEarlier": 0, "fenced": 2 ** 53}))),
+                        ("inflight", dict(FINAL, ingress={"inFlight": 1})), ("boolean-inflight", dict(FINAL, ingress={"inFlight": False})),
+                        ("missing-ingress", dict(FINAL, ingress=None)), ("zero-attempts", dict(FINAL, attempts=0)),
+                        ("unsafe-attempts", dict(FINAL, attempts=2 ** 53)), ("missing-attempts", dict(FINAL, attempts=None)),
+                        ("negative-postseal", dict(FINAL, postSeal=-1)), ("missing-postseal", dict(FINAL, postSeal=None)))
+    for label, finality in invalid_finality:
         root = base / ("unresolved-" + label)
         directory, summary = fixture(root, finality=finality)
         assert retention.classify(directory, None)[0] == "unresolved", label
@@ -237,6 +251,20 @@ with tempfile.TemporaryDirectory(prefix="lm-retention-regression-") as temp:
         assert inventory["unresolved"] == 1 and inventory["deposited"] == 0 and inventory["pruned_this_pass"] == 0, label
         assert (directory / "summary.json").exists() and (directory / "journal.jsonl").exists(), label
         assert not (retention.host_state(root) / "custody-index.jsonl").exists(), label
+
+    root = base / "explicit-null-continuous"
+    directory, summary = fixture(root, finality=None, null_continuous=True)
+    assert retention.classify(directory, None)[0] == "unresolved"
+    try:
+        retention.prune(root, directory, summary)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("explicit null continuous bypassed finality and authorized deletion")
+    assert (directory / "summary.json").exists() and (directory / "journal.jsonl").exists()
+    assert retention.producer_final({}) is True  # Unchanged finite evidence contract: absent continuous field.
+    earlier = dict(FINAL, producers=dict(FINAL["producers"], plane={"open": 0, "openEarlier": 2, "fenced": 0}))
+    assert retention.producer_final({"continuous": {"segment": 1}, "finality": earlier}) is True
 
     # A violation marker (written by the runtime into a contradicted segment) holds it, whatever receipt or summary it has.
     root = base / "violated"
