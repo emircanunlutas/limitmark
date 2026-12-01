@@ -1,11 +1,29 @@
 import assert from "node:assert/strict";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { scanStore, storeVerdict } from "../lab/defense/private-browser/store";
+import { scanStore, stopStoreTraversal, storeVerdict } from "../lab/defense/private-browser/store";
 
-test("a mature store counts all runtimes, current byte sizes and immediate entries across worker batches", async () => {
+const STORE_SOURCE = readFileSync(path.join(__dirname, "..", "lab", "defense", "private-browser", "store.ts"), "utf8");
+const TRAVERSAL_SOURCE = readFileSync(path.join(__dirname, "..", "lab", "defense", "private-browser", "store-traversal.mjs"), "utf8");
+
+function storeWith(prefix: string, segments: number, size: (i: number) => number) {
+  const root = mkdtempSync(path.join(tmpdir(), prefix));
+  mkdirSync(path.join(root, "segments"));
+  let bytes = 0;
+  for (let i = 0; i < segments; i++) {
+    const dir = path.join(root, "segments", `segment-${i}`);
+    mkdirSync(dir);
+    for (const name of ["summary.json", "journal.jsonl"]) {
+      writeFileSync(path.join(dir, name), "y".repeat(size(i)));
+      bytes += lstatSync(path.join(dir, name)).size;
+    }
+  }
+  return { root, bytes };
+}
+
+test("a mature store counts all runtimes, current byte sizes and immediate entries on every scan", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "lm-store-mature-"));
   mkdirSync(path.join(root, "segments"));
   let expected = 0;
@@ -33,6 +51,71 @@ test("a mature store counts all runtimes, current byte sizes and immediate entri
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("only a segment's immediate entries count, by their own lstat size: nested files and link targets are not followed", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "lm-store-immediate-"));
+  try {
+    const segment = path.join(root, "segments", "segment-1");
+    mkdirSync(path.join(segment, "nested"), { recursive: true });
+    writeFileSync(path.join(segment, "journal.jsonl"), "j".repeat(300));
+    writeFileSync(path.join(segment, "nested", "inner"), "n".repeat(5_000));
+    writeFileSync(path.join(root, "outside"), "o".repeat(9_000));
+    let expected = lstatSync(path.join(segment, "journal.jsonl")).size + lstatSync(path.join(segment, "nested")).size;
+    if (process.platform !== "win32") {
+      symlinkSync(path.join(root, "outside"), path.join(segment, "link"));
+      expected += lstatSync(path.join(segment, "link")).size;
+    }
+    const usage = await scanStore(root);
+    assert.deepEqual([usage.segments, usage.bytes], [1, expected]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("concurrent scans of different stores each receive their own exact usage", async () => {
+  const stores = [storeWith("lm-store-a-", 3, i => i + 10), storeWith("lm-store-b-", 40, i => 2 * i + 1), storeWith("lm-store-c-", 0, () => 0)];
+  try {
+    const results = await Promise.all([...stores, ...stores].map(store => scanStore(store.root)));
+    assert.deepEqual(results.map(r => [r.segments, r.bytes]), [...stores, ...stores].map((s, i) => [[3, 40, 0][i % 3], s.bytes]));
+  } finally {
+    for (const store of stores) rmSync(store.root, { recursive: true, force: true });
+  }
+});
+
+test("a lost traversal thread rejects pending scans, never returns a wrong usage, and the next scan starts a fresh thread", async () => {
+  const store = storeWith("lm-store-thread-", 300, i => (i % 7) + 1);
+  try {
+    assert.equal((await scanStore(store.root)).bytes, store.bytes);
+    await stopStoreTraversal();
+    assert.equal((await scanStore(store.root)).bytes, store.bytes, "an idle stop is followed by a fresh thread");
+    let rejected = 0;
+    for (let i = 0; i < 20; i++) {
+      const pending = scanStore(store.root).then(usage => usage, (error: Error) => error);
+      await stopStoreTraversal();
+      const outcome = await pending;
+      if (outcome instanceof Error) {
+        rejected++;
+        assert.match(outcome.message, /store traversal thread exited/);
+      } else {
+        assert.deepEqual([outcome.segments, outcome.bytes], [300, store.bytes], "a scan that completes is exact");
+      }
+      assert.deepEqual([(await scanStore(store.root)).bytes], [store.bytes]);
+    }
+    assert.ok(rejected > 0, "at least one stop overtook a pending scan");
+  } finally {
+    rmSync(store.root, { recursive: true, force: true });
+  }
+});
+
+test("the traversal thread can only read: its sole filesystem calls are readdirSync and lstatSync, and it inherits no loader flags", () => {
+  const imports = [...TRAVERSAL_SOURCE.matchAll(/^import\s+(.+?)\s+from\s+"([^"]+)";$/gm)].map(match => [match[1], match[2]]);
+  assert.deepEqual(imports, [["{ lstatSync, readdirSync }", "node:fs"], ["{ join }", "node:path"], ["{ parentPort }", "node:worker_threads"]]);
+  const code = TRAVERSAL_SOURCE.split("\n").filter(line => !line.trimStart().startsWith("//")).join("\n");
+  assert.doesNotMatch(code, /require\(|import\(|process\.|eval|Function\(|write|unlink|\brm|rename|mkdir|chmod|chown|open|symlink|utimes|truncate|copy/i);
+  assert.deepEqual([...new Set(code.match(/\b\w+Sync\b/g))].sort(), ["lstatSync", "readdirSync"]);
+  assert.match(STORE_SOURCE, /new Worker\(TRAVERSAL_ENTRY, \{ execArgv: \[\], resourceLimits: TRAVERSAL_LIMITS \}\)/);
+  assert.doesNotMatch(STORE_SOURCE, /eval:\s*true/);
 });
 
 test("missing store roots fail closed and empty stores retain filesystem usage", async () => {
