@@ -5,7 +5,7 @@ import net from "node:net";
 import { test } from "node:test";
 import { createBoundary } from "../defense/boundary/boundary";
 import {
-  APP_FINALITY_KINDS, BOUNDARY_FINALITY_KINDS, FINALITY_CONTRACT, MAX_SEGMENT, PLANE_FINALITY_KINDS, ProducerFinality, nonceSegment, parseFence, segmentNonce,
+  APP_FINALITY_KINDS, BOUNDARY_FINALITY_KINDS, FINALITY_CONTRACT, MAX_SEGMENT, PLANE_FINALITY_KINDS, ProducerFinality, nonceSegment, parseFence, parseFinalityReport, segmentNonce,
 } from "../defense/core/finality";
 import { importPrivateKey, importPublicKey, issuePb } from "../defense/core/hop-proof";
 import type { AppEvent, BoundaryEvent, EventFrame, PlaneEvent } from "../defense/core/ledger";
@@ -46,6 +46,23 @@ test("a fence from the IPC pipe is accepted only with a positive safe segment an
     { segment: "1", id: 1 }, { segment: 1, id: Number.MAX_SAFE_INTEGER + 1 }]) {
     assert.equal(parseFence(bad), null, JSON.stringify(bad));
   }
+});
+
+test("a producer report requires every field with bounded integer counters and a boolean overflow latch", () => {
+  const valid = new ProducerFinality(PLANE_FINALITY_KINDS).fence({ segment: 1, id: 1 });
+  assert.deepEqual(parseFinalityReport(valid), valid);
+  for (const field of Object.keys(valid)) {
+    const missing = { ...valid } as Record<string, unknown>;
+    delete missing[field];
+    assert.equal(parseFinalityReport(missing), null, `missing ${field}`);
+  }
+  for (const field of ["open", "openEarlier", "fenced", "violations"] as const) {
+    for (const bad of [-1, 0.5, Number.NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "0", null]) {
+      assert.equal(parseFinalityReport({ ...valid, [field]: bad }), null, `${field}: ${String(bad)}`);
+    }
+  }
+  for (const bad of [0, MAX_SEGMENT + 1, Number.NaN, undefined]) assert.equal(parseFinalityReport({ ...valid, watermark: bad }), null);
+  for (const bad of [0, "false", null]) assert.equal(parseFinalityReport({ ...valid, overflow: bad }), null);
 });
 
 // ------------------------------------------------------------------------------------------------ the producer bookkeeping
@@ -215,6 +232,93 @@ test("REAL BOUNDARY: a duplicate delivery of an already answered request is refu
 });
 
 // ------------------------------------------------------------------------------------------------ the real Plane process
+
+/** Real Boundary request handling, with an app whose response the fixture can hold across a fence. */
+async function boundaryAsyncFixture(onApp: (req: http.IncomingMessage, res: http.ServerResponse) => void) {
+  const root = new HopTrustRoot();
+  const keys = root.keyMaterial();
+  const app = http.createServer(onApp);
+  await new Promise<void>(resolve => app.listen(0, "127.0.0.1", resolve));
+  const finality = new ProducerFinality(BOUNDARY_FINALITY_KINDS);
+  const events: BoundaryEvent[] = [];
+  const boundary = createBoundary({
+    appPort: (app.address() as net.AddressInfo).port,
+    keyP: importPublicKey(keys.publicP), kidP: root.kidP, boundaryId: root.boundaryId,
+    keyB: importPrivateKey(keys.privateB), kidB: root.kidB, appId: root.appId,
+    limits: { replayCapacity: 64, bodyDeadlineMs: 2_000, forwardTimeoutMs: 2_000, baLifetimeMs: 1_500 },
+    emit: event => { finality.observe(event); events.push({ ...event, seq: events.length + 1, t: 0 }); return events.length; },
+    admit: nonce => finality.admit(nonce),
+  });
+  const port = await boundary.listen();
+  return {
+    root, boundary, finality, events, port,
+    async close() {
+      await boundary.close();
+      app.closeAllConnections();
+      await new Promise<void>(resolve => app.close(() => resolve()));
+    },
+  };
+}
+
+async function waitFor(condition: () => boolean): Promise<void> {
+  const deadline = performance.now() + 2_000;
+  while (!condition()) {
+    assert.ok(performance.now() < deadline, "fixture condition did not become true");
+    await sleep(5);
+  }
+}
+
+test("REAL BOUNDARY: a proof/body admission already waiting at a fence cannot resume into forwarding", async () => {
+  let forwarded = 0;
+  const rt = await boundaryAsyncFixture((_req, res) => { forwarded++; res.end(); });
+  const nonce = id(1);
+  const body = Buffer.from("name=A");
+  const facts = { method: "POST" as const, target: "/api/public-inquiries", host: "limitmark.test", origin: "http://limitmark.test", contentType: "application/x-www-form-urlencoded", body };
+  const pb = rt.root.mintPb({ request: facts, corr: nonce });
+  const socket = net.connect(rt.port, "127.0.0.1");
+  let response = "";
+  socket.on("data", chunk => { response += chunk.toString("latin1"); });
+  socket.on("error", () => undefined);
+  try {
+    socket.write(`POST ${facts.target} HTTP/1.1\r\nhost: ${facts.host}\r\norigin: ${facts.origin}\r\ncontent-type: ${facts.contentType}\r\ncontent-length: ${body.length}\r\nx-ba0-hop-pb: ${pb.header}\r\nconnection: close\r\n\r\n`);
+    await waitFor(() => rt.boundary.stats().contentReadsStarted === 1);
+    assert.equal(rt.finality.fence({ segment: 1, id: 1 }).open, 0, "authentication body wait has emitted no first event");
+    socket.write(body);
+    await waitFor(() => response.includes("\r\n\r\n"));
+    assert.match(response, /^HTTP\/1\.1 403/);
+    assert.deepEqual([rt.events.length, forwarded, rt.finality.fence({ segment: 1, id: 2 }).fenced], [0, 0, 1]);
+  } finally { socket.destroy(); await rt.close(); }
+});
+
+test("REAL BOUNDARY: admitted forwarding stays open after client abort and replay refusal until its asynchronous work settles", async () => {
+  let held: http.ServerResponse | undefined;
+  const rt = await boundaryAsyncFixture((_req, res) => { held = res; });
+  const nonce = id(1);
+  const facts = { method: "GET" as const, target: "/gizlilik", host: "limitmark.test", body: Buffer.alloc(0) };
+  const pb = rt.root.mintPb({ request: facts, corr: nonce });
+  const bytes = `GET ${facts.target} HTTP/1.1\r\nhost: ${facts.host}\r\nx-ba0-hop-pb: ${pb.header}\r\nconnection: close\r\n\r\n`;
+  const original = net.connect(rt.port, "127.0.0.1", () => original.write(bytes));
+  original.on("error", () => undefined);
+  try {
+    await waitFor(() => held !== undefined);
+    original.destroy();
+    await sleep(10);
+    assert.equal(rt.finality.fence({ segment: 1, id: 1 }).open, 1, "client closure cannot finish ongoing forwarding");
+    const replay = net.connect(rt.port, "127.0.0.1", () => replay.write(bytes));
+    let answer = "";
+    replay.on("data", chunk => { answer += chunk.toString("latin1"); });
+    replay.on("error", () => undefined);
+    await waitFor(() => answer.includes("\r\n\r\n"));
+    replay.destroy();
+    await waitFor(() => rt.events.filter(event => event.kind === "BOUNDARY_RESPONDED").length === 1);
+    assert.equal(rt.finality.fence({ segment: 1, id: 2 }).open, 1, "the replay's terminal cannot finish the original handling");
+    held!.end("done");
+    await waitFor(() => rt.events.some(event => event.kind === "BOUNDARY_ABORTED"));
+    const final = rt.finality.fence({ segment: 1, id: 3 });
+    assert.deepEqual([final.open, final.violations], [0, 0]);
+    assert.equal(rt.finality.admit(nonce), false);
+  } finally { original.destroy(); held?.end(); await rt.close(); }
+});
 
 class Sink implements CollectorSink {
   readonly plane: PlaneEvent[] = [];

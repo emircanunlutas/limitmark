@@ -81,6 +81,21 @@ export function parseFence(value: unknown): FenceRequest | null {
   return { segment, id };
 }
 
+/** A FIN reply is untrusted IPC input too: absent or malformed counters can never stand in for zero work. */
+export function parseFinalityReport(value: unknown): FinalityReport | null {
+  const fence = parseFence(value);
+  if (fence === null || Array.isArray(value)) return null;
+  const report = value as Partial<FinalityReport>;
+  const count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  if (report.contract !== FINALITY_CONTRACT || !count(report.watermark) || report.watermark < fence.segment || report.watermark > MAX_SEGMENT
+      || !count(report.open) || !count(report.openEarlier) || !count(report.fenced) || !count(report.violations)
+      || typeof report.overflow !== "boolean") return null;
+  return {
+    contract: FINALITY_CONTRACT, ...fence, watermark: report.watermark,
+    open: report.open, openEarlier: report.openEarlier, fenced: report.fenced, violations: report.violations, overflow: report.overflow,
+  };
+}
+
 export class ProducerFinality {
   private watermark = 0;
   /** In-progress requests: id -> [segment, number of request handlings that emitted a first and no terminal event]. */

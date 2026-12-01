@@ -32,7 +32,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { FINALITY_CONTRACT, nonceSegment, segmentNonce, type FenceRequest, type FinalityReport } from "../../../defense/core/finality";
+import { FINALITY_CONTRACT, nonceSegment, parseFinalityReport, segmentNonce, type FenceRequest, type FinalityReport } from "../../../defense/core/finality";
 import type { AnomalyCode, AppEvent, BoundaryEvent, ClientResultKind, EventFrame, PlaneEvent } from "../../../defense/core/ledger";
 import { assertEvidenceSafe } from "../../evidence/redact";
 import { Collector, DEFAULT_COLLECTOR_LIMITS, type AppFin, type BoundaryFin, type CollectorSink, type PlaneFin, type RequestMeta } from "../collector";
@@ -90,6 +90,8 @@ class StreamWatch<F extends { drained: boolean; channel: { emitted: number; drop
   /** Highest cumulative fenced-arrival and violation counts already accounted. */
   fencedAccounted = 0;
   violationsAccounted = 0;
+  /** Last validated report: a connected producer cannot reset its watermark or cumulative counters. */
+  finalityReport: FinalityReport | null = null;
   crashed: string | null = null;
   checkpoint: Checkpoint<F> | null = null;
   constructor(readonly name: StreamName) {}
@@ -704,12 +706,18 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
       record(codes.loss, `${watch.name} reports a drained checkpoint with pending events`);
     }
     // The finality report must answer exactly this fence. Anything else (missing, another contract, another segment or attempt, a
-    // watermark below the fence, an overflowed table) means the producer cannot vouch for the segment: fail closed.
-    const report = point.fin.finality;
-    if (!report || report.contract !== FINALITY_CONTRACT || report.segment !== fence.segment || report.id !== fence.id || report.watermark < fence.segment) {
+    // malformed counters, a watermark below the fence, an overflowed table) means the producer cannot vouch for the segment: fail closed.
+    const report = parseFinalityReport(point.fin.finality);
+    if (!report || report.segment !== fence.segment || report.id !== fence.id) {
       record("producer_not_final", `${watch.name} answered the fence without a matching finality report`);
       return;
     }
+    const previous = watch.finalityReport;
+    if (previous && (report.watermark < previous.watermark || report.fenced < previous.fenced || report.violations < previous.violations)) {
+      record("producer_not_final", `${watch.name} rolled back its finality watermark or cumulative counters`);
+      return;
+    }
+    watch.finalityReport = report;
     if (report.overflow) record("producer_not_final", `${watch.name} could not track its requests in progress`);
     if (report.violations > watch.violationsAccounted) {
       this.totals.finalityViolations += report.violations - watch.violationsAccounted;

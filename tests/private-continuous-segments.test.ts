@@ -360,6 +360,53 @@ test("missing, stale, mismatched, overflowed or violated finality reports fail c
   }
 });
 
+test("malformed finality report fields never establish finality or authorize a complete summary", async () => {
+  const malformed: [string, Partial<FinalityReport>][] = [
+    ["missing open", { open: undefined }], ["negative open", { open: -1 }], ["fractional open", { open: 0.5 }],
+    ["missing openEarlier", { openEarlier: undefined }], ["negative openEarlier", { openEarlier: -1 }],
+    ["missing watermark", { watermark: undefined }], ["NaN watermark", { watermark: Number.NaN }],
+    ["unsafe watermark", { watermark: Number.MAX_SAFE_INTEGER }],
+    ["missing fenced", { fenced: undefined }], ["negative fenced", { fenced: -1 }],
+    ["missing violations", { violations: undefined }], ["negative violations", { violations: -1 }],
+    ["unsafe violations", { violations: Number.MAX_SAFE_INTEGER + 1 }],
+    ["missing overflow", { overflow: undefined }], ["non-boolean overflow", { overflow: 0 as never }],
+  ];
+  for (const [name, override] of malformed) {
+    const h = harness({ checkpoint: ({ router, fence }) => h.answer(router, fence, { plane: override }) });
+    try {
+      h.router.start();
+      h.refused();
+      await h.router.shutdown("operator");
+      const [only] = h.summaries();
+      assert.deepEqual([only.complete, only.reason, only.finality.established], [false, "service-exited", false], name);
+      assert.ok(only.anomalyCodes.includes("producer_not_final"), name);
+      assert.equal(h.failures.length, 1, name);
+    } finally { h.cleanup(); }
+  }
+});
+
+test("producer watermark and cumulative fenced counts cannot roll back between matching fence attempts", async () => {
+  for (const field of ["watermark", "fenced"] as const) {
+    const h = harness({ checkpoint: ({ router, fence, call }) => {
+      // The first valid report requires a retry; the next matching report rolls back one cumulative field.
+      h.answer(router, fence, { plane: {
+        open: call === 1 ? 1 : 0,
+        watermark: field === "watermark" && call === 1 ? fence.segment + 1 : fence.segment,
+        fenced: field === "fenced" && call === 1 ? 1 : 0,
+      } });
+    } });
+    try {
+      h.router.start();
+      h.refused();
+      await h.router.shutdown("operator");
+      const [only] = h.summaries();
+      assert.deepEqual([only.complete, only.reason, only.finality.established], [false, "service-exited", false], field);
+      assert.ok(only.anomalyCodes.includes("producer_not_final"), field);
+      assert.equal(h.failures.length, 1, field);
+    } finally { h.cleanup(); }
+  }
+});
+
 test("an event for a request of a closed, not yet sealed segment is routed to that segment across the boundary", async () => {
   const h = harness({ limits: { maxRecords: 1 } });
   try {
