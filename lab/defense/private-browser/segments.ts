@@ -142,6 +142,10 @@ export type RouterOptions = {
   onFailure?: (detail: string) => void;
   /** An event was attributed to a request of a FINAL segment (called once per violated segment, before `onFailure`). */
   onViolation?: (violated: SealedIdentity) => void;
+  /** A validated cumulative producer violation count increased, even after another checkpoint fault already called onFailure.
+   * The report cannot identify its affected segment; this callback must not invent one.
+   */
+  onProducerViolation?: () => void;
   log?: (event: Record<string, unknown>) => void;
   now?: () => number;
 };
@@ -720,9 +724,12 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
     watch.finalityReport = report;
     if (report.overflow) record("producer_not_final", `${watch.name} could not track its requests in progress`);
     if (report.violations > watch.violationsAccounted) {
-      this.totals.finalityViolations += report.violations - watch.violationsAccounted;
-      record("finality_violation", `${watch.name} attributed ${report.violations - watch.violationsAccounted} event(s) to fenced requests`);
+      const violations = report.violations - watch.violationsAccounted;
+      this.totals.finalityViolations += violations;
       watch.violationsAccounted = report.violations;
+      // Failure notification is idempotent, but incident persistence must still run when a preceding channel/stream fault failed first.
+      record("finality_violation", `${watch.name} attributed ${violations} event(s) to fenced requests`);
+      this.options.onProducerViolation?.();
     }
   }
 }

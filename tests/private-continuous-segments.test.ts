@@ -13,6 +13,7 @@ import type { IngressCounts } from "../lab/defense/private-browser/ingress";
 import { reconcilePrivateBrowser } from "../lab/defense/private-browser/reconcile";
 import { DEFAULT_SEGMENT_LIMITS, SegmentRouter, type SealedIdentity, type SegmentLimits, type StoreVerdict } from "../lab/defense/private-browser/segments";
 import { scanStore, storeVerdict } from "../lab/defense/private-browser/store";
+import { recordFinalityViolation, VIOLATION_MARKER } from "../lab/defense/private-browser/finality-violation";
 
 const META: RequestMeta = { lane: "protected", phase: "private-browser", cls: "canary", scenario: "other-read", journey: null, step: null, method: "GET" };
 const SHA = "a".repeat(40);
@@ -38,6 +39,7 @@ type CheckpointContext = {
 function harness(options: {
   limits?: Partial<SegmentLimits>; store?: StoreVerdict; answer?: boolean; mutations?: () => number;
   checkpoint?: (context: CheckpointContext) => void | Promise<void>;
+  latchProducerViolations?: boolean;
 } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "lm-continuous-"));
   let verdict: StoreVerdict = options.store ?? { ok: true };
@@ -46,6 +48,7 @@ function harness(options: {
   const failures: string[] = [];
   const violations: SealedIdentity[] = [];
   const fences: FenceRequest[] = [];
+  const producerViolations: number[] = [];
   const producers: Producers = {
     plane: new ProducerFinality(PLANE_FINALITY_KINDS), boundary: new ProducerFinality(BOUNDARY_FINALITY_KINDS), app: new ProducerFinality(APP_FINALITY_KINDS),
   };
@@ -66,6 +69,10 @@ function harness(options: {
     edge: () => ({ ...edge }),
     onFailure: detail => failures.push(detail),
     onViolation: violated => violations.push(violated),
+    onProducerViolation: () => {
+      producerViolations.push(router.totals.finalityViolations);
+      if (options.latchProducerViolations) recordFinalityViolation(root, "6924111b-0e3f-42da-b5c1-0ffbbb517462", null);
+    },
     checkpoint: async (_timeoutMs, fence): Promise<void> => {
       checkpoints++;
       fences.push(fence);
@@ -78,7 +85,7 @@ function harness(options: {
   const plane = (nonce: string | null, kind: PlaneEventKind, extra: Partial<PlaneEvent> = {}, seq = ++sent.plane): PlaneEvent => ({ seq, nonce, kind, t: 0, ...extra });
   const boundary = (nonce: string | null, kind: BoundaryEventKind, extra: Partial<BoundaryEvent> = {}, seq = ++sent.boundary): BoundaryEvent => ({ seq, nonce, kind, t: 0, ...extra });
   return {
-    root, router, edge, failures, violations, fences, sent, producers, answer,
+    root, router, edge, failures, violations, fences, sent, producers, answer, producerViolations,
     get checkpoints() { return checkpoints; },
     setStore(next: StoreVerdict) { verdict = next; router.storeChanged(); },
     holdCheckpoints() { hold = true; },
@@ -356,6 +363,37 @@ test("missing, stale, mismatched, overflowed or violated finality reports fail c
       assert.deepEqual([only.complete, only.reason, only.finality.established], [false, "service-exited", false], name);
       assert.ok(only.anomalyCodes.includes(code), name);
       assert.equal(h.failures.length, 1, name);
+    } finally { h.cleanup(); }
+  }
+});
+
+test("producer violations latch even after same-stream or earlier-stream checkpoint failure", async () => {
+  for (const source of ["same-stream-loss", "earlier-stream-loss", "earlier-stream-overflow"] as const) {
+    const h = harness({ latchProducerViolations: true, checkpoint: ({ router, fence, channel, sent, producers }) => {
+      const plane = producers.plane.fence(fence);
+      const app = producers.app.fence(fence);
+      // A dropped contradiction may be visible only in the producer's cumulative violation count.
+      router.planeFinished({ drained: true, channel: source === "earlier-stream-overflow" ? channel(sent.plane)
+        : { ...channel(sent.plane), dropped: 1, emitted: sent.plane + 1 }, advisory: {} as never,
+      finality: { ...plane, violations: source === "same-stream-loss" ? 1 : 0, overflow: source === "earlier-stream-overflow" } });
+      router.boundaryFinished({ drained: true, channel: channel(sent.boundary), stats: { clockStepMs: 0 } as never,
+        finality: producers.boundary.fence(fence) });
+      router.appFinished({ drained: true, channel: channel(sent.app),
+        stats: { counters: { stateMutations: 0 }, guard: { clockStepMs: 0 } } as never,
+        finality: { ...app, violations: source === "same-stream-loss" ? 0 : 1 } });
+    } });
+    try {
+      h.router.start();
+      h.refused();
+      await h.router.shutdown("operator");
+      const [only] = h.summaries();
+      assert.deepEqual([only.complete, only.finality.established, only.reason], [false, false, "service-exited"], source);
+      assert.equal(h.failures.length, 1, source);
+      assert.equal(h.router.totals.finalityViolations, 1, source);
+      assert.deepEqual(h.producerViolations, [1], source);
+      const marker = JSON.parse(readFileSync(path.join(h.root, VIOLATION_MARKER), "utf8"));
+      assert.equal(marker.source, "producer-counter", source);
+      assert.equal(marker.segment, null, source);
     } finally { h.cleanup(); }
   }
 });

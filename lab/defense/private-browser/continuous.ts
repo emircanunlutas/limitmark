@@ -103,12 +103,12 @@ async function main(port: number, tlsDir: string, root: string, appSlot: string 
     store: () => verdict,
     edge: () => ingress?.counts() ?? { tlsErrors: 0, httpRefusals: 0, busyRefusals: 0, evidenceRefusals: 0, admitted: 0 },
     onFailure: detail => {
-      // A producer's cumulative violation count may expose an event that channel loss prevented the router from attributing.
-      if (router.totals.finalityViolations > 0 && !recordFinalityViolation(root, runtimeId, null)) {
-        log({ event: "finality-violation-latch-write-failed", source: "producer-counter" });
-      }
       log({ event: "runtime-failure", detail: detail.slice(0, 120) });
       stop("service-exited");
+    },
+    // This remains observable even when a preceding stream/channel fault already triggered onFailure.
+    onProducerViolation: () => {
+      if (!recordFinalityViolation(root, runtimeId, null)) log({ event: "finality-violation-latch-write-failed", source: "producer-counter" });
     },
     onViolation: violated => markViolation(violated),
     log: event => { log(event); writeStatus(); },
