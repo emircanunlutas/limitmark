@@ -14,7 +14,7 @@ const runtime = "134d71b1-f035-4889-9d29-b09649957a37";
 test("retention preserves mutated bytes and resumes interrupted custody transactions without duplicate index entries", { skip }, () => {
   const result = spawnSync("python3", ["-I", path.resolve("tests/private-retention-fixtures.py"), script]);
   assert.equal(result.status, 0, result.stderr.toString());
-  assert.match(result.stdout.toString(), /7 retention regression fixtures passed/);
+  assert.match(result.stdout.toString(), /12 retention regression fixtures passed/);
 });
 
 function segment(root: string, name: string, files: { summary?: object; custody?: "match" | "mismatch" }) {
@@ -30,6 +30,9 @@ function segment(root: string, name: string, files: { summary?: object; custody?
     head.writeUInt32BE(summary.length);
     const sha256 = files.custody === "match" ? createHash("sha256").update(Buffer.concat([head, summary, journal])).digest("hex") : "0".repeat(64);
     writeFileSync(path.join(dir, "custody.json"), JSON.stringify({ runId: (files.summary as { runId: string }).runId, sha256 }));
+    const receipts = path.join(root + ".retention", "receipts");
+    mkdirSync(receipts, { recursive: true, mode: 0o700 });
+    writeFileSync(path.join(receipts, (files.summary as { runId: string }).runId + ".json"), JSON.stringify({ runId: (files.summary as { runId: string }).runId, sha256 }));
   }
   return dir;
 }
@@ -67,7 +70,7 @@ test("retention classifies every segment and prunes only deposited ones whose re
     const left = readdirSync(path.join(root, "segments")).sort();
     assert.ok(!left.some(name => name.endsWith("-000001") || name.endsWith("-000007")));
     for (const kept of ["-000002", "-000003", "-000004", "-000005", "-000006", "-000009"]) assert.ok(left.some(name => name.endsWith(kept)), kept);
-    const index = readFileSync(path.join(root, "custody-index.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const index = readFileSync(path.join(root + ".retention", "custody-index.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
     assert.deepEqual(index.map(entry => entry.runId), [id(1), id(7)]);
     assert.ok(index.every(entry => /^[0-9a-f]{64}$/.test(entry.receiptSha256)));
     assert.ok(existsSync(path.join(root, "segments", "20261130T170500Z-134d71b1-000002", "journal.jsonl")));
@@ -78,6 +81,7 @@ test("retention classifies every segment and prunes only deposited ones whose re
     assert.deepEqual([third.unfinalized, third.abandoned], [0, 2]);
   } finally {
     rmSync(root, { recursive: true, force: true });
+    rmSync(root + ".retention", { recursive: true, force: true });
   }
 });
 

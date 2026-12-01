@@ -5,9 +5,9 @@ Run as root on the collector host, outside the runtime container, after or betwe
 
 1. classify every directory under ROOT/segments (see STATES);
 2. with --deposit, send complete segments oldest first through the accepted sender (deposit.py send) as the sender
-   account, and keep the custodian's receipt as custody.json beside the segment;
+   account, and keep the custodian's receipt in host-only ROOT.retention/receipts;
 3. when the segments exceed a high-water mark (bytes or count), delete the oldest DEPOSITED segments whose receipt
-   matches the local bundle bytes, down to the low-water mark, appending each one's identity to ROOT/custody-index.jsonl
+   matches the local bundle bytes, down to the low-water mark, appending each one's identity to ROOT.retention/custody-index.jsonl
    (fsynced) before its files are removed;
 4. write the inventory JSON for the host sampler.
 
@@ -15,6 +15,7 @@ Nothing else is ever deleted: undeposited, incomplete, empty, unfinalized and ab
 acts, and count against the runtime's own store bound (the runtime then refuses new requests instead of losing evidence).
 """
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -22,7 +23,7 @@ import json
 import os
 from pathlib import Path
 import pwd
-import shutil
+import stat
 import struct
 import subprocess
 import tempfile
@@ -38,11 +39,76 @@ SEGMENT_FILES = ("summary.json", "journal.jsonl", "custody.json", "deposit-faile
 
 
 def read_limited(path, limit):
-    with path.open("rb") as stream:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("expected regular evidence file")
         data = stream.read(limit + 1)
     if len(data) > limit:
         raise ValueError("evidence file exceeds the receiver limit")
     return data
+
+
+@contextmanager
+def pinned_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield Path("/proc/self/fd") / str(fd)
+    finally:
+        os.close(fd)
+
+
+def trusted_host_parent(path):
+    """Metadata ancestry must not be replaceable by the runtime's distinct service UID.
+
+    A root-owned sticky temporary directory is safe for an existing host-owned child: other users cannot replace it.
+    This also permits the small isolated fixtures without granting trust to arbitrary writable directory ancestors.
+    """
+    directory = Path(os.path.abspath(path))
+    for ancestor in (directory, *directory.parents):
+        info = ancestor.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid()):
+            raise ValueError("retention metadata has untrusted directory ancestry")
+        writable = stat.S_IMODE(info.st_mode) & 0o022
+        if writable and not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX):
+            raise ValueError("retention metadata ancestry is writable by another account")
+    return directory
+
+
+def host_state(root, configured=None):
+    root = root.resolve()
+    state = configured if configured is not None else root.with_name(root.name + ".retention")
+    state = Path(os.path.abspath(state))
+    if state.is_symlink() or state.resolve() == root or root in state.resolve().parents:
+        raise ValueError("retention state must be outside the runtime evidence mount")
+    trusted_host_parent(state.parent)
+    state.mkdir(mode=0o700, exist_ok=True)
+    info = state.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError("retention state must be owned by its host operator with mode 0700")
+    for name in ("receipts", ".prune-intents"):
+        child = state / name
+        child.mkdir(mode=0o700, exist_ok=True)
+        info = child.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError("unsafe retention metadata directory")
+    fsync_directory(state)
+    return state
+
+
+def atomic_write(path, data, mode=0o600):
+    trusted_host_parent(path.parent)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".retention-", delete=False) as pending:
+        os.fchmod(pending.fileno(), mode)
+        pending.write(data)
+        pending.flush()
+        os.fsync(pending.fileno())
+        temporary = Path(pending.name)
+    try:
+        os.replace(temporary, path)
+        fsync_directory(path.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def bundle_sha256(directory):
@@ -55,7 +121,7 @@ def bundle_sha256(directory):
 def current_runtime(root):
     """The runtime id prefix used in segment names, while that runtime is not stopped; None otherwise."""
     try:
-        status = json.loads((root / "status.json").read_text())
+        status = json.loads(read_limited(root / "status.json", 4 * SUMMARY_LIMIT))
         age = (datetime.now(timezone.utc) - datetime.fromisoformat(status["updatedAt"].replace("Z", "+00:00"))).total_seconds()
         if status.get("state") != "stopped" and 0 <= age <= 20:
             return str(status["runtime"]["runId"])[:8]
@@ -64,10 +130,16 @@ def current_runtime(root):
     return None
 
 
-def classify(directory, runtime):
+def classify(directory, runtime, state=None):
+    state = state if state is not None else host_state(directory.parent.parent)
+    with pinned_directory(directory) as pinned:
+        return classify_pinned(pinned, directory.name, runtime, state)
+
+
+def classify_pinned(directory, name, runtime, state):
     summary_path = directory / "summary.json"
     if not summary_path.is_file():
-        parts = directory.name.split("-")
+        parts = name.split("-")
         return "unfinalized" if runtime is not None and len(parts) == 3 and parts[1] == runtime else "abandoned", None
     try:
         summary = json.loads(read_limited(summary_path, SUMMARY_LIMIT))
@@ -78,9 +150,10 @@ def classify(directory, runtime):
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return "incomplete", None
     eligible = summary.get("complete") is True and isinstance(summary.get("journal"), dict) and summary["journal"].get("overflow") is False
-    if (directory / "custody.json").is_file():
+    receipt_path = state / "receipts" / (summary["runId"] + ".json")
+    if receipt_path.is_file():
         try:
-            receipt = json.loads(read_limited(directory / "custody.json", SUMMARY_LIMIT))
+            receipt = json.loads(read_limited(receipt_path, SUMMARY_LIMIT))
             if eligible and receipt.get("runId") == summary.get("runId") and receipt.get("sha256") == bundle_sha256(directory):
                 return "deposited", summary
         except (OSError, ValueError, AttributeError):
@@ -103,13 +176,19 @@ def size_of(directory):
     return total
 
 
-def deposit(directory, summary, alias, account, sender):
+def deposit(directory, summary, alias, account, sender, state=None):
     """Sends one complete segment as the sender account and keeps the matching receipt. Raises on any failure."""
+    state = state if state is not None else host_state(directory.parent.parent)
+    with pinned_directory(directory) as pinned:
+        return deposit_pinned(pinned, summary, alias, account, sender, state)
+
+
+def deposit_pinned(directory, summary, alias, account, sender, state):
     identity = pwd.getpwnam(account)
     with tempfile.TemporaryDirectory(prefix="lm-segment-", dir="/var/tmp") as stage_name:
         stage = Path(stage_name)
         for name in ("summary.json", "journal.jsonl"):
-            shutil.copyfile(directory / name, stage / name)
+            (stage / name).write_bytes(read_limited(directory / name, SUMMARY_LIMIT if name == "summary.json" else JOURNAL_LIMIT))
             os.chmod(stage / name, 0o400)
             os.chown(stage / name, identity.pw_uid, identity.pw_gid)
         os.chown(stage, identity.pw_uid, identity.pw_gid)
@@ -121,10 +200,7 @@ def deposit(directory, summary, alias, account, sender):
     receipt = json.loads(result.stdout)
     if receipt.get("runId") != summary["runId"] or receipt.get("sha256") != bundle_sha256(directory):
         raise ValueError("receipt does not match the local bundle")
-    pending = directory / "custody.json.partial"
-    pending.write_bytes(result.stdout)
-    os.replace(pending, directory / "custody.json")
-    (directory / "deposit-failed").unlink(missing_ok=True)
+    atomic_write(state / "receipts" / (summary["runId"] + ".json"), result.stdout)
 
 
 def fsync_directory(directory):
@@ -138,7 +214,10 @@ def fsync_directory(directory):
 def indexed_once(root, entry):
     """Recover a torn final append, and never append the same prune transaction twice."""
     path = root / "custody-index.jsonl"
-    with path.open("a+b") as index:
+    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a+b") as index:
+        if not stat.S_ISREG(os.fstat(index.fileno()).st_mode):
+            raise ValueError("expected regular custody index")
         index.seek(0)
         found = False
         newline_needed = False
@@ -164,48 +243,62 @@ def indexed_once(root, entry):
                 found = True
             newline_needed = not line.endswith(b"\n")
         index.seek(0, os.SEEK_END)
+        if newline_needed:
+            index.write(b"\n")
         if not found:
-            if newline_needed:
-                index.write(b"\n")
             index.write((json.dumps(entry, sort_keys=True) + "\n").encode())
         index.flush()
         os.fsync(index.fileno())
     fsync_directory(root)
 
 
-def finish_prune(root, intent_path):
+def finish_prune(root, intent_path, state=None):
     """Resume only a durable custody transaction; changed or unexpected bytes are preserved."""
+    state = state if state is not None else host_state(root)
     intent = json.loads(read_limited(intent_path, SUMMARY_LIMIT))
     entry, expected = intent["entry"], intent["files"]
     name = entry["segment"]
     if Path(name).name != name or name in (".", "..") or not set(expected).issubset(SEGMENT_FILES):
         raise ValueError("invalid prune intent")
-    directory = root / "segments" / name
-    if directory.is_symlink():
-        raise ValueError("prune target is a symlink")
-    if directory.exists():
-        actual = {item.name for item in directory.iterdir()}
-        if not actual.issubset(expected):
-            raise ValueError("unexpected files in prune target")
-        for filename in actual:
-            item = directory / filename
-            if item.is_symlink() or not item.is_file() or hashlib.sha256(read_limited(item, JOURNAL_LIMIT)).hexdigest() != expected[filename]:
-                raise ValueError("prune target changed after custody validation")
-    indexed_once(root, entry)
-    if directory.exists():
-        for filename in SEGMENT_FILES:
-            if filename in expected:
-                (directory / filename).unlink(missing_ok=True)
-        directory.rmdir()
-        fsync_directory(directory.parent)
+    with pinned_directory(root / "segments") as segments:
+        directory = segments / name
+        if directory.is_symlink():
+            raise ValueError("prune target is a symlink")
+        if directory.exists():
+            with pinned_directory(directory) as pinned:
+                identity = pinned.stat()
+                actual = {item.name for item in pinned.iterdir()}
+                if not actual.issubset(expected):
+                    raise ValueError("unexpected files in prune target")
+                for filename in actual:
+                    item = pinned / filename
+                    if hashlib.sha256(read_limited(item, JOURNAL_LIMIT)).hexdigest() != expected[filename]:
+                        raise ValueError("prune target changed after custody validation")
+                indexed_once(state, entry)
+                current = directory.lstat()
+                if (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
+                    raise ValueError("prune directory changed")
+                for filename in SEGMENT_FILES:
+                    if filename in expected:
+                        (pinned / filename).unlink(missing_ok=True)
+                directory.rmdir()
+                fsync_directory(segments)
+        else:
+            indexed_once(state, entry)
     intent_path.unlink()
     fsync_directory(intent_path.parent)
 
 
-def prune(root, directory, summary):
+def prune(root, directory, summary, state=None):
     """Validate custody at deletion, durably record intent and index, then remove exact bytes."""
-    state, current = classify(directory, None)
-    if state != "deposited" or current["runId"] != summary["runId"]:
+    state = state if state is not None else host_state(root)
+    with pinned_directory(directory) as pinned:
+        return prune_pinned(root, pinned, directory.name, summary, state)
+
+
+def prune_pinned(root, directory, name, summary, state):
+    classification, current = classify_pinned(directory, name, None, state)
+    if classification != "deposited" or current["runId"] != summary["runId"]:
         raise ValueError("segment is no longer eligible for pruning")
     files = {}
     content = {}
@@ -215,41 +308,33 @@ def prune(root, directory, summary):
         content[item.name] = read_limited(item, JOURNAL_LIMIT)
         files[item.name] = hashlib.sha256(content[item.name]).hexdigest()
     packet_digest = hashlib.sha256(struct.pack(">I", len(content["summary.json"])) + content["summary.json"] + content["journal.jsonl"]).hexdigest()
-    receipt = json.loads(content["custody.json"])
+    receipt = json.loads(read_limited(state / "receipts" / (current["runId"] + ".json"), SUMMARY_LIMIT))
     captured = json.loads(content["summary.json"])
     if (captured != current or receipt.get("runId") != current["runId"] or receipt.get("sha256") != packet_digest):
         raise ValueError("segment changed during custody validation")
-    entry = {"segment": directory.name, "runId": current["runId"], "requests": current.get("requests"),
+    entry = {"segment": name, "runId": current["runId"], "requests": current.get("requests"),
              "sealedAt": current.get("continuous", {}).get("sealedAt"), "receiptSha256": packet_digest,
              "prunedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-    intents = root / ".prune-intents"
-    intents.mkdir(exist_ok=True, mode=0o700)
-    fsync_directory(root)
-    intent_path = intents / (directory.name + ".json")
+    intents = state / ".prune-intents"
+    intent_path = intents / (name + ".json")
     if not intent_path.exists():
-        pending = intent_path.with_suffix(".partial")
-        with pending.open("w") as stream:
-            json.dump({"entry": entry, "files": files}, stream, sort_keys=True)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(pending, intent_path)
-        fsync_directory(intents)
-    finish_prune(root, intent_path)
+        atomic_write(intent_path, json.dumps({"entry": entry, "files": files}, sort_keys=True).encode())
+    finish_prune(root, intent_path, state)
 
 
-def run_locked(args):
+def run_locked(args, state, segments_path):
     root = args.root
     runtime = current_runtime(root)
     recovered = 0
     pending_names = set()
-    intents = root / ".prune-intents"
+    intents = state / ".prune-intents"
     for intent in sorted(intents.glob("*.json")) if intents.exists() else []:
         try:
-            finish_prune(root, intent)
+            finish_prune(root, intent, state)
             recovered += 1
         except (OSError, ValueError, KeyError, TypeError):
             pending_names.add(intent.stem)
-    segments = sorted(entry for entry in (root / "segments").iterdir() if entry.is_dir() and not entry.is_symlink())
+    segments = sorted(entry for entry in segments_path.iterdir() if entry.is_dir() and not entry.is_symlink())
     inventory = {state: 0 for state in STATES}
     inventory.update(deposited_this_pass=0, deposit_failures=0, pruned_this_pass=recovered, prune_failures=len(pending_names))
     rows = []
@@ -257,22 +342,21 @@ def run_locked(args):
     receiver_down = False
     last_success = 0.0
     for directory in segments:
-        state, summary = classify(directory, runtime)
+        classification, summary = classify(directory, runtime, state)
         if directory.name in pending_names:
-            state = "prune_pending"
-        if state == "complete" and args.deposit and not receiver_down and time.monotonic() - started < args.budget_seconds:
+            classification = "prune_pending"
+        if classification == "complete" and args.deposit and not receiver_down and time.monotonic() - started < args.budget_seconds:
             try:
-                deposit(directory, summary, args.deposit, args.account, args.sender)
-                state = "deposited"
+                deposit(directory, summary, args.deposit, args.account, args.sender, state)
+                classification = "deposited"
                 inventory["deposited_this_pass"] += 1
             except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
-                (directory / "deposit-failed").touch()
                 inventory["deposit_failures"] += 1
                 receiver_down = True  # One failure per pass: do not hammer an unavailable custodian.
-        if state == "deposited":
-            last_success = max(last_success, (directory / "custody.json").stat().st_mtime)
-        rows.append([directory, state, summary, size_of(directory)])
-        inventory[state] += 1
+        if classification == "deposited":
+            last_success = max(last_success, (state / "receipts" / (summary["runId"] + ".json")).stat().st_mtime)
+        rows.append([directory, classification, summary, size_of(directory)])
+        inventory[classification] += 1
 
     total_bytes = sum(row[3] for row in rows)
     count = len(rows)
@@ -280,11 +364,11 @@ def run_locked(args):
         for row in rows:
             if total_bytes <= args.low_mib * MIB and count <= args.low_segments:
                 break
-            directory, state, summary, size = row
-            if state != "deposited":
+            directory, classification, summary, size = row
+            if classification != "deposited":
                 continue
             try:
-                prune(root, directory, summary)
+                prune(root, directory, summary, state)
             except (OSError, ValueError, KeyError, TypeError):
                 inventory["prune_failures"] += 1
                 continue
@@ -298,24 +382,28 @@ def run_locked(args):
                      high_water_segments=args.high_segments, low_water_segments=args.low_segments)
     if last_success:
         inventory["last_deposit_timestamp_seconds"] = last_success
-    pending = args.inventory.with_name(args.inventory.name + ".partial")
-    pending.write_text(json.dumps(inventory, sort_keys=True) + "\n")
-    os.chmod(pending, 0o644)
-    os.replace(pending, args.inventory)
+    atomic_write(args.inventory, (json.dumps(inventory, sort_keys=True) + "\n").encode(), 0o644)
     return inventory
 
 
 def run(args):
     # A systemd timer already serializes its own service, but manual invocations must obey the same transaction boundary.
-    with (args.root / "retention.lock").open("a") as lock:
+    state = host_state(args.root, getattr(args, "state", None))
+    fd = os.open(state / "retention.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return run_locked(args)
+        with pinned_directory(args.root) as root, pinned_directory(root / "segments") as segments:
+            # Keep the segments parent pinned for the entire pass as well as each individual segment's reads.
+            pinned_args = argparse.Namespace(**vars(args))
+            pinned_args.root = root
+            return run_locked(pinned_args, state, segments)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--inventory", type=Path, required=True)
+    parser.add_argument("--state", type=Path, help="host-only mode-0700 state directory outside the evidence mount (default ROOT.retention)")
     parser.add_argument("--deposit", metavar="ALIAS", help="custodian SSH host alias; omit to only classify and prune")
     parser.add_argument("--account", help="sender account holding the custodian identity")
     parser.add_argument("--sender", default=str(Path(__file__).resolve().with_name("deposit.py")))

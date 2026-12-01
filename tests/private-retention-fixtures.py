@@ -4,10 +4,13 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import pwd
 import struct
 import sys
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("retention", sys.argv[1])
@@ -15,7 +18,7 @@ retention = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(retention)
 
 
-def fixture(root):
+def fixture(root, trusted=True):
     directory = root / "segments" / "20261130T170000Z-134d71b1-000001"
     directory.mkdir(parents=True)
     summary = {"schema": "private-browser-v1", "runId": "00000000-0000-4000-8000-000000000001", "complete": True,
@@ -26,6 +29,9 @@ def fixture(root):
     (directory / "journal.jsonl").write_bytes(journal)
     digest = hashlib.sha256(struct.pack(">I", len(data)) + data + journal).hexdigest()
     (directory / "custody.json").write_text(json.dumps({"runId": summary["runId"], "sha256": digest}))
+    if trusted:
+        state = retention.host_state(root)
+        (state / "receipts" / (summary["runId"] + ".json")).write_text((directory / "custody.json").read_text())
     return directory, summary
 
 
@@ -43,7 +49,7 @@ def interrupt_after_summary(root, directory, summary):
 
     def unlink(path, *args, **kwargs):
         original(path, *args, **kwargs)
-        if path == directory / "summary.json":
+        if path.name == "summary.json":
             raise Interrupted()
 
     try:
@@ -68,7 +74,7 @@ with tempfile.TemporaryDirectory(prefix="lm-retention-regression-") as temp:
     else:
         raise AssertionError("changed evidence was pruned")
     assert (directory / "journal.jsonl").read_bytes() == b"changed after classification\n"
-    assert not (root / "custody-index.jsonl").exists()
+    assert not (retention.host_state(root) / "custody-index.jsonl").exists()
 
     root = base / "interrupted"
     directory, summary = fixture(root)
@@ -78,9 +84,9 @@ with tempfile.TemporaryDirectory(prefix="lm-retention-regression-") as temp:
     inventory = retention.run(arguments(root))
     assert inventory["pruned_this_pass"] == 1 and inventory["segments"] == 0
     assert not directory.exists()
-    assert len((root / "custody-index.jsonl").read_text().splitlines()) == 1
+    assert len((retention.host_state(root) / "custody-index.jsonl").read_text().splitlines()) == 1
     retention.run(arguments(root))
-    assert len((root / "custody-index.jsonl").read_text().splitlines()) == 1
+    assert len((retention.host_state(root) / "custody-index.jsonl").read_text().splitlines()) == 1
 
     root = base / "interrupted-mutated"
     directory, summary = fixture(root)
@@ -103,13 +109,13 @@ with tempfile.TemporaryDirectory(prefix="lm-retention-regression-") as temp:
 
     root = base / "torn-index"
     directory, summary = fixture(root)
-    (root / "custody-index.jsonl").write_bytes(b'{"interrupted":')
+    (retention.host_state(root) / "custody-index.jsonl").write_bytes(b'{"interrupted":')
     retention.prune(root, directory, summary)
-    assert len((root / "custody-index.jsonl").read_text().splitlines()) == 1
-    assert json.loads((root / "custody-index.jsonl").read_text())["runId"] == summary["runId"]
+    assert len((retention.host_state(root) / "custody-index.jsonl").read_text().splitlines()) == 1
+    assert json.loads((retention.host_state(root) / "custody-index.jsonl").read_text())["runId"] == summary["runId"]
 
     root = base / "receiver-down"
-    directory, summary = fixture(root)
+    directory, summary = fixture(root, trusted=False)
     (directory / "custody.json").unlink()
     args = arguments(root)
     args.deposit = "unavailable"
@@ -131,4 +137,82 @@ with tempfile.TemporaryDirectory(prefix="lm-retention-regression-") as temp:
     (root / "status.json").write_text(json.dumps(status))
     assert retention.run(arguments(root))["abandoned"] == 1
 
-print("7 retention regression fixtures passed")
+    # Runtime-writable legacy receipts are never authoritative; reacquisition is idempotent and authenticated by the sender.
+    root = base / "legacy-receipt"
+    directory, summary = fixture(root, trusted=False)
+    assert retention.classify(directory, None)[0] == "complete"
+    try:
+        retention.prune(root, directory, summary)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("untrusted local receipt authorized deletion")
+    receipt = (directory / "custody.json").read_bytes()
+    # A legacy predictable staging symlink must not be followed by the privileged host process.
+    sentinel = base / "sentinel"
+    sentinel.write_bytes(b"do not overwrite")
+    (directory / "custody.json.partial").symlink_to(sentinel)
+    calls = []
+    def sender(*args, **kwargs):
+        calls.append(1)
+        return SimpleNamespace(returncode=0, stdout=receipt)
+    with patch.object(retention.subprocess, "run", sender):
+        account = pwd.getpwuid(os.geteuid()).pw_name
+        retention.deposit(directory, summary, "receiver", account, "sender")
+        retention.deposit(directory, summary, "receiver", account, "sender")
+    assert len(calls) == 2 and retention.classify(directory, None)[0] == "deposited"
+    assert sentinel.read_bytes() == b"do not overwrite"
+
+    root = base / "legacy-index-symlink"
+    directory, summary = fixture(root)
+    (root / "custody-index.jsonl").symlink_to(sentinel)
+    retention.prune(root, directory, summary)
+    assert sentinel.read_bytes() == b"do not overwrite"
+    assert (retention.host_state(root) / "custody-index.jsonl").is_file()
+
+    root = base / "input-symlink"
+    directory, summary = fixture(root, trusted=False)
+    (directory / "journal.jsonl").unlink()
+    (directory / "journal.jsonl").symlink_to(sentinel)
+    with patch.object(retention.subprocess, "run", side_effect=AssertionError("must not send host symlink bytes")):
+        try:
+            retention.deposit(directory, summary, "receiver", account, "sender")
+        except OSError:
+            pass
+        else:
+            raise AssertionError("host symlink bytes were staged")
+    assert sentinel.read_bytes() == b"do not overwrite"
+
+    root = base / "valid-torn-index"
+    directory, summary = fixture(root)
+    interrupt_after_summary(root, directory, summary)
+    index = retention.host_state(root) / "custody-index.jsonl"
+    index.write_bytes(index.read_bytes().rstrip(b"\n"))
+    inventory = retention.run(arguments(root))
+    assert inventory["pruned_this_pass"] == 1 and inventory["segments"] == 0
+    assert index.read_bytes().endswith(b"\n")
+    assert len(index.read_text().splitlines()) == 1
+
+    # An apparently safe final directory must not conceal a runtime-writable or symlink ancestor.
+    root = base / "metadata-ancestry"
+    directory, summary = fixture(root, trusted=False)
+    writable = base / "writable-parent"
+    writable.mkdir(mode=0o777)
+    writable.chmod(0o777)
+    try:
+        retention.host_state(root, writable / "state")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("writable state ancestry was trusted")
+    writable.chmod(0o700)
+    alias = base / "state-parent-alias"
+    alias.symlink_to(writable, target_is_directory=True)
+    try:
+        retention.host_state(root, alias / "state")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("symlink state ancestry was trusted")
+
+print("12 retention regression fixtures passed")
