@@ -31,7 +31,8 @@ export async function scanStore(root: string): Promise<StoreUsage> {
       }
       for (const file of files) {
         try {
-          bytes += (await lstat(path.join(segmentsDir, entry.name, file))).size;
+          const info = await lstat(path.join(segmentsDir, entry.name, file));
+          bytes += info.size;
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }
