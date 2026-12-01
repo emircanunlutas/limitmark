@@ -7,8 +7,9 @@ export const VIOLATION_MARKER = "finality-violation.json";
  * This bounded latch is an operational hold/signal, never custody or deletion authority. Reset requires operator archival.
  * Evidence storage failure remains best effort; it must never prevent the caller from stopping the runtime.
  */
-export function recordFinalityViolation(root: string, runtimeId: string, violated: { seq: number; name: string; runId: string }): boolean {
-  const marker = { schema: "private-browser-finality-violation-v1", runId: violated.runId, segment: violated.seq,
+export function recordFinalityViolation(root: string, runtimeId: string, violated: { seq: number; name: string; runId: string } | null): boolean {
+  const marker = { schema: "private-browser-finality-violation-v1", runId: violated?.runId ?? "", segment: violated?.seq ?? null,
+    source: violated === null ? "producer-counter" : "router-attribution",
     runtime: { runId: runtimeId }, detectedAt: new Date().toISOString() };
   const bytes = JSON.stringify(marker) + "\n";
   const persist = (directory: string): boolean => {
@@ -30,7 +31,7 @@ export function recordFinalityViolation(root: string, runtimeId: string, violate
   };
   // Write the fixed root latch first; it is independent of the segment's local retention lifetime.
   const latched = persist(root);
-  if (/^\d{8}T\d{6}Z-[0-9a-f]{8}-\d{6}$/.test(violated.name)) {
+  if (violated && /^\d{8}T\d{6}Z-[0-9a-f]{8}-\d{6}$/.test(violated.name)) {
     const directory = path.join(root, "segments", violated.name);
     if (existsSync(directory)) persist(directory);
   }

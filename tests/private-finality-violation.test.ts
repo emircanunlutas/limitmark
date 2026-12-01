@@ -32,3 +32,14 @@ test("latch write failure does not throw through the runtime fail-stop callback"
   assert.equal(recordFinalityViolation(path.join(tmpdir(), "lm-finality-parent-does-not-exist", "child"),
     "12345678-0000-4000-8000-000000000000", { seq: 1, name: "", runId: "" }), false);
 });
+
+test("producer-only violation counters latch an incident without inventing an affected segment", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "lm-finality-counter-latch-"));
+  try {
+    assert.equal(recordFinalityViolation(root, "12345678-0000-4000-8000-000000000000", null), true);
+    const marker = JSON.parse(readFileSync(path.join(root, VIOLATION_MARKER), "utf8"));
+    assert.equal(marker.segment, null);
+    assert.equal(marker.runId, "");
+    assert.equal(marker.source, "producer-counter");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
