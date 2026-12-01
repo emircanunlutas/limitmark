@@ -52,9 +52,21 @@ const BASELINE_SHA256: Readonly<Record<string, string>> = {
   "lab/defense/origin-processes.ts": "55a251f1c5a41813bf3373be0b740a5c52688931fedbf9c0a23fbda951760236",
 };
 
-test("the accepted Slice-1/2 files are byte-identical to the baseline: PB/BA, Boundary, App, replay, the legacy plane entry and its protocol, the Slice-1/2 runners and corpora", () => {
+/**
+ * PR #86 independent acceptance amendment: prevent a purged proof from replaying after wall-clock rollback during a long runtime.
+ * These two files add only the latched ClockFence detection and the fail-closed admission gate. The original baseline hashes remain
+ * above; every other pin is unchanged. The new bytes are pinned just as strictly, and defense-admission.test.ts exercises both PB/BA
+ * replay rejection, latch persistence, and ordinary proofs seven days into a stable runtime. This does not accept the continuous
+ * evidence-finality profile or alter any signing, proof-lifetime, replay-capacity, isolation or producer module-graph rule.
+ */
+const CLOCK_SECURITY_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
+  "defense/core/hop-admission.ts": "30db917c656890a10e2206913e7ab97801877752dbce981ff80afb241e5a8ffd",
+  "defense/core/replay-guard.ts": "37b3955b44a85fe39dd55479f32a10e248f5b43d361d7baa7aa6d258c05f3659",
+};
+
+test("Slice-1/2 files retain exact baseline pins except the reviewed, exactly pinned clock security amendment", () => {
   for (const [file, expected] of Object.entries(BASELINE_SHA256)) {
-    assert.equal(createHash("sha256").update(read(file)).digest("hex"), expected, `${file} changed`);
+    assert.equal(createHash("sha256").update(read(file)).digest("hex"), CLOCK_SECURITY_AMENDMENT_SHA256[file] ?? expected, `${file} changed`);
   }
 });
 
