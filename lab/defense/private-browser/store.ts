@@ -14,24 +14,33 @@ export async function scanStore(root: string): Promise<StoreUsage> {
   const segmentsDir = path.join(root, "segments");
   let bytes = 0;
   let segments = 0;
-  for (const entry of await readdir(segmentsDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    segments++;
-    let files: string[];
-    try {
-      files = await readdir(path.join(segmentsDir, entry.name));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      throw error;
-    }
-    for (const file of files) {
+  const entries = (await readdir(segmentsDir, { withFileTypes: true })).filter(entry => entry.isDirectory());
+  segments = entries.length;
+  let next = 0;
+  // A fixed worker bound keeps mature stores from serializing thousands of filesystem round trips without launching one promise
+  // per file. No cached sizes or directory timestamps are trusted: every scan still observes every retained entry's current size.
+  async function worker(): Promise<void> {
+    while (next < entries.length) {
+      const entry = entries[next++];
+      let files: string[];
       try {
-        bytes += (await lstat(path.join(segmentsDir, entry.name, file))).size;
+        files = await readdir(path.join(segmentsDir, entry.name));
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      for (const file of files) {
+        try {
+          bytes += (await lstat(path.join(segmentsDir, entry.name, file))).size;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
       }
     }
   }
+  // Drain every worker before returning or rejecting; a failed scan cannot leave work overlapping the next refresh.
+  const results = await Promise.allSettled(Array.from({ length: Math.min(8, entries.length) }, worker));
+  for (const result of results) if (result.status === "rejected") throw result.reason;
   const fs = await statfs(root);
   return { bytes, segments, freeBytes: fs.bavail * fs.bsize };
 }
