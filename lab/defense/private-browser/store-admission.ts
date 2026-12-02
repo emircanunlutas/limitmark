@@ -2,7 +2,8 @@ import { performance } from "node:perf_hooks";
 import type { StoreVerdict } from "./segments";
 import { storeVerdict, type StoreLimits, type StoreUsage } from "./store";
 
-// The scan interval is 5 s. Two intervals allow one missed update without extending an old authorization indefinitely.
+// Scans start every 5 s. An observation is replaced before it expires only while scan duration plus scheduling delay stays under
+// 5 s. A slower scan suspends admission from the previous observation's expiry until a fresh result arrives.
 export const STORE_MAX_AGE_MS = 10_000;
 
 type Observation = { started: number; usage: StoreUsage; verdict: StoreVerdict };
@@ -12,6 +13,9 @@ export class StoreAdmission {
   private scanStarted: number | null = null;
   private lastFailure: "not-scanned" | "store-unreadable" | "store-scan-timeout" = "not-scanned";
   private expiry: NodeJS.Timeout | undefined;
+  private schedule: NodeJS.Timeout | undefined;
+  /** A scheduled update arrived while the only scan slot was busy. */
+  private deferred = false;
   private stopped = false;
 
   constructor(
@@ -39,8 +43,30 @@ export class StoreAdmission {
     };
   }
 
+  /**
+   * Starts the first scan and the periodic schedule. The schedule is anchored at the first scan's start, not at its completion, so a
+   * slow first scan cannot push the next one past the first observation's lifetime. Resolves when the first scan settles.
+   */
+  start(intervalMs: number, tick: () => void): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    const first = this.refresh();
+    clearInterval(this.schedule);
+    this.schedule = setInterval(() => {
+      void this.refresh();
+      tick();
+    }, intervalMs);
+    return first;
+  }
+
   async refresh(): Promise<void> {
-    if (this.stopped || this.scanStarted !== null) return;
+    if (this.stopped) return;
+    if (this.scanStarted !== null) {
+      // Defer, never drop, an update that finds the slot busy: it starts when the slot frees. Scans stay serial, at most one waits,
+      // and a deferred scan only follows one that outlasted the schedule, so scans are never more frequent than scheduled.
+      this.deferred = true;
+      return;
+    }
+    this.deferred = false;
     const started = this.now();
     this.scanStarted = started;
     try {
@@ -64,11 +90,13 @@ export class StoreAdmission {
       this.scanStarted = null;
     }
     this.changed();
+    if (this.deferred) void this.refresh();
   }
 
   stop(): void {
     this.stopped = true;
     clearTimeout(this.expiry);
+    clearInterval(this.schedule);
   }
 
   private verdictAt(now: number): StoreVerdict {
