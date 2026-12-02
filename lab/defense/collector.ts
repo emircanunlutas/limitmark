@@ -20,6 +20,7 @@ import {
 import { validateOriginLineage } from "../../defense/core/lineage";
 import { validateL2Lifecycle } from "../../defense/core/l2-lifecycle";
 import type { PlaneAdvisory } from "../../defense/plane/protocol";
+import type { L2StageStats } from "../../defense/plane/l2-stage";
 import type { BoundaryStats } from "../../defense/boundary/protocol";
 import type { AppFinStats } from "../../defense/origin/app-protocol";
 import type { ChannelStats } from "../../defense/core/ledger";
@@ -95,7 +96,7 @@ class Journal {
 }
 
 /** `finality` is present only when the FIN carried an evidence-finality fence (continuous evidence; defense/core/finality.ts). */
-export type PlaneFin = { drained: boolean; channel: ChannelStats; advisory: PlaneAdvisory; finality?: FinalityReport };
+export type PlaneFin = { drained: boolean; channel: ChannelStats; advisory: PlaneAdvisory & { l2?: L2StageStats }; finality?: FinalityReport };
 export type BoundaryFin = { drained: boolean; channel: ChannelStats; stats: BoundaryStats; finality?: FinalityReport };
 export type AppFin = { drained: boolean; channel: ChannelStats; stats: AppFinStats; finality?: FinalityReport };
 

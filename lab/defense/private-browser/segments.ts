@@ -598,6 +598,18 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
     }
     const drained = this.terminalFailure === null && Object.values(this.streams).every(watch => watch.checkpoint?.fin.drained === true);
     const appFin = this.terminalFailure === null ? this.streams.app.checkpoint?.fin : undefined;
+    const planeAdvisory = this.terminalFailure === null ? this.streams.plane.checkpoint?.fin.advisory : undefined;
+    const l2 = planeAdvisory?.l2;
+    const localOpenReads = l2?.localOpenReads;
+    const evaluator = l2?.composer;
+    const errors = evaluator?.error;
+    // These are lifetime counters, recorded only if all fields were observed. They have no finality authority.
+    const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+    const readContinuity = count(localOpenReads) && count(evaluator?.evaluated) && count(evaluator?.shed)
+      && count(errors?.throw) && count(errors?.timeout) && count(errors?.invalid_verdict)
+      ? { localOpenReads, evaluator: { evaluated: evaluator.evaluated, shed: evaluator.shed,
+        errors: { throw: errors.throw, timeout: errors.timeout, invalid_verdict: errors.invalid_verdict } } }
+      : null;
     let mutations: number | null = null;
     if (appFin) {
       mutations = appFin.stats.counters.stateMutations - this.mutationsSeen;
@@ -645,6 +657,7 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
         admissionClosedAt: new Date(segment.admissionClosedAt ?? sealedAt).toISOString(),
         sealedAt: new Date(sealedAt).toISOString(),
         checkpointAttempts: attempts,
+        readContinuity: this.terminalFailure === null ? readContinuity : null,
         // Wall clock movement against the monotonic clock since each verifier started (reported, as in the finite run, not gated).
         clockStepMs: { boundary: this.streams.boundary.checkpoint?.fin.stats.clockStepMs ?? null, app: appFin?.stats.guard.clockStepMs ?? null },
         limits: { segmentMs: limits.segmentMs, maxRecords: limits.maxRecords, softJournalBytes: limits.softJournalBytes },
