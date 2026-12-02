@@ -25,13 +25,15 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { REPOSITORY_ROOT } from "../../evidence/manifest";
 import { staticAssetTargets } from "../browser-scope";
 import { startDefenseChain, type DefenseChain } from "./chain";
 import { createPrivateBrowserIngress } from "./ingress";
 import { recordFinalityViolation } from "./finality-violation";
-import { DEFAULT_SEGMENT_LIMITS, SegmentRouter, type StoreVerdict } from "./segments";
-import { scanStore, storeVerdict, type StoreLimits, type StoreUsage } from "./store";
+import { DEFAULT_SEGMENT_LIMITS, SegmentRouter } from "./segments";
+import { scanStore, type StoreLimits } from "./store";
+import { StoreAdmission, STORE_MAX_AGE_MS } from "./store-admission";
 
 const MIB = 1_048_576;
 const STATUS_INTERVAL_MS = 5_000;
@@ -92,15 +94,18 @@ async function main(port: number, tlsDir: string, root: string, appSlot: string 
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
 
-  let usage: StoreUsage | null = null;
-  let verdict: StoreVerdict = { ok: false, reason: "not-scanned" };
+  let routerStarted = false;
+  const store = new StoreAdmission(storeLimits, () => scanStore(root), () => {
+    if (routerStarted) router.storeChanged();
+    writeStatus();
+  });
   let chain: DefenseChain | undefined;
   let ingress: ReturnType<typeof createPrivateBrowserIngress> | undefined;
   const log = (event: Record<string, unknown>) => console.log(JSON.stringify({ at: new Date().toISOString(), ...event }));
   const router = new SegmentRouter({
     root, gitSha, runtimeId, ...(appSlot && { appPlacement: "isolated-linux-slot" as const }), limits,
     checkpoint: (timeoutMs, fence) => chain ? chain.finish(timeoutMs, fence) : Promise.resolve(),
-    store: () => verdict,
+    store: () => store.verdict(),
     edge: () => ingress?.counts() ?? { tlsErrors: 0, httpRefusals: 0, busyRefusals: 0, evidenceRefusals: 0, admitted: 0 },
     onFailure: detail => {
       log({ event: "runtime-failure", detail: detail.slice(0, 120) });
@@ -128,7 +133,7 @@ async function main(port: number, tlsDir: string, root: string, appSlot: string 
       state, stopReason,
       ingress: ingress ? { ...ingress.counts(), inFlight: ingress.inFlight() } : null,
       evidence: router.status(),
-      store: { ...usage, verdict, limits: storeLimits },
+      store: store.status(),
     };
     try {
       const staged = path.join(root, "status.json.partial");
@@ -137,39 +142,29 @@ async function main(port: number, tlsDir: string, root: string, appSlot: string 
     } catch { /* status is an operational convenience; evidence never depends on it */ }
   }
 
-  let scanning = false;
-  async function refreshStore() {
-    if (scanning) return;
-    scanning = true;
-    try {
-      usage = await scanStore(root);
-      verdict = storeVerdict(usage, storeLimits);
-    } catch {
-      usage = null;
-      verdict = { ok: false, reason: "store-unreadable" };
-    } finally {
-      scanning = false;
-    }
-    router.storeChanged();
-  }
-
   let ticker: NodeJS.Timeout | undefined;
   let watcher: NodeJS.Timeout | undefined;
   try {
     writeStatus();
     chain = await startDefenseChain(router, assets, appSlot);
     ingress = createPrivateBrowserIngress({ port, planePort: chain.plane.port, tls, ledger: router, assets: new Set(assets) });
-    await refreshStore();
+    // A stalled initial scan must not prevent a private listener from reporting protective refusals.
+    await Promise.race([store.refresh(), delay(STORE_MAX_AGE_MS, undefined, { ref: false }), stopped]);
+    routerStarted = true;
     router.start();
     await ingress.listen();
     state = "running";
     log({ ready: true, runtimeId, port, segmentMs: limits.segmentMs, maxRecords: limits.maxRecords, store: storeLimits });
     writeStatus();
-    ticker = setInterval(() => { void refreshStore().then(writeStatus); }, STATUS_INTERVAL_MS);
+    ticker = setInterval(() => {
+      void store.refresh();
+      writeStatus();
+    }, STATUS_INTERVAL_MS);
     watcher = setInterval(() => { if (chain?.exited) stop("service-exited"); }, 100);
   } catch (error) {
     log({ event: "runtime-start-failed", error: (error as Error).name });
     state = "stopped";
+    store.stop();
     await ingress?.close();
     await chain?.stop();
     writeStatus();
@@ -182,6 +177,7 @@ async function main(port: number, tlsDir: string, root: string, appSlot: string 
   writeStatus();
   clearInterval(ticker);
   clearInterval(watcher);
+  store.stop();
   await ingress.close();
   await router.shutdown(reason);
   await chain.stop();
