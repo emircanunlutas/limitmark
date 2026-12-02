@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -111,24 +111,37 @@ test("a lost traversal thread rejects pending scans, never returns a wrong usage
 
 test("invalid traversal replies reject pending scans and the next worker can return exact usage", { timeout: 10_000 }, async () => {
   const root = mkdtempSync(path.join(tmpdir(), "lm-store-reply-"));
-  const storeFile = path.join(root, "store.ts");
-  const workerFile = path.join(root, "store-traversal.mjs");
-  writeFileSync(storeFile, STORE_SOURCE);
-  const fixture = createRequire(__filename)(storeFile) as typeof import("../lab/defense/private-browser/store");
+  const driver = path.join(root, "driver.cjs");
   try {
-    for (const invalid of ["{ id }", "null", "{ id: id + 1, bytes: 0, segments: 0 }", "{ id, bytes: NaN, segments: -1 }"]) {
-      writeFileSync(workerFile, `import { parentPort } from "node:worker_threads";
-        parentPort.on("message", ({ id }) => parentPort.postMessage(${invalid}));`);
-      const pending = [fixture.scanStore(root), fixture.scanStore(root)];
-      await Promise.all(pending.map(scan => assert.rejects(scan, /invalid store traversal reply/)));
-    }
-    writeFileSync(workerFile, TRAVERSAL_SOURCE);
-    mkdirSync(path.join(root, "segments", "segment"), { recursive: true });
-    writeFileSync(path.join(root, "segments", "segment", "journal.jsonl"), "evidence");
-    const usage = await fixture.scanStore(root);
-    assert.deepEqual([usage.bytes, usage.segments], [8, 1]);
+    writeFileSync(path.join(root, "store.ts"), STORE_SOURCE);
+    writeFileSync(path.join(root, "real-traversal.mjs"), TRAVERSAL_SOURCE);
+    writeFileSync(driver, `
+      const assert = require("node:assert/strict");
+      const { copyFileSync, mkdirSync, writeFileSync } = require("node:fs");
+      const path = require("node:path");
+      const { scanStore, stopStoreTraversal } = require("./store.ts");
+      const workerFile = path.join(__dirname, "store-traversal.mjs");
+
+      (async () => {
+        for (const reply of ["{ id }", "null", "{ id: id + 1, bytes: 0, segments: 0 }", "{ id, bytes: NaN, segments: -1 }"]) {
+          writeFileSync(workerFile, 'import { parentPort } from "node:worker_threads";'
+            + 'parentPort.on("message", ({ id }) => parentPort.postMessage(' + reply + '));');
+          const pending = [scanStore(__dirname), scanStore(__dirname)];
+          await Promise.all(pending.map(scan => assert.rejects(scan, /invalid store traversal reply/)));
+        }
+        copyFileSync(path.join(__dirname, "real-traversal.mjs"), workerFile);
+        const segment = path.join(__dirname, "segments", "segment");
+        mkdirSync(segment, { recursive: true });
+        writeFileSync(path.join(segment, "journal.jsonl"), "evidence");
+        const usage = await scanStore(__dirname);
+        assert.deepEqual([usage.bytes, usage.segments], [8, 1]);
+      })().finally(stopStoreTraversal).catch(error => {
+        console.error(error);
+        process.exitCode = 1;
+      });
+    `);
+    execFileSync(process.execPath, ["--import", "tsx", driver], { timeout: 9_000, stdio: "pipe" });
   } finally {
-    await fixture.stopStoreTraversal();
     rmSync(root, { recursive: true, force: true });
   }
 });
