@@ -22,9 +22,11 @@ export type L2StageOptions = {
   wrapLayer?: (layer: Layer) => Layer;
   /** The response bound the front already enforces; an enrollment scan never reads past it. */
   maxResponseBytes: number;
+  /** Continuous private profile only. Exact open reads without enrollment need no evaluator slot. */
+  localOpenReads?: true;
 };
 
-export type L2StageStats = { composer: ComposerStats; occupancy: number; lanes: LanesSnapshot };
+export type L2StageStats = { composer: ComposerStats; occupancy: number; lanes: LanesSnapshot; localOpenReads?: number };
 
 class Observation implements EnrollmentObservation {
   private verdict: ObservationVerdict | null = null;
@@ -67,6 +69,7 @@ class Observation implements EnrollmentObservation {
 export class L2Stage implements L2Port {
   private readonly layer: JourneyLanesLayer;
   private readonly composer: LayerComposer;
+  private localOpenReads = 0;
 
   constructor(readonly lanes: JourneyLanes, private readonly options: L2StageOptions) {
     this.layer = new JourneyLanesLayer(lanes);
@@ -77,6 +80,15 @@ export class L2Stage implements L2Port {
   async decide(request: LayerRequest): Promise<LaneDecision> {
     let cls: OperationClass;
     try { cls = this.lanes.classOf(request.method, request.target); } catch { cls = "unknown"; }
+    if (this.options.localOpenReads && cls === "open" && !isFormRoute(request.method, request.target)) {
+      // L1 already passed. The release-local classifier supplies the normal unconditional open decision.
+      // No token, bucket, ledger, evaluation result or enrollment is needed for this read.
+      const decision: LaneDecision = { class: "open", lane: "open", outcome: "admitted" };
+      this.lanes.record(decision);
+      this.localOpenReads++;
+      return decision;
+    }
+
     let decision: LaneDecision;
     try {
       const outcome = await this.composer.run(request);
@@ -89,9 +101,12 @@ export class L2Stage implements L2Port {
         decision = made; // a ledger refusal: nothing was consumed
       } else {
         decision = failureDecision(cls, outcome.errorKind);
-        // P3: the discarded evaluation already took what it took. It is reported, never returned.
-        if (made?.lane && made.outcome === "admitted") decision = { ...decision, spent: made.lane, dt: made.dt, lvl: made.lvl, lseq: made.lseq };
-        else if (made?.lane && made.outcome === "shed") decision = { ...decision, touched: made.lane, dt: made.dt, lvl: made.lvl, lseq: made.lseq };
+        // P3: preserve a real bucket operation after discarding its verdict. An open read never touched a bucket.
+        const lane = made?.lane;
+        if (lane === "credited" || lane === "unverified") {
+          if (made?.outcome === "admitted") decision = { ...decision, spent: lane, dt: made.dt, lvl: made.lvl, lseq: made.lseq };
+          else if (made?.outcome === "shed") decision = { ...decision, touched: lane, dt: made.dt, lvl: made.lvl, lseq: made.lseq };
+        }
       }
     } catch {
       decision = failureDecision(cls, "throw");
@@ -105,5 +120,10 @@ export class L2Stage implements L2Port {
     return new Observation(this.lanes, decision, context.simulated, context.emit, this.options.maxResponseBytes);
   }
 
-  stats(): L2StageStats { return { composer: this.composer.stats(), occupancy: this.composer.occupancy, lanes: this.lanes.snapshot() }; }
+  stats(): L2StageStats {
+    return {
+      composer: this.composer.stats(), occupancy: this.composer.occupancy, lanes: this.lanes.snapshot(),
+      ...(this.options.localOpenReads && { localOpenReads: this.localOpenReads }),
+    };
+  }
 }

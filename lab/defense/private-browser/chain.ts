@@ -36,7 +36,9 @@ export type DefenseChain = {
   stop(): Promise<void>;
 };
 
-export async function startDefenseChain(sink: CollectorSink, assets: readonly string[], appSlot?: string): Promise<DefenseChain> {
+export async function startDefenseChain(
+  sink: CollectorSink, assets: readonly string[], appSlot: string | undefined, mode: "finite" | "continuous",
+): Promise<DefenseChain> {
   const trust = new HopTrustRoot();
   const { hop, l2 } = BA0_COLLAPSE_LOCAL_V1;
   const limits = { replayCapacity: hop.replayCapacity, bodyDeadlineMs: hop.bodyDeadlineMs };
@@ -94,6 +96,7 @@ export async function startDefenseChain(sink: CollectorSink, assets: readonly st
     });
     plane = await PlaneProcess.start(sink, {
       upstreamPort: boundary.port, hop: trust.planeInit(hop.pbLifetimeMs), l2, egressTimeoutMs: 6_000, assets: [...assets], authorizationPage: true,
+      ...(mode === "continuous" && { localOpenReads: true }),
     }, 20_000, PLANE_L2_ENTRY);
   } catch (error) {
     await stop();

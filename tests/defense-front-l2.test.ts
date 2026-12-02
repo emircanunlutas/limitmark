@@ -18,6 +18,7 @@ type Rig = Awaited<ReturnType<typeof rig>>;
 async function rig(options: {
   config?: Partial<LanesConfig>; wrapLayer?: (layer: Layer) => Layer; stageComposer?: { timeoutMs?: number; maxConcurrent?: number };
   verdictOverride?: VerdictOverridePort; upstream?: http.Server; layer?: Layer; maxResponseBytes?: number; egressTimeoutMs?: number;
+  localOpenReads?: true;
 } = {}) {
   const planeEvents: PlaneEvent[] = [];
   const originEvents: OriginEvent[] = [];
@@ -29,7 +30,9 @@ async function rig(options: {
     filterBits: 2 ** 14, filterHashes: 7, epochMs: 60_000, credited: { capacity: 8, refillPerSecond: 4 }, unverified: { capacity: 3, refillPerSecond: 0.001 },
     maxUses: 3, ledgerCapacity: 9_000, mono: () => performance.now(), key: Buffer.alloc(32, 3), ...options.config,
   });
-  const stage = new L2Stage(lanes, { wrapLayer: options.wrapLayer, composer: options.stageComposer, maxResponseBytes: options.maxResponseBytes ?? 1_048_576 });
+  const stage = new L2Stage(lanes, {
+    wrapLayer: options.wrapLayer, composer: options.stageComposer, maxResponseBytes: options.maxResponseBytes ?? 1_048_576, localOpenReads: options.localOpenReads,
+  });
   let seq = 0;
   const front = createFront({
     upstream: { host: "127.0.0.1", port: upstreamPort }, l2: stage, verdictOverride: options.verdictOverride, layer: options.layer,
@@ -216,6 +219,134 @@ test("P3 at the front: a decision the composer discards (a late verdict) has alr
     assert.equal(r.lanes.snapshot().unverified.admitted, 1, "the token the discarded decision took was not returned");
     assert.ok(decided.lvl !== undefined && decided.lvl <= 2_000_000 + 10, "the recorded level shows the consumption");
     cleanly(r, id, reply);
+  } finally { await r.close(); }
+});
+
+test("a computed but late form-read decision degrades without a bucket spend or enrollment", async () => {
+  let finishEvaluation = () => {};
+  const r = await rig({
+    wrapLayer: inner => ({
+      id: inner.id,
+      evaluate(request) {
+        const verdict = inner.evaluate(request);
+        return new Promise<LayerVerdict>(resolve => { finishEvaluation = () => { void Promise.resolve(verdict).then(resolve); }; });
+      },
+    }),
+    stageComposer: { timeoutMs: 30 },
+  });
+  try {
+    const id = nonce();
+    const reply = await send(r.port, "GET", "/test-talep-et", { "x-ba0-nonce": id });
+    assert.equal(reply.status, 200);
+    cleanly(r, id, reply);
+    const events = r.eventsFor(id);
+    const decision = events.find(event => event.kind === "L2_DECIDED");
+    assert.equal(decision?.outcome, "degraded");
+    assert.equal(decision.spent, undefined);
+    assert.equal(decision.touched, undefined);
+    assert.equal(events.find(event => event.kind === "L2_ENROLL_SKIPPED")?.skipReason, "degraded");
+    assert.equal(r.stage.stats().composer.error.timeout, 1);
+    assert.deepEqual(r.lanes.snapshot().spentOnDiscard, { credited: 0, unverified: 0 });
+  } finally {
+    finishEvaluation();
+    await r.close();
+  }
+});
+
+test("P3 in both stateful lanes: a discarded credited admission stays spent and a discarded lane shed stays touched", async () => {
+  // Only the POST verdicts are late: the render enrolls normally, then each POST decision is computed and discarded.
+  const latePosts = (inner: Layer): Layer => ({
+    id: inner.id,
+    evaluate(request) {
+      const verdict = inner.evaluate(request);
+      if (request.method !== "POST") return verdict;
+      return new Promise<LayerVerdict>(resolve => { setTimeout(() => { void Promise.resolve(verdict).then(resolve); }, 750); });
+    },
+  });
+  const r = await rig({ wrapLayer: latePosts, stageComposer: { timeoutMs: 250, maxConcurrent: 8 }, config: { unverified: { capacity: 1, refillPerSecond: 0.001 } } });
+  try {
+    const renderId = nonce();
+    const render = await send(r.port, "GET", "/test-talep-et", { "x-ba0-nonce": renderId });
+    assert.ok(r.eventsFor(renderId).some(event => event.kind === "L2_ENROLLED"), "the render was enrolled");
+    const post = async (token: string) => {
+      const id = nonce();
+      const reply = await send(r.port, "POST", "/api/public-inquiries", postHeaders(r.port, id), form(token, r.port));
+      assert.equal(reply.status, 503);
+      cleanly(r, id, reply);
+      return r.eventsFor(id).find(event => event.kind === "L2_DECIDED")!;
+    };
+    const credited = await post(TOKEN.exec(render.body)![1]);
+    assert.deepEqual([credited.outcome, credited.l2ErrorKind, credited.lane, credited.spent, credited.touched], ["error", "timeout", null, "credited", undefined]);
+    assert.ok(credited.dt !== undefined && credited.lvl !== undefined && credited.lseq === 1, "the spend carries the credited bucket's own record");
+    const unverified = await post("U".repeat(43));
+    assert.deepEqual([unverified.outcome, unverified.lane, unverified.spent, unverified.touched], ["error", null, "unverified", undefined]);
+    const shed = await post("V".repeat(43));
+    assert.deepEqual([shed.outcome, shed.l2ErrorKind, shed.lane, shed.spent, shed.touched], ["error", "timeout", null, undefined, "unverified"]);
+    assert.ok(shed.lseq === 2, "the touch carries the unverified bucket's own record");
+    const lanes = r.lanes.snapshot();
+    assert.deepEqual([lanes.credited.admitted, lanes.unverified.admitted, lanes.unverified.shed], [1, 1, 1]);
+    assert.deepEqual(lanes.spentOnDiscard, { credited: 1, unverified: 1 });
+  } finally { await r.close(); }
+});
+
+test("the continuous private read mode decides only exact enrollment-ineligible open reads locally; forms, other reads and mutations keep the evaluator", async () => {
+  const ASSET = "/_next/static/chunks/local-read.js";
+  let late = false;
+  const evaluated: string[] = [];
+  const observed = (inner: Layer): Layer => ({
+    id: inner.id,
+    evaluate(request) {
+      evaluated.push(`${request.method} ${request.target}`);
+      const verdict = inner.evaluate(request);
+      return late ? new Promise<LayerVerdict>(resolve => { setTimeout(() => { void Promise.resolve(verdict).then(resolve); }, 750); }) : verdict;
+    },
+  });
+  // A permissive Layer 1 stands in for a widened route table, so that reads the release does not classify as open reach Layer 2.
+  const r = await rig({
+    wrapLayer: observed, stageComposer: { timeoutMs: 250 }, localOpenReads: true,
+    config: { openAssets: new Set([ASSET]), authorizationPage: true, unverified: { capacity: 8, refillPerSecond: 0.001 } },
+    layer: { id: "a7.shape-gate", evaluate: () => ({ kind: "pass" }) },
+  });
+  try {
+    const exchange = async (method: string, target: string, body?: string) => {
+      const id = nonce();
+      const reply = await send(r.port, method, target, method === "POST" ? postHeaders(r.port, id) : { "x-ba0-nonce": id }, body);
+      cleanly(r, id, reply);
+      const events = r.eventsFor(id);
+      return { reply, events, decided: events.find(event => event.kind === "L2_DECIDED")! };
+    };
+    const local = ["/", "/gizlilik", "/test-talep-et/tesekkurler", "/test-yetkilendirmesi", ASSET];
+    for (const target of local) {
+      const { decided } = await exchange("GET", target);
+      assert.deepEqual([decided.outcome, decided.lane], ["admitted", "open"], target);
+    }
+    const formRead = await exchange("GET", "/test-talep-et?hizmet=web");
+    assert.ok(formRead.events.some(event => event.kind === "L2_ENROLLED"), "the form read was evaluated and enrolled");
+    for (const target of ["/?x=1", "/gizlilik/", ASSET + "?v=1", "/admin"]) {
+      const { decided } = await exchange("GET", target);
+      assert.deepEqual([decided.outcome, decided.lane], ["admitted", "unverified"], `${target} is another read: its own lane, not the open one`);
+    }
+    const mutation = await exchange("POST", "/api/public-inquiries", form("W".repeat(43), r.port));
+    assert.equal(mutation.decided.lane, "unverified");
+    assert.deepEqual(evaluated, ["GET /test-talep-et?hizmet=web", "GET /?x=1", "GET /gizlilik/", `GET ${ASSET}?v=1`, "GET /admin", "POST /api/public-inquiries"]);
+    assert.equal(r.lanes.snapshot().unverified.takes, 5, "the bucket saw exactly the reads and the mutation the evaluator decided");
+
+    // From here every evaluator verdict is late. The eligible reads still do not wait for it; everything else fails exactly as before.
+    late = true;
+    for (const target of ["/", ASSET]) {
+      const { decided } = await exchange("GET", target);
+      assert.deepEqual([decided.outcome, decided.lane], ["admitted", "open"], `${target} while the evaluator is late`);
+    }
+    const degraded = await exchange("GET", "/test-talep-et");
+    assert.equal(degraded.decided.outcome, "degraded");
+    assert.equal(degraded.events.find(event => event.kind === "L2_ENROLL_SKIPPED")?.skipReason, "degraded");
+    const stalled = await exchange("GET", "/admin");
+    assert.deepEqual([stalled.reply.status, stalled.decided.outcome, stalled.decided.lane], [503, "error", null]);
+    const stats = r.stage.stats();
+    assert.equal(stats.localOpenReads, local.length + 2);
+    assert.equal(stats.composer.evaluated, evaluated.length);
+    assert.equal(evaluated.length, 8);
+    assert.equal(stats.lanes.decisions["open.open.admitted"], local.length + 2 + 1, "a local decision is recorded like an evaluated one");
   } finally { await r.close(); }
 });
 

@@ -42,7 +42,7 @@ async function run(port: number, tlsDir: string, evidenceDir: string, appSlot?: 
   let result: { reason: StopReason; drained: boolean; mutations: number | null; edge: IngressCounts } | undefined;
   let journal: Awaited<ReturnType<Collector["closeJournal"]>>;
   try {
-    chain = await startDefenseChain(collector, assets, appSlot);
+    chain = await startDefenseChain(collector, assets, appSlot, "finite");
     ingress = createPrivateBrowserIngress({ port, planePort: chain.plane.port, tls, ledger: runLedger(collector, runId), assets: new Set(assets) });
     await ingress.listen();
     console.log(JSON.stringify({ ready: true, runId, port, windowMs: WINDOW_MS, maxRequests: MAX_REQUESTS }));

@@ -79,6 +79,9 @@ export function startPlane(deps: PlaneRuntimeDeps = {}): PlaneRuntimeHandle {
         const assets = raw.assets ?? [];
         const openAssets = validateStaticAssets(assets);
         if (raw.authorizationPage !== undefined && raw.authorizationPage !== true) throw new Error("invalid authorization page opt-in");
+        if (raw.localOpenReads !== undefined && (raw.localOpenReads !== true || raw.ingress !== undefined)) {
+          throw new Error("invalid continuous private read mode");
+        }
         const assetGate = assets.length > 0 ? new StaticAssetGate(gate, assets) : gate;
         const browserGate = raw.authorizationPage === true ? new AuthorizationPageGate(assetGate) : assetGate;
         const semantic = new SemanticGate(browserGate);
@@ -89,7 +92,9 @@ export function startPlane(deps: PlaneRuntimeDeps = {}): PlaneRuntimeHandle {
           filterBits: raw.l2.filterBits, filterHashes: raw.l2.filterHashes, epochMs: raw.l2.epochMs, credited: raw.l2.credited, unverified: raw.l2.unverified,
           maxUses: raw.l2.maxUses, ledgerCapacity: raw.l2.ledgerCapacity, mono: () => performance.now(), key: randomBytes(32), openAssets, authorizationPage: raw.authorizationPage,
         });
-        stage = new L2Stage(lanes, { composer: raw.l2.stage, wrapLayer: deps.wrapL2, maxResponseBytes: MAX_RESPONSE_BYTES });
+        stage = new L2Stage(lanes, {
+          composer: raw.l2.stage, wrapLayer: deps.wrapL2, maxResponseBytes: MAX_RESPONSE_BYTES, localOpenReads: raw.localOpenReads,
+        });
         front = createFront({
           upstream: { host: "127.0.0.1", port: raw.upstreamPort }, emit: (event) => { finality.observe(event); return ch.emit(event); }, admit: (nonce) => finality.admit(nonce), layer: l1, hop, l2: stage, verdictOverride: deps.verdictOverride,
           composer: raw.composer, bodyDeadlineMs: raw.bodyDeadlineMs, egressTimeoutMs: raw.egressTimeoutMs, maxResponseBytes: MAX_RESPONSE_BYTES, ingress: raw.ingress,

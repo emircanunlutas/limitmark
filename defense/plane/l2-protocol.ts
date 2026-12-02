@@ -6,8 +6,8 @@
  * no field that turns it off, and `PlaneL2Init.l2` is required.
  */
 import type { ChannelStats } from "../core/ledger";
-import type { LanesSnapshot } from "../core/lanes";
 import type { ComposerStats } from "../core/composer";
+import type { L2StageStats } from "./l2-stage";
 import type { PlaneAdvisory, PlaneHopInit, PlaneInit } from "./protocol";
 import type { ConnectionStats, ExternalStats, FrontStats, HopStats } from "./front";
 import type { Tick } from "../core/telemetry";
@@ -44,6 +44,8 @@ export type PlaneL2Init = PlaneInit & {
   assets?: readonly string[];
   /** Browser delivery only: opt in to the exact public authorization document. */
   authorizationPage?: true;
+  /** Continuous private composition only. The evaluator stays in use for all other operations. */
+  localOpenReads?: true;
 };
 
 /** One 1-second plane tick: exact monotonic counters and bounded gauges. Observation only; no layer or lane ever reads any of it. */
@@ -59,13 +61,13 @@ export type PlaneTickData = {
   l1Occupancy: number;
   l1: { evaluated: number; grammarParses: number };
   hop: HopStats;
-  l2: { composer: ComposerStats; occupancy: number; lanes: LanesSnapshot };
+  l2: L2StageStats;
   channel: ChannelStats;
 };
 export type PlaneTick = Tick<PlaneTickData>;
 
 export type PlaneL2Advisory = PlaneAdvisory & {
-  l2: { composer: ComposerStats; occupancy: number; lanes: LanesSnapshot };
+  l2: L2StageStats;
   /** True only when a harness-only verdict-override implementation was injected. A normal entry always reports false. */
   overrideInjected: boolean;
   channelNow: ChannelStats;

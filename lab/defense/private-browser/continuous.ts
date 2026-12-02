@@ -145,7 +145,7 @@ async function main(port: number, tlsDir: string, root: string, appSlot: string 
   let watcher: NodeJS.Timeout | undefined;
   try {
     writeStatus();
-    chain = await startDefenseChain(router, assets, appSlot);
+    chain = await startDefenseChain(router, assets, appSlot, "continuous");
     ingress = createPrivateBrowserIngress({ port, planePort: chain.plane.port, tls, ledger: router, assets: new Set(assets) });
     // The scan and status schedule starts with the first scan. A stalled initial scan must not prevent a private listener from
     // reporting protective refusals.
