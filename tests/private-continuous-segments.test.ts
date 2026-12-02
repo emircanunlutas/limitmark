@@ -578,6 +578,47 @@ test("a checkpoint without answers or with a mutation is incomplete", async () =
   } finally { mutated.cleanup(); }
 });
 
+test("a sealed segment carries the Plane's read-continuity counters from its own checkpoint, and null when any counter is unobserved", { timeout: 30_000 }, async () => {
+  const l2 = (localOpenReads: unknown, timeout: unknown = 1) => ({ localOpenReads, composer: { evaluated: 7, shed: 2, error: { throw: 0, timeout, invalid_verdict: 0 } } });
+  // One checkpoint per segment, in seal order: two observed samples, then a Plane without the mode, a malformed counter and no L2 advisory.
+  const advisories = [{ l2: l2(5) }, { l2: l2(9, 2) }, { l2: l2(undefined) }, { l2: l2(11, 1.5) }, {}];
+  const h = harness({
+    limits: { maxRecords: 1 },
+    checkpoint: ({ router, call, fence, channel, sent, producers }) => {
+      router.planeFinished({ drained: true, channel: channel(sent.plane), advisory: advisories[call - 1] as never, finality: producers.plane.fence(fence) });
+      router.boundaryFinished({ drained: true, channel: channel(sent.boundary), stats: { clockStepMs: 0 } as never, finality: producers.boundary.fence(fence) });
+      router.appFinished({
+        drained: true, channel: channel(sent.app), stats: { counters: { stateMutations: 0 }, guard: { clockStepMs: 0 } } as never, finality: producers.app.fence(fence),
+      });
+    },
+  });
+  let stopped = false;
+  try {
+    h.router.start();
+    for (let index = 0; index < advisories.length; index++) {
+      assert.ok(h.refused().receipt);
+      // This reservation rotated the previous full segment: its seal (and checkpoint) completes before the next request.
+      for (const end = Date.now() + 10_000; index > 0 && h.summaries().length < index;) {
+        if (Date.now() > end) throw new Error(`segment ${index} was not sealed`);
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+    }
+    stopped = true;
+    await h.router.shutdown("operator");
+    const summaries = h.summaries();
+    assert.deepEqual(summaries.map(summary => [summary.complete, summary.continuous.segment]), advisories.map((_, index) => [true, index + 1]));
+    assert.equal(h.checkpoints, advisories.length);
+    assert.deepEqual(summaries.map(summary => (summary.continuous as { readContinuity?: unknown }).readContinuity), [
+      { localOpenReads: 5, evaluator: { evaluated: 7, shed: 2, errors: { throw: 0, timeout: 1, invalid_verdict: 0 } } },
+      { localOpenReads: 9, evaluator: { evaluated: 7, shed: 2, errors: { throw: 0, timeout: 2, invalid_verdict: 0 } } },
+      null, null, null,
+    ]);
+  } finally {
+    if (!stopped) await h.router.shutdown("operator").catch(() => undefined);
+    h.cleanup();
+  }
+});
+
 test("an idle segment is not rotated, and a full segment waits behind two unsealed ones", async () => {
   const idle = harness({ limits: { segmentMs: 30 } });
   try {

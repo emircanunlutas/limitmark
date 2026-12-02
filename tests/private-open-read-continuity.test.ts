@@ -1,17 +1,20 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { readdirSync, readFileSync } from "node:fs";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import path from "node:path";
 import { test } from "node:test";
 import { FORM_ROUTE_TARGETS } from "../defense/core/enrollment";
 import type { PlaneEvent } from "../defense/core/ledger";
 import { NONCE_HEADER } from "../defense/core/types";
 import { newNonce } from "../lab/defense/client";
+import { BA0_COLLAPSE_LOCAL_V1 } from "../lab/defense/collapse-thresholds";
 import type { CollectorSink } from "../lab/defense/collector";
 import { CollapseController } from "../lab/defense/collapse/controller";
 import { NextAppProcess } from "../lab/defense/field-processes";
-import { PLANE_L2_ENTRY, PlaneProcess } from "../lab/defense/plane-process";
+import { HopTrustRoot } from "../lab/defense/hop-keys";
+import { PLANE_L2_ENTRY, PlaneProcess, type PlaneStartOptions } from "../lab/defense/plane-process";
 import { startDefenseChain } from "../lab/defense/private-browser/chain";
 
 const ASSET = "/_next/static/chunks/continuity.js";
@@ -109,4 +112,57 @@ test("continuous private open reads retain local enforcement while the journey e
   } finally {
     await Promise.all([continuous.stop(), finite.stop()]);
   }
+});
+
+const quietSink = (): CollectorSink => ({
+  ingestFrame: () => 0, ingestBoundaryFrame: () => 0, ingestAppFrame: () => 0,
+  planeFinished: () => {}, boundaryFinished: () => {}, appFinished: () => {}, planeExited: () => {}, boundaryExited: () => {}, appExited: () => {},
+});
+
+test("the real Plane accepts the continuous private read mode only as exactly true and never beside a public ingress bind", { timeout: 60_000 }, async t => {
+  const upstream = net.createServer(socket => socket.destroy());
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  t.after(() => new Promise<void>(resolve => upstream.close(() => resolve())));
+  const probe = net.createServer();
+  probe.listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const ingress = { ip: "127.0.0.1", port: (probe.address() as AddressInfo).port };
+  await new Promise<void>(resolve => probe.close(() => resolve()));
+  const base: PlaneStartOptions = {
+    upstreamPort: (upstream.address() as AddressInfo).port, hop: new HopTrustRoot().planeInit(BA0_COLLAPSE_LOCAL_V1.hop.pbLifetimeMs),
+    l2: BA0_COLLAPSE_LOCAL_V1.l2, egressTimeoutMs: 1_000, assets: [ASSET],
+  };
+  for (const invalid of [{ localOpenReads: true, ingress }, { localOpenReads: false }, { localOpenReads: "true" }, { localOpenReads: 1 }]) {
+    const started = await PlaneProcess.start(quietSink(), { ...base, ...invalid } as never, 20_000, PLANE_L2_ENTRY).catch((error: unknown) => error);
+    if (started instanceof PlaneProcess) await started.stop(); // a regression must fail this test, never leave a Plane running
+    assert.match(started instanceof Error ? started.message : "started", /exited before it was ready|did not become ready/,
+      `the init ${JSON.stringify(invalid)} must fail closed before any listener exists`);
+  }
+  // The same bind without the mode starts, so the refusal above is the mode guard and not the bind.
+  const bound = await PlaneProcess.start(quietSink(), { ...base, ingress }, 20_000, PLANE_L2_ENTRY);
+  try {
+    const fin = await bound.finish(3_000);
+    assert.ok(fin?.advisory.l2);
+    assert.equal(fin.advisory.l2.localOpenReads, undefined);
+  } finally { await bound.stop(); }
+  const local = await PlaneProcess.start(quietSink(), { ...base, localOpenReads: true }, 20_000, PLANE_L2_ENTRY);
+  try {
+    assert.equal((await local.finish(3_000))?.advisory.l2?.localOpenReads, 0);
+  } finally { await local.stop(); }
+});
+
+test("each private-browser launcher composes its own mode exactly once, and only the continuous chain sets the local read mode", () => {
+  const root = path.join(__dirname, "..");
+  const code = (file: string) => readFileSync(file, "utf8").replace(/\r\n/g, "\n").replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`])\/\/.*$/gm, "$1");
+  const modes = (file: string) => [...code(path.join(root, file)).matchAll(/\bstartDefenseChain\(([^)]*)\)/g)].map(call => call[1].split(",").at(-1)!.trim());
+  assert.deepEqual(modes("lab/defense/private-browser/continuous.ts"), ["\"continuous\""]);
+  assert.deepEqual(modes("lab/defense/private-browser/run.ts"), ["\"finite\""]);
+  const sources = (directory: string): string[] => readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
+    const full = path.join(directory, entry.name);
+    return entry.isDirectory() ? sources(full) : /\.[cm]?[jt]s$/.test(entry.name) ? [full] : [];
+  });
+  const setters = ["defense", "lab"].flatMap(directory => sources(path.join(root, directory)))
+    .filter(file => /\blocalOpenReads\s*:\s*true\b/.test(code(file))).map(file => path.relative(root, file).replace(/\\/g, "/"));
+  assert.deepEqual(setters, ["lab/defense/private-browser/chain.ts"]);
 });
