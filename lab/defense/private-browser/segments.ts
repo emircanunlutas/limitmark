@@ -211,6 +211,8 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
   reserve(meta: RequestMeta): { nonce: string; receipt: string } | null {
     // A segment that reached a budget closes when the NEXT request arrives, so the ingress has already counted every request it recorded
     // (the edge counts of a segment are exact) and the collector never reaches its own capacity refusal.
+    // Enforce expiry even if the request runs before a due timer.
+    if (this.open && !this.options.store().ok) this.closeAdmission("evidence-storage");
     const full = this.open;
     if (full && full.collector.size >= this.options.limits.maxRecords) this.closeAdmission("segment-records");
     else if (full && full.collector.journalBytes >= this.options.limits.softJournalBytes) this.closeAdmission("segment-journal");
@@ -498,8 +500,9 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
   }
 
   private suspend(suspension: Suspension, detail?: string): void {
-    if (this.suspension !== suspension) this.options.log?.({ event: "admission-suspended", suspension, ...(detail && { detail }) });
+    if (this.suspension === suspension) return;
     this.suspension = suspension;
+    this.options.log?.({ event: "admission-suspended", suspension, ...(detail && { detail }) });
   }
 
   private closeAdmission(reason: CloseReason): void {

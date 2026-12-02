@@ -87,7 +87,7 @@ function harness(options: {
   return {
     root, router, edge, failures, violations, fences, sent, producers, answer, producerViolations,
     get checkpoints() { return checkpoints; },
-    setStore(next: StoreVerdict) { verdict = next; router.storeChanged(); },
+    setStore(next: StoreVerdict, notify = true) { verdict = next; if (notify) router.storeChanged(); },
     holdCheckpoints() { hold = true; },
     releaseCheckpoint() { hold = false; release?.(); },
     /** A frame from the fake Plane: every event passes its finality bookkeeping first, as in defense/plane/runtime.ts. */
@@ -519,6 +519,25 @@ test("without an open segment the ledger refuses; admission resumes when the sto
     const [only] = h.summaries();
     assert.deepEqual([only.complete, only.reason, only.requests], [true, "evidence-storage", 1]);
     assert.equal(h.router.totals.refusals.suspended, 2);
+  } finally { h.cleanup(); }
+});
+
+test("the first request after expiry refuses even before the router receives a store update", async () => {
+  const h = harness();
+  try {
+    h.router.start();
+    assert.ok(h.refused().receipt);
+    h.setStore({ ok: false, reason: "store-stale" }, false);
+    assert.equal(h.router.status().admission, "open");
+    assert.equal(h.refused().receipt, null);
+    assert.deepEqual([h.router.status().admission, h.router.status().suspension], ["refusing", "evidence-storage"]);
+    h.setStore({ ok: true });
+    assert.ok(h.refused().receipt);
+    await h.router.shutdown("operator");
+    assert.deepEqual(h.summaries().map(s => [s.complete, s.reason, s.requests]), [
+      [true, "evidence-storage", 1],
+      [true, "operator", 1],
+    ]);
   } finally { h.cleanup(); }
 });
 
