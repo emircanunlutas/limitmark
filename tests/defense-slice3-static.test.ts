@@ -79,12 +79,21 @@ const FINALITY_FENCE_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
   "defense/boundary/protocol.ts": "b764f762f343ae4b781685b0274c39f9082bbdb157cab77811090e08412c63c2",
 };
 
-test("Slice-1/2 files retain exact baseline pins except the reviewed, exactly pinned clock security and evidence-finality amendments", () => {
+/** Private read-only scope check and proof-bound refusal accounting. Other profiles retain the prior admission policy. */
+const READ_SCOPE_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
+  "defense/boundary/boundary.ts": "d9f6888cffba379fc321399dcf428e1cdc4ea2a30ada00491d5b6f7150d22db4",
+  "defense/boundary/main.ts": "4214c31ff091a9a5bc352673e983849ac3499578df12c854df76172a7c4b87dc",
+  "defense/boundary/protocol.ts": "beecf5bd42a8eb1038a9b532e99c2f72a2c47bfd6f7643331867819fbf680a08",
+  "defense/core/lineage.ts": "783d7cfe44289a22c05363d073b4407d73c393bc1c4918d410f1128f56aff40c",
+};
+
+test("Slice-1/2 files retain exact baseline pins outside the explicitly pinned amendments", () => {
   for (const [file, expected] of Object.entries(BASELINE_SHA256)) {
-    const pinned = FINALITY_FENCE_AMENDMENT_SHA256[file] ?? CLOCK_SECURITY_AMENDMENT_SHA256[file] ?? expected;
+    const pinned = READ_SCOPE_AMENDMENT_SHA256[file] ?? FINALITY_FENCE_AMENDMENT_SHA256[file] ?? CLOCK_SECURITY_AMENDMENT_SHA256[file] ?? expected;
     assert.equal(createHash("sha256").update(read(file)).digest("hex"), pinned, `${file} changed`);
   }
   for (const file of Object.keys(FINALITY_FENCE_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256, `${file} amends a baseline pin`);
+  for (const file of Object.keys(READ_SCOPE_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256, `${file} amends a baseline pin`);
 });
 
 test("the evidence-finality amendment of the Boundary can only add unattributed refusals", () => {

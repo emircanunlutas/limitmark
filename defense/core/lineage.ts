@@ -13,7 +13,7 @@
  * range, so they can never satisfy a protected identity. Rules gated on the streams being present (a Slice-1 run has none).
  */
 import {
-  NEXT_APP_KINDS, NEXT_BOUNDARY_KINDS, ORACLE_HOP_BASE,
+  boundaryReadScopeRefused, NEXT_APP_KINDS, NEXT_BOUNDARY_KINDS, ORACLE_HOP_BASE,
   type Anomaly, type AnomalyCode, type AppEvent, type AppEventKind, type BoundaryEvent, type BoundaryEventKind, type LifecycleView,
 } from "./ledger";
 
@@ -111,9 +111,12 @@ export function validateOriginLineage(view: LifecycleView, final: boolean): Anom
   if (lane === "protected") {
     if (hops.some((hop) => hop >= ORACLE_HOP_BASE)) add("hop_range_violation", "oracle-range hop in a protected lane");
     if (final && attempted && !issuedPb && !planeFailed) add("missing_transition", "PROOF_ISSUED");
-    if (rejected) add("boundary_rejected_plane_egress", rejected.reason ?? "unknown");
+    const scopeRefused = rejected?.reason === "ob.read_scope_denied" && boundaryReadScopeRefused(view);
+    if (rejected && (rejected.reason !== "ob.read_scope_denied" || (final && !scopeRefused))) {
+      add("boundary_rejected_plane_egress", rejected.reason ?? "unknown");
+    }
     if (admitted && (!attempted || !issuedPb || admitted.hop !== attempted.seq || admitted.pbTag !== issuedPb.pbTag)) add("boundary_hop_mismatch", "ADMITTED does not match the plane's hop/proof");
-    if (final && planeResponded && !admitted) add("plane_egress_not_admitted", "plane saw a response with no boundary admission");
+    if (final && planeResponded && !admitted && !scopeRefused) add("plane_egress_not_admitted", "plane saw a response with no boundary admission");
   } else {
     if (hops.some((hop) => hop < ORACLE_HOP_BASE)) add("hop_range_violation", "plane-range hop in a positive control");
   }

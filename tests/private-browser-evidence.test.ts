@@ -45,6 +45,32 @@ const journal = encode(fixture);
 const summary = sealed(journal);
 const observations = [{ receipt: runId + ".r1", status: 200 }, { receipt: runId + ".r2", status: 404 }];
 
+test("classifies a scoped Boundary refusal only with matching proof and no downstream activity", () => {
+  const tag = "c".repeat(16);
+  const rows = fixture.filter(row => row.rid !== "r1" || row.src === "p" || row.src === "h").map(row => {
+    if (row.rid !== "r1") return row;
+    if (row.k === "PROOF_ISSUED") return { ...row, pb: tag };
+    return row.status === 200 ? { ...row, status: 403 } : row;
+  }).concat([
+    { src: "b", rid: "r1", seq: 1, k: "BOUNDARY_ARRIVED" },
+    { src: "b", rid: "r1", seq: 2, k: "BOUNDARY_REJECTED", hop: 6, pb: tag, reason: "ob.read_scope_denied" },
+    { src: "b", rid: "r1", seq: 3, k: "BOUNDARY_RESPONDED", status: 403 },
+  ]);
+  const decisionFor = (input: Row[]) => {
+    const bytes = encode(input);
+    return reconcilePrivateBrowser(sealed(bytes), bytes, [{ receipt: observations[0].receipt, status: 403 }]).matches[0].decision;
+  };
+  assert.equal(decisionFor(rows), "boundary-read-scope-refusal");
+  for (const changed of [
+    rows.filter(row => row.k !== "PROOF_ISSUED"),
+    rows.map(row => row.k === "BOUNDARY_REJECTED" ? { ...row, hop: 7 } : row),
+    rows.map(row => row.k === "BOUNDARY_REJECTED" ? { ...row, reason: "ob.proof_malformed" } : row),
+    rows.map(row => row.k === "BOUNDARY_REJECTED" ? { ...row, pb: "d".repeat(16) } : row),
+    rows.concat({ src: "a", rid: "r1", seq: 1, k: "APP_ADMITTED" }),
+    rows.concat({ src: "b", rid: "r1", seq: 4, k: "APP_PROOF_ISSUED" }),
+  ]) assert.equal(decisionFor(changed), "other-plane-response");
+});
+
 test("joins independent client receipts across out-of-order defensive streams", () => {
   assert.deepEqual(reconcilePrivateBrowser(summary, journal, observations).matches, [
     { rid: "r1", scenario: "document", status: 200, decision: "application-response" },

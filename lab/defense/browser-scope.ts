@@ -9,11 +9,9 @@
  */
 import { readdirSync, statSync } from "node:fs";
 import path from "node:path";
-import { AUTHORIZATION_PAGE_TARGET } from "../../defense/core/types";
-import { FORM_ROUTE_TARGETS } from "../../defense/core/enrollment";
 import { validateStaticAssets } from "../../defense/layers/a7-static-assets";
 
-export const READ_ONLY_PAGE_TARGETS: readonly string[] = Object.freeze(["/", "/gizlilik", "/test-talep-et/tesekkurler", ...FORM_ROUTE_TARGETS, AUTHORIZATION_PAGE_TARGET]);
+export { READ_ONLY_PAGE_TARGETS } from "../../defense/core/read-only-scope";
 
 /** Equals the plane's and the boundary's relayed response bound (pinned by a test). */
 export const MAX_RELAYED_ASSET_BYTES = 1_048_576;

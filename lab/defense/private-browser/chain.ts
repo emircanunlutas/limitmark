@@ -88,10 +88,10 @@ export async function startDefenseChain(sink: CollectorSink, assets: readonly st
       await once(relay, "listening");
       appPort = (relay.address() as net.AddressInfo).port;
     }
-    // The same Slice-2 boundary entry as origin-processes.ts (pinned byte-identical), through a handle that can carry a fence.
-    boundary = await ChainBoundaryProcess.start(sink, trust.boundaryInit(appPort, {
-      ...limits, forwardTimeoutMs: 5_000, baLifetimeMs: hop.baLifetimeMs,
-    }));
+    boundary = await ChainBoundaryProcess.start(sink, {
+      ...trust.boundaryInit(appPort, { ...limits, forwardTimeoutMs: 5_000, baLifetimeMs: hop.baLifetimeMs }),
+      readOnlyAssets: assets,
+    });
     plane = await PlaneProcess.start(sink, {
       upstreamPort: boundary.port, hop: trust.planeInit(hop.pbLifetimeMs), l2, egressTimeoutMs: 6_000, assets: [...assets], authorizationPage: true,
     }, 20_000, PLANE_L2_ENTRY);

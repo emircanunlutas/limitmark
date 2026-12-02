@@ -229,7 +229,8 @@ export class Collector implements CollectorSink {
     this.journal?.append({
       src: "p", rid: record.rid, seq: event.seq, k: event.kind, reason: event.reason ?? null, stage: event.stage ?? null, err: event.errorKind ?? null,
       status: event.status ?? null, egress: event.egressError ?? null, stripped: event.stripped ?? null, uncorr: event.uncorrelated ?? null,
-      // Slice 3 fields appear only on events that carry them, so a Slice-1/2 journal is byte-for-byte what it was.
+      ...(event.pbTag !== undefined ? { pb: event.pbTag } : {}),
+      // Slice 3 fields appear only on events that carry them.
       ...(event.class !== undefined ? { cls2: event.class, lane: event.lane ?? null, out: event.outcome ?? null } : {}),
       ...(event.shedReason !== undefined ? { shed: event.shedReason } : {}),
       ...(event.l2ErrorKind !== undefined ? { l2err: event.l2ErrorKind } : {}),

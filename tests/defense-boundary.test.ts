@@ -61,7 +61,7 @@ type Stack = {
   planeEvents: PlaneEvent[]; boundaryEvents: BoundaryEvent[]; appEvents: AppEvent[]; captured: Buffer[]; close(): Promise<void>;
 };
 
-async function stack(options: { mutate?: (head: string) => string; replayCapacity?: number; appFault?: boolean } = {}): Promise<Stack> {
+async function stack(options: { mutate?: (head: string) => string; replayCapacity?: number; appFault?: boolean; readOnlyAssets?: readonly string[] } = {}): Promise<Stack> {
   const root = new HopTrustRoot();
   const material = root.keyMaterial();
   const planeEvents: PlaneEvent[] = []; const boundaryEvents: BoundaryEvent[] = []; const appEvents: AppEvent[] = [];
@@ -75,6 +75,7 @@ async function stack(options: { mutate?: (head: string) => string; replayCapacit
   const boundary = createBoundary({
     appPort, keyP: importPublicKey(material.publicP), kidP: root.kidP, boundaryId: root.boundaryId, keyB: importPrivateKey(material.privateB), kidB: root.kidB, appId: root.appId,
     limits: { replayCapacity: options.replayCapacity ?? 4_096, bodyDeadlineMs: 2_000, forwardTimeoutMs: 2_000, baLifetimeMs: 1_500 },
+    readOnlyAssets: options.readOnlyAssets,
     emit: (event) => { boundaryEvents.push({ ...event, seq: ++bSeq, t: 0 }); return bSeq; },
   });
   const boundaryPort = await boundary.listen();
@@ -162,6 +163,38 @@ test("a legitimate GET and a valid POST traverse Plane -> Boundary -> App with c
     const admitted = s.appEvents.find((event) => event.nonce === getId && event.kind === "APP_ADMITTED")!;
     assert.deepEqual([issued.hop, issued.pbTag, admitted.hop, admitted.pbTag, admitted.baTag], [hop, pbTag, hop, pbTag, issued.baTag]);
     assert.notEqual(pbTag, issued.baTag, "the two hops carry different tags");
+  } finally { await s.close(); }
+});
+
+test("a valid Plane proof cannot authorize a write beyond the Boundary's local read scope", async () => {
+  const s = await stack({ readOnlyAssets: [] });
+  try {
+    const denied = nonce();
+    const allowed = nonce();
+    const [write, read] = await Promise.all([
+      send(s.frontPort, "POST", "/api/public-inquiries", submissionHeaders(s.frontPort, denied), validForm),
+      send(s.frontPort, "GET", "/gizlilik", { "x-ba0-nonce": allowed }),
+    ]);
+    assert.equal(write.status, 403);
+    assert.equal(write.body, "");
+    assert.equal(read.status, 200);
+    assert.match(read.body, /Gizlilik/);
+    await sleep(50);
+
+    const view = viewOf(s, denied, 403);
+    assert.deepEqual(kinds(s.planeEvents.filter(event => event.nonce === denied)), [
+      "INGRESS_ACCEPTED", "L1_ENTERED", "L1_PASSED", "EGRESS_ATTEMPTED", "PROOF_ISSUED", "EGRESS_RESPONDED", "INGRESS_RESPONDED",
+    ]);
+    assert.deepEqual(view.boundary?.map(event => event.kind), ["BOUNDARY_ARRIVED", "BOUNDARY_REJECTED", "BOUNDARY_RESPONDED"]);
+    assert.equal(view.boundary?.[1].reason, "ob.read_scope_denied");
+    assert.deepEqual(view.app, []);
+    assert.equal(s.origin.appStats().admitted, 1);
+    assert.equal(s.origin.appStats().stateMutations, 0);
+    assert.deepEqual(validateLifecycle(view, true), []);
+    assert.deepEqual(validateOriginLineage(view, true), []);
+    const misbound = { ...view, boundary: view.boundary?.map(event => event.kind === "BOUNDARY_REJECTED" ? { ...event, hop: 1 } : event) };
+    assert.ok(validateLifecycle(misbound, true).some(anomaly => anomaly.detail === "ORIGIN_RECEIVED"));
+    assert.ok(validateOriginLineage(misbound, true).some(anomaly => anomaly.code === "boundary_rejected_plane_egress"));
   } finally { await s.close(); }
 });
 
