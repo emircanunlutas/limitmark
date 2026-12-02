@@ -79,7 +79,11 @@ const FINALITY_FENCE_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
   "defense/boundary/protocol.ts": "b764f762f343ae4b781685b0274c39f9082bbdb157cab77811090e08412c63c2",
 };
 
-/** Private read-only scope check and proof-bound refusal accounting. Other profiles retain the prior admission policy. */
+/**
+ * Private read-only scope check and proof-bound refusal accounting. Other profiles retain the prior admission policy. boundary.ts also
+ * records the one terminal event of a refusal whose response was already destroyed (a client that vanished during the body read), which
+ * previously left the arrival without a terminal event and its segment's producer fence open (tests/defense-boundary-read-scope.test.ts).
+ */
 const READ_SCOPE_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
   "defense/boundary/boundary.ts": "d9f6888cffba379fc321399dcf428e1cdc4ea2a30ada00491d5b6f7150d22db4",
   "defense/boundary/main.ts": "4214c31ff091a9a5bc352673e983849ac3499578df12c854df76172a7c4b87dc",
