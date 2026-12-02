@@ -227,6 +227,7 @@ export const OB_REASONS = [
   "ob.method_mismatch", "ob.target_mismatch", "ob.header_unbound", "ob.header_duplicate", "ob.header_value_invalid", "ob.header_mismatch",
   "ob.length_mismatch", "ob.framing_invalid", "ob.signature_invalid", "ob.lineage_missing", "ob.lineage_mismatch",
   "ob.replayed", "ob.replay_cache_full", "ob.digest_mismatch", "ob.content_incomplete", "ob.expect_refused", "ob.canon_error",
+  "ob.read_scope_denied",
 ] as const;
 export type ObReason = (typeof OB_REASONS)[number];
 

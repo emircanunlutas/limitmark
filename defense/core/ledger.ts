@@ -351,6 +351,22 @@ const OUTCOME_HEADER_VALUE: Readonly<Record<TerminalOutcome, string>> = {
   rejected: "rejected", shed: "shed", error: "error", proxied: "proxied", egress_failed: "egress_failed", client_aborted: "client_aborted",
 };
 
+/** A read-scope refusal must identify the verified Plane proof and terminate before App activity. */
+export function boundaryReadScopeRefused(view: LifecycleView): boolean {
+  const { boundary, app, origin, plane } = view;
+  if (boundary?.length !== 3 || app?.length !== 0 || origin.length !== 0) return false;
+  const [arrived, refused, terminal] = boundary;
+  if (arrived.kind !== "BOUNDARY_ARRIVED" || refused.kind !== "BOUNDARY_REJECTED" || refused.reason !== "ob.read_scope_denied"
+      || !(arrived.seq < refused.seq && refused.seq < terminal.seq)) return false;
+  const attempted = plane.find(event => event.kind === "EGRESS_ATTEMPTED");
+  const issued = plane.find(event => event.kind === "PROOF_ISSUED");
+  if (attempted === undefined || issued?.pbTag === undefined || refused.hop !== attempted.seq || refused.pbTag !== issued.pbTag) return false;
+  const response = plane.find(event => event.kind === "EGRESS_RESPONDED");
+  return response === undefined
+    ? terminal.kind === "BOUNDARY_ABORTED" || (terminal.kind === "BOUNDARY_RESPONDED" && terminal.status === 403)
+    : terminal.kind === "BOUNDARY_RESPONDED" && terminal.status === 403 && response.status === 403;
+}
+
 /**
  * True only when the plane's EGRESS_RESPONDED was the Origin Boundary's OWN failure response, so the application was provably never
  * reached and no ORIGIN_RECEIVED can exist. This is decided from the boundary's recorded evidence, never from the HTTP status alone:
@@ -451,7 +467,9 @@ export function validateLifecycle(view: LifecycleView, final: boolean): Anomaly[
   if (protectedLike) {
     const responded = view.plane.find((event) => event.kind === "EGRESS_RESPONDED");
     if (responded) {
-      if (received.length === 0) { if (!boundaryRefusedBeforeApp(view, attempted, responded)) add("missing_transition", "ORIGIN_RECEIVED"); }
+      if (received.length === 0) {
+        if (!boundaryRefusedBeforeApp(view, attempted, responded) && !boundaryReadScopeRefused(view)) add("missing_transition", "ORIGIN_RECEIVED");
+      }
       else if (finished.length === 0) add("missing_transition", "ORIGIN_COMPLETED");
       else if (finished[0].kind === "ORIGIN_COMPLETED" && finished[0].status !== responded.status) add("origin_status_mismatch", `${finished[0].status}>${responded.status}`);
     }

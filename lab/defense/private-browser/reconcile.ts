@@ -79,12 +79,20 @@ const rowSchema = z.object({
   reason: z.string().nullable().optional(),
   outcome: z.string().nullable().optional(),
   out: z.string().nullable().optional(),
+  seq: countSchema.optional(),
+  hop: countSchema.nullable().optional(),
+  pb: z.string().nullable().optional(),
 });
 
 const PLANE_NOT_PROXIED = ["L1_REJECTED", "L1_SHED", "L1_ERROR", "EGRESS_FAILED", "INGRESS_ABORTED"] as const;
 const BOUNDARY_NOT_FORWARDED = ["BOUNDARY_REJECTED", "BOUNDARY_FORWARD_FAILED", "BOUNDARY_ABORTED", "BOUNDARY_PARSER_REJECTED", "BOUNDARY_PROTOCOL_REFUSED"] as const;
 const APP_COMPLETED_READ = ["APP_ADMITTED", "APP_EXECUTED", "APP_COMPLETED"] as const;
 const PLANE_L1_REFUSAL = ["INGRESS_ACCEPTED", "L1_ENTERED", "L1_REJECTED", "INGRESS_RESPONDED"] as const;
+const BOUNDARY_SCOPE_REFUSAL = ["BOUNDARY_ARRIVED", "BOUNDARY_REJECTED", "BOUNDARY_RESPONDED"] as const;
+const PLANE_SCOPE_REFUSAL = [
+  "INGRESS_ACCEPTED", "L1_ENTERED", "L1_PASSED", "L2_ENTERED", "L2_DECIDED",
+  "EGRESS_ATTEMPTED", "PROOF_ISSUED", "EGRESS_RESPONDED", "INGRESS_RESPONDED",
+] as const;
 
 /** True when `present` holds exactly the `expected` kinds, each once (and, when `ordered`, in that order). */
 function sameKinds(present: string[], expected: readonly string[], ordered = false) {
@@ -152,13 +160,27 @@ export function reconcilePrivateBrowser(summaryInput: unknown, journal: Buffer, 
     const boundaryKinds = kinds("b");
     const lane = find("p", "L2_DECIDED")?.out;
     const absent = (present: string[], forbidden: readonly string[]) => forbidden.every(kind => !present.includes(kind));
-    if (client.outcome === "proxied" && (lane === "admitted" || lane === "degraded")
+    const passed = client.outcome === "proxied" && (lane === "admitted" || lane === "degraded")
         && find("p", "L1_PASSED") && find("p", "EGRESS_ATTEMPTED") && find("p", "EGRESS_RESPONDED")?.status === status
-        && absent(planeKinds, PLANE_NOT_PROXIED)
-        && find("b", "BOUNDARY_ADMITTED") && find("b", "BOUNDARY_FORWARDED") && find("b", "BOUNDARY_FORWARD_RESPONDED")
+        && absent(planeKinds, PLANE_NOT_PROXIED);
+    if (passed && find("b", "BOUNDARY_ADMITTED") && find("b", "BOUNDARY_FORWARDED") && find("b", "BOUNDARY_FORWARD_RESPONDED")
         && find("b", "BOUNDARY_RESPONDED")?.status === status && absent(boundaryKinds, BOUNDARY_NOT_FORWARDED)
         && sameKinds(kinds("a"), APP_COMPLETED_READ) && find("a", "APP_COMPLETED")?.status === status && kinds("o").length === 0) {
       return { rid, scenario: sent.scn, status, decision: "application-response" };
+    }
+    if (passed && status === 403 && sameKinds(planeKinds, PLANE_SCOPE_REFUSAL, true) && sameKinds(boundaryKinds, BOUNDARY_SCOPE_REFUSAL, true)
+        && kinds("a").length === 0 && kinds("o").length === 0) {
+      const arrived = find("b", "BOUNDARY_ARRIVED");
+      const refused = find("b", "BOUNDARY_REJECTED");
+      const response = find("b", "BOUNDARY_RESPONDED");
+      const attempted = find("p", "EGRESS_ATTEMPTED");
+      const proof = find("p", "PROOF_ISSUED");
+      if (refused?.reason === "ob.read_scope_denied" && attempted?.seq !== undefined && refused.hop === attempted.seq
+          && proof?.pb && refused.pb === proof.pb && response?.status === status
+          && arrived?.seq !== undefined && refused.seq !== undefined && response.seq !== undefined
+          && arrived.seq < refused.seq && refused.seq < response.seq) {
+        return { rid, scenario: sent.scn, status, decision: "boundary-read-scope-refusal", reason: refused.reason };
+      }
     }
     const rejected = find("p", "L1_REJECTED");
     if (client.outcome === "rejected" && rejected?.reason && sameKinds(planeKinds, PLANE_L1_REFUSAL, true)

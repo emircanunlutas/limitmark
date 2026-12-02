@@ -30,6 +30,7 @@ function main(): void {
           keyP: importPublicKey(raw.publicKeyP), kidP: raw.kidP, boundaryId: raw.boundaryId,
           keyB: importPrivateKey(raw.privateKeyB), kidB: raw.kidB, appId: raw.appId,
           limits: raw.limits,
+          readOnlyAssets: raw.readOnlyAssets,
           emit: (event) => { finality.observe(event); return ch.emit(event); },
           admit: (nonce) => finality.admit(nonce),
         });

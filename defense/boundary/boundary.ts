@@ -2,9 +2,9 @@
  * The Origin Boundary: a separate process that admits a request only when it carries a valid Plane-to-Boundary (PB) proof, then issues
  * a distinct Boundary-to-App (BA) proof and forwards the request, REBUILT from the verified claims, to the one fixed loopback App.
  *
- * It judges authenticity only: it knows nothing about routes, forms or L1, and it has no input from the Defense Plane's liveness, so a
- * Plane failure cannot change what it accepts. There is no configuration, flag or mode that makes it pass anything unauthenticated, and no
- * unauthenticated route (not even a health check). A body byte is read only after the proof's signature and the replay reservation.
+ * Every profile requires an authentic, request-bound proof. The private read-only profile also enforces its own method and target
+ * scope before it signs a downstream proof. The Boundary does not consult the Plane's liveness or any remote policy service.
+ * A body byte is read only after the proof's signature and the replay reservation.
  *
  * This is application-layer refusal on an open socket. It is NOT network or transport isolation and says nothing about volumetric,
  * handshake or connection-state exhaustion.
@@ -17,8 +17,10 @@ import { EGRESS_ERROR_KINDS } from "../core/ledger";
 import { admitHopRequest, newAdmissionStats, type PbAdmissionConfig, type Refused } from "../core/hop-admission";
 import { issueBa, type BaIssuerConfig } from "../core/hop-proof";
 import { ClockFence, ReplayGuard } from "../core/replay-guard";
+import { READ_ONLY_PAGE_TARGETS } from "../core/read-only-scope";
 import { HOP_BA_HEADER, HOP_PB_HEADER, readMeasurementTag, semanticWireHeaders } from "../core/semantic-request";
 import { OB_REASONS, type ObReason } from "../core/types";
+import { validateStaticAssets } from "../layers/a7-static-assets";
 import type { BoundaryLimits, BoundaryStats } from "./protocol";
 
 export type BoundaryOptions = {
@@ -31,6 +33,7 @@ export type BoundaryOptions = {
   kidB: string;
   appId: string;
   limits: BoundaryLimits;
+  readOnlyAssets?: readonly string[];
   emit: (event: Omit<BoundaryEvent, "seq" | "t">) => number;
   /**
    * Continuous evidence only (core/finality.ts): false refuses a request of an already fenced evidence segment, without forwarding it
@@ -66,6 +69,8 @@ function forwardErrorKind(error: unknown): EgressErrorKind {
 
 export function createBoundary(options: BoundaryOptions): Boundary {
   if (!Number.isInteger(options.appPort) || options.appPort < 1 || options.appPort > 65_535) throw new Error("the app must be a fixed 127.0.0.1 port");
+  const readOnlyTargets = options.readOnlyAssets === undefined ? null
+    : new Set([...READ_ONLY_PAGE_TARGETS, ...validateStaticAssets(options.readOnlyAssets)]);
   const wall = options.now ?? (() => Date.now());
   const mono = options.mono ?? (() => performance.now());
   const guard = new ReplayGuard(options.limits.replayCapacity, mono);
@@ -110,20 +115,22 @@ export function createBoundary(options: BoundaryOptions): Boundary {
 
   /** Exactly one terminal event per request, whatever happens to the connection. */
   function track(res: http.ServerResponse, nonce: string | null): void {
-    res.once("close", () => {
+    const terminal = () => {
       if (res.writableFinished) { counters.responded++; options.emit({ nonce, kind: "BOUNDARY_RESPONDED", status: res.statusCode }); }
       else { counters.aborted++; options.emit({ nonce, kind: "BOUNDARY_ABORTED" }); }
-    });
+    };
+    if (res.destroyed) terminal();
+    else res.once("close", terminal);
   }
 
-  /** One uniform answer for every authentication failure: same status, no body, connection closed. The reason exists only in telemetry. */
-  function refuse(res: http.ServerResponse, refused: Refused): void {
+  /** Refusal reasons and verified proof identities are recorded internally. */
+  function refuse(res: http.ServerResponse, refused: Refused, verified?: { hop: number; pbTag: string }): void {
     if (refused.nonce !== null && options.admit?.(refused.nonce) === false) { refuseFenced(res); return; }
     counters.arrived++;
     counters.rejected++;
     rejectedByReason[refused.reason] = (rejectedByReason[refused.reason] ?? 0) + 1;
     options.emit({ nonce: refused.nonce, kind: "BOUNDARY_ARRIVED" });
-    options.emit({ nonce: refused.nonce, kind: "BOUNDARY_REJECTED", reason: refused.reason as ObReason });
+    options.emit({ nonce: refused.nonce, kind: "BOUNDARY_REJECTED", reason: refused.reason as ObReason, ...verified });
     track(res, refused.nonce);
     if (res.writableEnded || res.destroyed) return;
     // Cache exhaustion is only reachable AFTER a proof verified, so a distinct status tells an unauthenticated sender nothing.
@@ -139,6 +146,11 @@ export function createBoundary(options: BoundaryOptions): Boundary {
       crossCheck: (claims) => claims.pairs.every(([name, value]) => req.headers[name] === value) && (["content-type", "host", "origin"] as const).every((name) => req.headers[name] === undefined || claims.pairs.some(([key]) => key === name)),
     });
     if (!outcome.ok) { refuse(res, outcome); return; }
+    if (readOnlyTargets !== null && (outcome.request.method !== "GET" || !readOnlyTargets.has(outcome.request.target))) {
+      const { nonce, hop, pbTag } = outcome;
+      refuse(res, { ok: false, reason: "ob.read_scope_denied", nonce }, { hop, pbTag });
+      return;
+    }
     if (options.admit?.(outcome.nonce) === false) { refuseFenced(res); return; }
 
     const nonce = outcome.nonce;

@@ -29,6 +29,8 @@ export type BoundaryInit = {
   kidB: string;
   appId: string;
   limits: BoundaryLimits;
+  /** Enables the private read-only profile with this build's exact static assets. Supplied only at startup. */
+  readOnlyAssets?: readonly string[];
   channel?: ChannelOptions;
 };
 
