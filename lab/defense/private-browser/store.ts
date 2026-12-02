@@ -64,7 +64,7 @@ function startTraversal(): Traversal {
     // An idle thread never keeps the runtime alive; a pending scan does, as a pending fs call would.
     if (state.pending.size === 0) worker.unref();
     if (validUsage) waiter.resolve({ bytes, segments });
-    else waiter.reject(Object.assign(new Error(message), code === undefined ? {} : { code }));
+    else if (validError) waiter.reject(Object.assign(new Error(message), code === undefined ? {} : { code }));
   });
   worker.on("messageerror", invalidReply);
   worker.on("error", error => fail(error));
