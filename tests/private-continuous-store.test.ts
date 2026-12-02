@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -108,13 +109,37 @@ test("a lost traversal thread rejects pending scans, never returns a wrong usage
   }
 });
 
-test("the traversal thread can only read: its sole filesystem calls are readdirSync and lstatSync, and it inherits no loader flags", () => {
+test("invalid traversal replies reject pending scans and the next worker can return exact usage", { timeout: 10_000 }, async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "lm-store-reply-"));
+  const storeFile = path.join(root, "store.ts");
+  const workerFile = path.join(root, "store-traversal.mjs");
+  writeFileSync(storeFile, STORE_SOURCE);
+  const fixture = createRequire(__filename)(storeFile) as typeof import("../lab/defense/private-browser/store");
+  try {
+    for (const invalid of ["{ id }", "null", "{ id: id + 1, bytes: 0, segments: 0 }", "{ id, bytes: NaN, segments: -1 }"]) {
+      writeFileSync(workerFile, `import { parentPort } from "node:worker_threads";
+        parentPort.on("message", ({ id }) => parentPort.postMessage(${invalid}));`);
+      const pending = [fixture.scanStore(root), fixture.scanStore(root)];
+      await Promise.all(pending.map(scan => assert.rejects(scan, /invalid store traversal reply/)));
+    }
+    writeFileSync(workerFile, TRAVERSAL_SOURCE);
+    mkdirSync(path.join(root, "segments", "segment"), { recursive: true });
+    writeFileSync(path.join(root, "segments", "segment", "journal.jsonl"), "evidence");
+    const usage = await fixture.scanStore(root);
+    assert.deepEqual([usage.bytes, usage.segments], [8, 1]);
+  } finally {
+    await fixture.stopStoreTraversal();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the traversal module only uses read-only filesystem calls and starts without CLI or environment preloads", () => {
   const imports = [...TRAVERSAL_SOURCE.matchAll(/^import\s+(.+?)\s+from\s+"([^"]+)";$/gm)].map(match => [match[1], match[2]]);
   assert.deepEqual(imports, [["{ lstatSync, readdirSync }", "node:fs"], ["{ join }", "node:path"], ["{ parentPort }", "node:worker_threads"]]);
   const code = TRAVERSAL_SOURCE.split("\n").filter(line => !line.trimStart().startsWith("//")).join("\n");
   assert.doesNotMatch(code, /require\(|import\(|process\.|eval|Function\(|write|unlink|\brm|rename|mkdir|chmod|chown|open|symlink|utimes|truncate|copy/i);
   assert.deepEqual([...new Set(code.match(/\b\w+Sync\b/g))].sort(), ["lstatSync", "readdirSync"]);
-  assert.match(STORE_SOURCE, /new Worker\(TRAVERSAL_ENTRY, \{ execArgv: \[\], resourceLimits: TRAVERSAL_LIMITS \}\)/);
+  assert.match(STORE_SOURCE, /new Worker\(TRAVERSAL_ENTRY, \{ execArgv: \[\], env: \{\}, resourceLimits: TRAVERSAL_LIMITS \}\)/);
   assert.doesNotMatch(STORE_SOURCE, /eval:\s*true/);
 });
 

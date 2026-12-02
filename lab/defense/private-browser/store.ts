@@ -21,7 +21,7 @@ const TRAVERSAL_ENTRY = path.join(__dirname, "store-traversal.mjs");
 // The thread holds one directory listing at a time; a heap overrun fails the scan closed rather than growing without bound.
 const TRAVERSAL_LIMITS = { maxOldGenerationSizeMb: 64, maxYoungGenerationSizeMb: 16 };
 
-type Reply = { id: number; bytes?: number; segments?: number; error?: { code?: string; message: string } };
+type Reply = { id: number; bytes?: unknown; segments?: unknown; error?: { code?: unknown; message?: unknown } };
 type Waiter = { resolve: (usage: { bytes: number; segments: number }) => void; reject: (error: Error) => void };
 type Traversal = { worker: Worker; pending: Map<number, Waiter> };
 
@@ -29,8 +29,8 @@ let traversal: Traversal | undefined;
 let nextId = 0;
 
 function startTraversal(): Traversal {
-  // No inherited loader flags: the thread runs only store-traversal.mjs and node: built-ins.
-  const worker = new Worker(TRAVERSAL_ENTRY, { execArgv: [], resourceLimits: TRAVERSAL_LIMITS });
+  // Neither CLI loader flags nor environment preloads are needed for this built-in-only module.
+  const worker = new Worker(TRAVERSAL_ENTRY, { execArgv: [], env: {}, resourceLimits: TRAVERSAL_LIMITS });
   const state: Traversal = { worker, pending: new Map() };
   // A failed or exited thread rejects every pending scan (the runtime fails closed); the next scan starts a fresh thread.
   const fail = (error: Error) => {
@@ -38,15 +38,35 @@ function startTraversal(): Traversal {
     for (const waiter of state.pending.values()) waiter.reject(error);
     state.pending.clear();
   };
-  worker.on("message", (reply: Reply) => {
-    const waiter = state.pending.get(reply.id);
-    if (!waiter) return;
+  const invalidReply = () => {
+    fail(new Error("invalid store traversal reply"));
+    void worker.terminate();
+  };
+  worker.on("message", (reply: Reply | null | undefined) => {
+    if (traversal !== state) return;
+    // A synchronous worker replies in request order. A later pending ID cannot satisfy the current request.
+    const expectedId = state.pending.keys().next().value;
+    const waiter = reply && reply.id === expectedId && state.pending.get(reply.id);
+    const bytes = reply?.bytes;
+    const segments = reply?.segments;
+    const error = reply?.error;
+    const message = error?.message;
+    const code = error?.code;
+    const validError = typeof message === "string" && (code === undefined || typeof code === "string")
+      && bytes === undefined && segments === undefined;
+    const validUsage = error === undefined && typeof bytes === "number" && typeof segments === "number"
+      && Number.isSafeInteger(bytes) && bytes >= 0 && Number.isSafeInteger(segments) && segments >= 0;
+    if (!reply || !waiter || (!validError && !validUsage)) {
+      invalidReply();
+      return;
+    }
     state.pending.delete(reply.id);
     // An idle thread never keeps the runtime alive; a pending scan does, as a pending fs call would.
     if (state.pending.size === 0) worker.unref();
-    if (reply.error) waiter.reject(Object.assign(new Error(reply.error.message), reply.error.code === undefined ? {} : { code: reply.error.code }));
-    else waiter.resolve({ bytes: reply.bytes as number, segments: reply.segments as number });
+    if (validUsage) waiter.resolve({ bytes, segments });
+    else waiter.reject(Object.assign(new Error(message), code === undefined ? {} : { code }));
   });
+  worker.on("messageerror", invalidReply);
   worker.on("error", error => fail(error));
   worker.on("exit", code => fail(new Error(`store traversal thread exited with code ${code}`)));
   worker.unref();
@@ -57,9 +77,10 @@ function traverse(segmentsDir: string): Promise<{ bytes: number; segments: numbe
   const state = traversal ??= startTraversal();
   return new Promise((resolve, reject) => {
     const id = nextId++;
+    // Delivery callbacks run on this event loop after the synchronous send and registration.
+    state.worker.postMessage({ id, segmentsDir });
     state.pending.set(id, { resolve, reject });
     state.worker.ref();
-    state.worker.postMessage({ id, segmentsDir });
   });
 }
 
