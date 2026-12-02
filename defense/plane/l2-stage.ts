@@ -101,9 +101,12 @@ export class L2Stage implements L2Port {
         decision = made; // a ledger refusal: nothing was consumed
       } else {
         decision = failureDecision(cls, outcome.errorKind);
-        // P3: the discarded evaluation already took what it took. It is reported, never returned.
-        if (made?.lane && made.outcome === "admitted") decision = { ...decision, spent: made.lane, dt: made.dt, lvl: made.lvl, lseq: made.lseq };
-        else if (made?.lane && made.outcome === "shed") decision = { ...decision, touched: made.lane, dt: made.dt, lvl: made.lvl, lseq: made.lseq };
+        // P3: preserve a real bucket operation after discarding its verdict. An open read never touched a bucket.
+        const lane = made?.lane;
+        if (lane === "credited" || lane === "unverified") {
+          if (made?.outcome === "admitted") decision = { ...decision, spent: lane, dt: made.dt, lvl: made.lvl, lseq: made.lseq };
+          else if (made?.outcome === "shed") decision = { ...decision, touched: lane, dt: made.dt, lvl: made.lvl, lseq: made.lseq };
+        }
       }
     } catch {
       decision = failureDecision(cls, "throw");

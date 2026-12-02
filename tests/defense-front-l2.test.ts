@@ -219,6 +219,37 @@ test("P3 at the front: a decision the composer discards (a late verdict) has alr
   } finally { await r.close(); }
 });
 
+test("a computed but late form-read decision degrades without a bucket spend or enrollment", async () => {
+  let finishEvaluation = () => {};
+  const r = await rig({
+    wrapLayer: inner => ({
+      id: inner.id,
+      evaluate(request) {
+        const verdict = inner.evaluate(request);
+        return new Promise<LayerVerdict>(resolve => { finishEvaluation = () => { void Promise.resolve(verdict).then(resolve); }; });
+      },
+    }),
+    stageComposer: { timeoutMs: 30 },
+  });
+  try {
+    const id = nonce();
+    const reply = await send(r.port, "GET", "/test-talep-et", { "x-ba0-nonce": id });
+    assert.equal(reply.status, 200);
+    cleanly(r, id, reply);
+    const events = r.eventsFor(id);
+    const decision = events.find(event => event.kind === "L2_DECIDED");
+    assert.equal(decision?.outcome, "degraded");
+    assert.equal(decision.spent, undefined);
+    assert.equal(decision.touched, undefined);
+    assert.equal(events.find(event => event.kind === "L2_ENROLL_SKIPPED")?.skipReason, "degraded");
+    assert.equal(r.stage.stats().composer.error.timeout, 1);
+    assert.deepEqual(r.lanes.snapshot().spentOnDiscard, { credited: 0, unverified: 0 });
+  } finally {
+    finishEvaluation();
+    await r.close();
+  }
+});
+
 function stub(handler: (res: http.ServerResponse) => void): http.Server { return http.createServer((_req, res) => handler(res)); }
 const page = (token: string, extra = "") => `<!doctype html><form class="request-form"><input type="hidden" name="submissionToken" value="${token}">${extra}</form>`;
 
