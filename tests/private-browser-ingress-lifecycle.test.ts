@@ -1,0 +1,111 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import http from "node:http";
+import https from "node:https";
+import test, { type TestContext } from "node:test";
+import { createPrivateBrowserIngress, type IngressLedger } from "../lab/defense/private-browser/ingress";
+
+class Response extends EventEmitter {
+  writableFinished = false;
+  shouldKeepAlive = true;
+  status?: number;
+
+  constructor(readonly req: http.IncomingMessage) {
+    super();
+  }
+
+  writeHead(status: number) { this.status = status; }
+  end() { /* The test emits lifecycle events independently of end(). */ }
+}
+
+class Upstream extends EventEmitter {
+  destructions = 0;
+
+  end() { /* Hold the upstream open until the fixture completes it. */ }
+  destroy() { this.destructions++; }
+}
+
+function fixture(t: TestContext) {
+  let handle!: (req: http.IncomingMessage, res: http.ServerResponse) => void;
+  const upstreams: Upstream[] = [];
+  const outcomes: Array<[string, string, number | undefined]> = [];
+  let reservations = 0;
+  t.mock.method(https, "createServer", (_options: unknown, handler: typeof handle) => {
+    handle = handler;
+    return new EventEmitter();
+  });
+  t.mock.method(http, "request", () => {
+    const upstream = new Upstream();
+    upstreams.push(upstream);
+    return upstream;
+  });
+  const ledger: IngressLedger = {
+    reserve() {
+      const nonce = String(++reservations);
+      return { nonce, receipt: nonce };
+    },
+    completed(nonce, { result, status }) { outcomes.push([nonce, result, status]); },
+  };
+  const ingress = createPrivateBrowserIngress({ port: 4443, planePort: 4444, tls: {}, assets: new Set(), ledger });
+
+  function read(socket: EventEmitter, host = "127.0.0.1:4443") {
+    const req = { url: "/", method: "GET", socket, headers: { host }, headersDistinct: { host: [host] } } as unknown as http.IncomingMessage;
+    const response = new Response(req);
+    handle(req, response as unknown as http.ServerResponse);
+    return response;
+  }
+
+  return { ingress, read, upstreams, outcomes, reservations: () => reservations };
+}
+
+test("overlapping socket and response terminal events complete each interrupted reservation exactly once", t => {
+  const { ingress, read, upstreams, outcomes } = fixture(t);
+  const socket = new EventEmitter();
+  const first = read(socket);
+  const second = read(socket);
+  assert.equal(ingress.inFlight(), 2);
+
+  first.emit("close");
+  socket.emit("close");
+  second.emit("close");
+  upstreams[1].emit("error", new Error("late upstream close"));
+  first.emit("finish");
+  second.emit("finish");
+
+  assert.equal(ingress.inFlight(), 0);
+  assert.deepEqual(outcomes, [["1", "reset", undefined], ["2", "reset", undefined]]);
+  assert.deepEqual(upstreams.map(upstream => upstream.destructions), [1, 1]);
+  assert.equal(socket.listenerCount("close"), 0);
+});
+
+test("a closing refusal prevents a later valid request from reserving evidence or dispatching", t => {
+  const { ingress, read, upstreams, outcomes, reservations } = fixture(t);
+  const socket = new EventEmitter();
+  assert.equal(read(socket, "wrong-host").status, 400);
+  assert.equal(read(socket).status, 503);
+  socket.emit("close");
+  assert.deepEqual(ingress.counts(), { tlsErrors: 0, httpRefusals: 1, busyRefusals: 1, evidenceRefusals: 0, admitted: 0 });
+  assert.equal(ingress.inFlight(), 0);
+  assert.equal(reservations(), 0);
+  assert.deepEqual(upstreams, []);
+  assert.deepEqual(outcomes, []);
+});
+
+test("admitted work shares one close listener on a keep-alive socket", t => {
+  const { ingress, read, upstreams, outcomes } = fixture(t);
+  const socket = new EventEmitter();
+  const count = socket.getMaxListeners();
+  const responses = Array.from({ length: count }, () => read(socket));
+  try {
+    assert.equal(ingress.counts().admitted, count);
+    assert.equal(socket.listenerCount("close"), 1);
+    responses[0].emit("close");
+    assert.equal(socket.listenerCount("close"), 1);
+  } finally {
+    socket.emit("close");
+  }
+  assert.equal(socket.listenerCount("close"), 0);
+  assert.equal(ingress.inFlight(), 0);
+  assert.equal(outcomes.length, count);
+  assert.ok(upstreams.every(upstream => upstream.destructions === 1));
+});

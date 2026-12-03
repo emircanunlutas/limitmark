@@ -24,7 +24,7 @@ async function freePort(): Promise<number> {
 }
 
 /** A fake Plane that records what crosses the ingress and answers with every relayable header plus some that must not pass. */
-async function withIngress(run: (context: { port: number; collector: Collector; seen: http.IncomingHttpHeaders[]; counts: ReturnType<typeof createPrivateBrowserIngress>["counts"] }) => Promise<void>) {
+async function withIngress(run: (context: { port: number; collector: Collector; seen: http.IncomingHttpHeaders[]; counts: ReturnType<typeof createPrivateBrowserIngress>["counts"]; inFlight: () => number }) => Promise<void>) {
   const seen: http.IncomingHttpHeaders[] = [];
   const plane = http.createServer((req, res) => {
     seen.push(req.headers);
@@ -42,7 +42,7 @@ async function withIngress(run: (context: { port: number; collector: Collector; 
   });
   await ingress.listen();
   try {
-    await run({ port, collector, seen, counts: ingress.counts });
+    await run({ port, collector, seen, counts: ingress.counts, inFlight: ingress.inFlight });
   } finally {
     await ingress.close();
     plane.close();
@@ -162,5 +162,116 @@ test("counts each absent or unusable Host refusal exactly once, whatever the met
     assert.deepEqual(counts(), { tlsErrors: 0, httpRefusals: refused.length, busyRefusals: 0, evidenceRefusals: 0, admitted: 0 });
     assert.equal(seen.length, 0);
     assert.equal(collector.size, 0);
+  });
+});
+
+/** Writes one raw request stream, collects what comes back until the server closes the connection. */
+function rawExchange(port: number, request: string) {
+  return new Promise<string>(resolve => {
+    const socket = tls.connect({ host: "127.0.0.1", port, ca: server.cert, minVersion: "TLSv1.3", ...client });
+    const chunks: Buffer[] = [];
+    socket.on("secureConnect", () => socket.write(request));
+    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    socket.on("error", () => undefined);
+    socket.on("close", () => resolve(Buffer.concat(chunks).toString("latin1")));
+  });
+}
+
+async function settled(ingress: { inFlight(): number }, limitMs = 2_000) {
+  const end = Date.now() + limitMs;
+  while (ingress.inFlight() !== 0 && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 20));
+  return ingress.inFlight();
+}
+
+test("a read pipelined behind a connection-closing response is not admitted, forwarded or left in flight", async () => {
+  await withIngress(async ({ port, collector, seen, counts, inFlight }) => {
+    const valid = (extra = "") => `GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n${extra}\r\n`;
+    const cases: [string, string][] = [
+      ["wrong Host", `GET / HTTP/1.1\r\nHost: localhost:1\r\n\r\n${valid("Connection: close\r\n")}`],
+      ["405", `POST / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n${valid("Connection: close\r\n")}`],
+      ["missing Host", `GET / HTTP/1.1\r\n\r\n${valid("Connection: close\r\n")}`],
+    ];
+    for (const [label, request] of cases) {
+      const before = counts();
+      const response = await rawExchange(port, request);
+      assert.equal(response.match(/^HTTP\/1\.1 /gm)?.length, 1, `${label}: only the refusal is answered`);
+      assert.equal(await settled({ inFlight }), 0, `${label}: no slot is left occupied`);
+      assert.equal(counts().admitted, before.admitted, `${label}: the pipelined read is not admitted`);
+      assert.equal(counts().busyRefusals, before.busyRefusals + 1, `${label}: it is counted once as a closing-connection refusal`);
+    }
+    assert.equal(seen.length, 0);
+    assert.equal(collector.size, 0);
+  });
+});
+
+test("a read pipelined behind an admitted request, with its connection lost, releases both slots and ends both reset", async () => {
+  const sockets = new Set<net.Socket>();
+  const plane = http.createServer(() => undefined).listen(0, "127.0.0.1");
+  plane.on("connection", socket => { sockets.add(socket); });
+  await once(plane, "listening");
+  const port = await freePort();
+  const collector = new Collector(null);
+  const nonces: string[] = [];
+  const base = runLedger(collector, runId);
+  const ingress = createPrivateBrowserIngress({
+    port, planePort: (plane.address() as net.AddressInfo).port, assets: new Set<string>(),
+    ledger: { reserve: meta => { const reserved = base.reserve(meta); if (reserved) nonces.push(reserved.nonce); return reserved; }, completed: base.completed },
+    tls: { ca: client.cert, cert: server.cert, key: server.key },
+  });
+  await ingress.listen();
+  try {
+    const socket = tls.connect({ host: "127.0.0.1", port, ca: server.cert, minVersion: "TLSv1.3", ...client });
+    socket.on("error", () => undefined);
+    await once(socket, "secureConnect");
+    const read = `GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n`;
+    socket.write(read + read);
+    for (let n = 0; ingress.inFlight() < 2 && n < 100; n++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(ingress.inFlight(), 2);
+    socket.destroy();
+    assert.equal(await settled(ingress), 0);
+    assert.deepEqual(nonces.map(nonce => collector.recordFor(nonce)?.harness.at(-1)), [{ kind: "CLIENT_COMPLETED", result: "reset", status: undefined, outcomeHeader: undefined }, { kind: "CLIENT_COMPLETED", result: "reset", status: undefined, outcomeHeader: undefined }]);
+  } finally {
+    await ingress.close();
+    for (const socket of sockets) socket.destroy();
+    plane.close();
+  }
+});
+
+test("a connection that dies while its request is in flight releases the slot and records a reset", async () => {
+  const sockets = new Set<net.Socket>();
+  const plane = http.createServer(() => undefined).listen(0, "127.0.0.1");
+  plane.on("connection", socket => { sockets.add(socket); });
+  await once(plane, "listening");
+  const port = await freePort();
+  const collector = new Collector(null);
+  const nonces: string[] = [];
+  const ingress = createPrivateBrowserIngress({
+    port, planePort: (plane.address() as net.AddressInfo).port, assets: new Set<string>(), ledger: { reserve: meta => { const reserved = runLedger(collector, runId).reserve(meta); if (reserved) nonces.push(reserved.nonce); return reserved; }, completed: (nonce, outcome) => collector.clientCompleted(nonce, outcome) },
+    tls: { ca: client.cert, cert: server.cert, key: server.key },
+  });
+  await ingress.listen();
+  try {
+    const socket = tls.connect({ host: "127.0.0.1", port, ca: server.cert, minVersion: "TLSv1.3", ...client });
+    socket.on("error", () => undefined);
+    await once(socket, "secureConnect");
+    socket.write(`GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n`);
+    while (ingress.inFlight() === 0) await new Promise(resolve => setTimeout(resolve, 10));
+    socket.destroy();
+    assert.equal(await settled(ingress), 0);
+    assert.equal(JSON.stringify(collector.recordFor(nonces[0])?.harness.at(-1)), JSON.stringify({ kind: "CLIENT_COMPLETED", result: "reset" }));
+  } finally {
+    await ingress.close();
+    for (const socket of sockets) socket.destroy();
+    plane.close();
+  }
+});
+
+test("pipelined reads on a keep-alive connection are all admitted and answered", async () => {
+  await withIngress(async ({ port, counts, inFlight }) => {
+    const read = (extra = "") => `GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n${extra}\r\n`;
+    const answered = await rawExchange(port, read() + read() + read("Connection: close\r\n"));
+    assert.equal(answered.match(/HTTP\/1\.1 200 /g)?.length, 3);
+    assert.equal(await settled({ inFlight }), 0);
+    assert.deepEqual(counts(), { tlsErrors: 0, httpRefusals: 0, busyRefusals: 0, evidenceRefusals: 0, admitted: 3 });
   });
 });
