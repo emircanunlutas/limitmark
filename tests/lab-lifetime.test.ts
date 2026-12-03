@@ -270,24 +270,24 @@ test("F7: every runner that can observe the defect routes its verdict through ap
 
 // ------------------------------------------------------------------------------------------------ F7: parity results cannot be false-green
 const spec = (lines: Record<string, number>) => Object.entries(lines).map(([label, value]) => `ℹ ${label} ${value}`).join("\n");
-const dbOutput = (over: Record<string, number> = {}) => spec({ tests: 34, suites: 0, pass: 34, fail: 0, cancelled: 0, skipped: 0, todo: 0, ...over });
+const dbOutput = (over: Record<string, number> = {}) => spec({ tests: 40, suites: 0, pass: 40, fail: 0, cancelled: 0, skipped: 0, todo: 0, ...over });
 
 test("F7: node:test summaries are read from both reporters and a missing count is 'unknown', not zero", () => {
-  assert.deepEqual(nodeTestCounts(dbOutput()), { tests: 34, pass: 34, fail: 0, skipped: 0, cancelled: 0 });
+  assert.deepEqual(nodeTestCounts(dbOutput()), { tests: 40, pass: 40, fail: 0, skipped: 0, cancelled: 0 });
   assert.deepEqual(nodeTestCounts("# tests 3\n# pass 3\n# fail 0\n# cancelled 0\n# skipped 0\n"), { tests: 3, pass: 3, fail: 0, skipped: 0, cancelled: 0 });
-  assert.equal(nodeTestCounts("ℹ tests 34\nℹ pass 34\nℹ fail 0\nℹ skipped 0\n"), undefined, "no `cancelled` line: the summary is incomplete");
+  assert.equal(nodeTestCounts("ℹ tests 40\nℹ pass 40\nℹ fail 0\nℹ skipped 0\n"), undefined, "no `cancelled` line: the summary is incomplete");
   assert.equal(nodeTestCounts(""), undefined);
 });
 
-test("F7 regression: a DB-suite step is PASS only for exactly 34 passing, unskipped tests and a clean exit", () => {
-  assert.deepEqual(evaluateDbRun(dbOutput(), 0), { counts: { tests: 34, pass: 34, fail: 0, skipped: 0, cancelled: 0 } });
-  assert.equal(EXPECTED_DB_TESTS, 34);
+test("F7 regression: a DB-suite step is PASS only for exactly 40 passing, unskipped tests and a clean exit", () => {
+  assert.deepEqual(evaluateDbRun(dbOutput(), 0), { counts: { tests: 40, pass: 40, fail: 0, skipped: 0, cancelled: 0 } });
+  assert.equal(EXPECTED_DB_TESTS, 40);
   assert.match(evaluateDbRun(dbOutput(), 1).failure ?? "", /exit code 1/);
   assert.match(evaluateDbRun("", 0).failure ?? "", /no test summary/);
   assert.match(evaluateDbRun("some output without a summary", 0).failure ?? "", /no test summary/);
-  const mismatches: Record<string, number>[] = [{ tests: 33, pass: 33 }, { tests: 35, pass: 35 }, { skipped: 1, pass: 33 }, { fail: 1, pass: 33 }, { cancelled: 1 }];
+  const mismatches: Record<string, number>[] = [{ tests: 39, pass: 39 }, { tests: 41, pass: 41 }, { skipped: 1, pass: 39 }, { fail: 1, pass: 39 }, { cancelled: 1 }];
   for (const over of mismatches) {
-    assert.match(evaluateDbRun(dbOutput(over), 0).failure ?? "", /expected exactly 34/, JSON.stringify(over));
+    assert.match(evaluateDbRun(dbOutput(over), 0).failure ?? "", /expected exactly 40/, JSON.stringify(over));
   }
   // The known library fault hiding behind exit code 0 (it is thrown outside any test promise).
   const hidden = `${dbOutput()}\nTypeError: Cannot read properties of null (reading 'write')\n`;
@@ -295,7 +295,7 @@ test("F7 regression: a DB-suite step is PASS only for exactly 34 passing, unskip
 });
 
 test("F7 regression: an `npm test` step needs a summary, no failures, and exactly the database-gated tests skipped", () => {
-  const output = (over: Record<string, number> = {}) => spec({ tests: 900, suites: 0, pass: 866, fail: 0, cancelled: 0, skipped: EXPECTED_NPM_TEST_SKIPPED, todo: 0, ...over });
+  const output = (over: Record<string, number> = {}) => spec({ tests: 900, suites: 0, pass: 859, fail: 0, cancelled: 0, skipped: EXPECTED_NPM_TEST_SKIPPED, todo: 0, ...over });
   assert.equal(evaluateNpmTestRun(output(), 0).failure, undefined);
   assert.match(evaluateNpmTestRun(output(), 1).failure ?? "", /exit code/);
   assert.match(evaluateNpmTestRun("", 0).failure ?? "", /no test summary/);

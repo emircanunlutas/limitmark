@@ -45,3 +45,5 @@ jobs:
         run: npm run typecheck
       - name: Test suite (no external field traffic)
         run: npm test
+      - name: Required PostgreSQL 16 integration tests
+        run: npm run lab:db:test -- 16
