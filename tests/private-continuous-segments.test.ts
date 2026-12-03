@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -167,6 +169,93 @@ test("consecutive segments are complete, final, verifier-compatible bundles chai
     assert.deepEqual(joined.matches.map(match => match.decision), ["plane-l1-refusal", "plane-l1-refusal"]);
     assert.deepEqual(h.router.totals, { ...h.router.totals, sealed: 2, complete: 2, incomplete: 0, opened: 2, final: 2, notFinal: 0, finalityViolations: 0 });
   } finally { h.cleanup(); }
+});
+
+for (const stage of ["open", "periodic-write", "final-write", "file-close"] as const) {
+  test(`journal failure at ${stage} stops admission and prevents sealing`, { timeout: 3_000 }, async t => {
+    const h = harness();
+    const create = fs.createWriteStream;
+    const injected = new Error(`fixture ${stage} failure`);
+    t.mock.method(fs, "createWriteStream", (file: fs.PathLike, options: Parameters<typeof create>[1]) =>
+      create(file, {
+        ...(typeof options === "string" ? { encoding: options } : options),
+        fs: {
+          open: stage === "open" ? (_file, _flags, _mode, done) => { setImmediate(done, injected); } : fs.open,
+          write: stage === "periodic-write" || stage === "final-write"
+            ? (fd, data, offset, length, position, done) => {
+              // Preserve a partial write before reporting the failure.
+              fs.write(fd, data, offset, Math.min(length, 1), position, error => done(error ?? injected, 0, data));
+            }
+            : fs.write,
+          close: stage === "file-close" ? (fd, done) => fs.close(fd, error => done(error ?? injected)) : fs.close,
+        },
+      }));
+    syncBuiltinESMExports();
+    try {
+      h.router.start();
+      const opened = h.router.status().open;
+      assert.ok(opened);
+      assert.ok(h.refused().receipt);
+      if (stage === "final-write" || stage === "file-close") await h.router.shutdown("operator");
+      else {
+        for (let check = 0; check < 100 && h.failures.length === 0; check++) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+      }
+      assert.deepEqual(h.failures, ["segment journal write failed"]);
+      assert.equal(h.router.reserve(META), null);
+      assert.equal(h.router.status().admission, "refusing");
+      assert.equal(h.router.status().suspension, "stopping");
+      await h.router.shutdown("service-exited");
+      assert.equal(h.router.totals.sealFailures, 1);
+      assert.equal(h.router.totals.sealed, 0);
+      assert.deepEqual(h.summaries(), []);
+      const dir = path.join(h.root, "segments", opened.name);
+      assert.deepEqual(readdirSync(dir), stage === "open" ? [] : ["journal.jsonl"]);
+      if (stage === "periodic-write" || stage === "final-write") {
+        assert.equal(readFileSync(path.join(dir, "journal.jsonl"), "utf8"), "{");
+      }
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      await h.router.shutdown("operator");
+      h.cleanup();
+    }
+  });
+}
+
+test("a segment whose journal failed is remembered as not final: its late events are not a finality violation", { timeout: 3_000 }, async t => {
+  const h = harness({ latchProducerViolations: true });
+  const create = fs.createWriteStream;
+  const injected = new Error("fixture journal write failure");
+  t.mock.method(fs, "createWriteStream", (file: fs.PathLike, options: Parameters<typeof create>[1]) =>
+    create(file, {
+      ...(typeof options === "string" ? { encoding: options } : options),
+      fs: { open: fs.open, close: fs.close, write: (_fd, data, _offset, _length, _position, done) => done(injected, 0, data) },
+    }));
+  syncBuiltinESMExports();
+  try {
+    h.router.start();
+    const request = h.router.reserve(META);
+    assert.ok(request);
+    for (let check = 0; check < 100 && h.failures.length === 0; check++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(h.failures, ["segment journal write failed"]);
+    await h.router.shutdown("service-exited");
+    assert.equal(h.router.status().finality.sealedThrough, 1);
+    // The producers and the ingress still account for the request after its unsealed segment has left the live set. A segment that never
+    // reached finality must not turn that traffic into a finality violation (and its permanent root latch).
+    h.planeRefusal(request.nonce);
+    h.router.completed(request.nonce, { result: "response", status: 404, outcomeHeader: "rejected", latencyMs: 1 });
+    assert.equal(h.router.totals.finalityViolations, 0);
+    assert.deepEqual(h.violations, []);
+    assert.deepEqual(h.producerViolations, []);
+    assert.deepEqual(h.router.status().finality.violatedSegments, []);
+    assert.equal(h.router.totals.sealed, 0);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    h.cleanup();
+  }
 });
 
 test("a sequence gap or a reported drop makes every live segment incomplete", async () => {

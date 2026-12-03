@@ -59,14 +59,25 @@ class Journal {
   private overflowed = false;
   private readonly timer: NodeJS.Timeout;
 
-  constructor(filePath: string, private readonly maxBytes: number, flushMs = 50) {
+  private readonly closed: Promise<void>;
+  private failure: Error | undefined;
+
+  constructor(filePath: string, private readonly maxBytes: number, onFailure?: () => void) {
     this.stream = createWriteStream(filePath, { flags: "wx" });
-    this.timer = setInterval(() => this.flush(), flushMs);
+    this.closed = new Promise(resolve => this.stream.once("close", resolve));
+    this.stream.on("error", error => {
+      if (this.failure) return;
+      this.failure = error;
+      clearInterval(this.timer);
+      this.buffer = [];
+      onFailure?.();
+    });
+    this.timer = setInterval(() => this.flush(), 50);
     this.timer.unref();
   }
 
   append(entry: Record<string, unknown>): void {
-    if (this.overflowed) return;
+    if (this.failure || this.overflowed) return;
     assertEvidenceSafe(entry, "$journal");
     const line = `${JSON.stringify(entry)}\n`;
     if (this.bytes + line.length > this.maxBytes) { this.overflowed = true; return; }
@@ -89,8 +100,13 @@ class Journal {
 
   async close(): Promise<JournalSummary> {
     clearInterval(this.timer);
-    this.flush();
-    await new Promise<void>((resolve, reject) => { this.stream.end((error?: Error | null) => (error ? reject(error) : resolve())); });
+    if (!this.failure) {
+      this.flush();
+      this.stream.end();
+    }
+    // A filesystem close failure can arrive after the writable side finishes.
+    await this.closed;
+    if (this.failure) throw this.failure;
     return { lines: this.lines, bytes: this.bytes, sha256: this.hash.digest("hex"), overflow: this.overflowed };
   }
 }
@@ -148,8 +164,8 @@ export class Collector implements CollectorSink {
   /** Field qualification only: the bounded lane for REMOTE-peer requests. Absent in every Slice-1/2/3 run, which behaves exactly as before. */
   private external: ExternalReducer | null = null;
 
-  constructor(journalPath: string | null, private readonly limits: CollectorLimits = DEFAULT_COLLECTOR_LIMITS) {
-    this.journal = journalPath === null ? null : new Journal(journalPath, limits.maxJournalBytes);
+  constructor(journalPath: string | null, private readonly limits: CollectorLimits = DEFAULT_COLLECTOR_LIMITS, onJournalFailure?: () => void) {
+    this.journal = journalPath === null ? null : new Journal(journalPath, limits.maxJournalBytes, onJournalFailure);
   }
 
   // ---- anomalies

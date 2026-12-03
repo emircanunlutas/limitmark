@@ -461,7 +461,11 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
     try {
       const dir = path.join(this.options.root, "segments", name);
       mkdirSync(dir, { mode: 0o700 });
-      collector = new Collector(path.join(dir, "journal.jsonl"), { ...DEFAULT_COLLECTOR_LIMITS, maxRequests: this.options.limits.maxRecords });
+      collector = new Collector(
+        path.join(dir, "journal.jsonl"),
+        { ...DEFAULT_COLLECTOR_LIMITS, maxRequests: this.options.limits.maxRecords },
+        () => this.fail("segment journal write failed"),
+      );
     } catch {
       this.suspend("evidence-write-failed");
       return;
@@ -527,11 +531,11 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
       try {
         final = await this.seal(segment);
       } catch (error) {
-        // A summary that cannot be written leaves the segment unfinalized on disk; it is never reported as sealed. Evidence can no
+        // A failed journal or summary leaves the segment unfinalized on disk; it is never reported as sealed. Evidence can no
         // longer be finalized, so the runtime stops (fail closed) instead of admitting requests it may not be able to account for.
         this.options.log?.({ event: "segment-seal-failed", seq: segment.seq, error: (error as Error).name });
         this.totals.sealFailures++;
-        this.everyLive("event_channel_loss", "segment summary could not be written");
+        this.everyLive("event_channel_loss", this.terminalFailure ?? "segment summary could not be written");
         this.fail("segment summary could not be written");
         final = false;
       }
