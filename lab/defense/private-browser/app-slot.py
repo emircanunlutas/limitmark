@@ -3,6 +3,7 @@
 import array
 import signal
 import contextlib
+import fcntl
 import os
 import pathlib
 import re
@@ -15,6 +16,7 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 SLOT = "app-slot.sock"
+RENDEZVOUS_SECONDS = 60
 
 
 def require(ok, message):
@@ -29,6 +31,42 @@ def endpoint(directory):
             and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700,
             "Expected a private run directory owned by the service UID")
     return str(path / SLOT)
+
+
+def hold(directory):
+    """Take the run directory's exclusive instance lock; the kernel drops it when the holder exits, however it exits."""
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException as error:
+        os.close(fd)
+        if isinstance(error, BlockingIOError):
+            raise RuntimeError("Another app slot instance holds this run directory") from None
+        raise
+    return fd
+
+
+def listening(address):
+    """Whether a socket in this network namespace is listening on the path (an instance that holds no lock)."""
+    with open("/proc/net/unix", "rb") as table:
+        next(table, None)
+        for line in table:
+            fields = line.split(None, 7)
+            if len(fields) == 8 and fields[7].rstrip(b"\n") == address.encode() and int(fields[3], 16) & 0x10000:
+                return True
+    return False
+
+
+def vacate(address):
+    """Remove an endpoint left by a dead instance. The caller holds the directory lock, so no corrected instance owns it."""
+    try:
+        info = os.lstat(address)
+    except FileNotFoundError:
+        return
+    require(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid(),
+            "Refusing to replace a path that is not a socket of the service UID")
+    require(not listening(address), "A live listener already owns the app slot endpoint")
+    os.unlink(address)
 
 
 def check_peer(conn):
@@ -100,21 +138,26 @@ def serve(directory):
     require(not subprocess.check_output(["git", "status", "--porcelain"]), "Expected clean app checkout")
     address = endpoint(directory)
     os.umask(0o077)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server:
-        server.bind(address)
-        try:
-            server.listen(1)
-            server.settimeout(60)
-            connection, _ = server.accept()
-            server.close()
-            os.unlink(address)
-            with connection:
-                return launch(connection, directory)
-        finally:
-            if server.fileno() != -1:
+    lock = hold(directory)
+    try:
+        vacate(address)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server:
+            server.bind(address)
+            try:
+                server.listen(1)
+                server.settimeout(RENDEZVOUS_SECONDS)
+                connection, _ = server.accept()
+                server.close()
                 os.unlink(address)
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(os.path.join(directory, "http.sock"))
+                with connection:
+                    return launch(connection, directory)
+            finally:
+                if server.fileno() != -1:
+                    os.unlink(address)
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(directory, "http.sock"))
+    finally:
+        os.close(lock)
 
 
 def terminate(_signum, _frame):

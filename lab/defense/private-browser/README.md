@@ -50,7 +50,7 @@ python3 lab/defense/private-browser/app-slot.py serve /slot
 node --import tsx lab/defense/private-browser/run.ts 18443 /tls /out/run /slot
 ```
 
-Each worker accepts one launch and waits up to 60 seconds for connection. App exit propagates to the supervisor. Loss of the supervising connection stops the app. Use a new private directory and fresh run keys on restart. The three-argument command above remains the single-host deployment. Both paths retain the existing read-only ingress contract.
+Each worker accepts one launch and waits up to 60 seconds for connection. App exit propagates to the supervisor. Loss of the supervising connection stops the app. Use a new private directory and fresh run keys on restart. A worker killed without cleanup (SIGKILL, an OOM kill or a host reset) while it waits leaves its `app-slot.sock` in the directory, so the next start takes an exclusive lock on the run directory and, only while holding it, removes a leftover that is a socket of the service UID with no listener in the network namespace. A second worker on a directory that another worker holds, a leftover that is not a socket, and a socket that something listens on are refused with an error and left untouched. The lock is released by the kernel when its holder exits, so a restart policy recovers by itself. A worker that predates this behaviour holds no lock; never run one beside a current worker on the same directory. Stop the old container first. The three-argument command above remains the single-host deployment. Both paths retain the existing read-only ingress contract.
 
 ### Reproduce the container integration
 
@@ -66,12 +66,12 @@ docker build -f "$context/lab/defense/private-browser/Dockerfile" -t "lm-app-slo
 
 bash tests/private-app-slot.sh "lm-app-slot:$sha" ../slot-read read
 bash tests/private-app-slot.sh "lm-app-slot:$sha" ../slot-loss app-loss
-for mode in shared-net app-term supervisor-loss legacy; do
+for mode in shared-net app-term supervisor-loss stale-slot legacy; do
     bash tests/private-app-slot.sh "lm-app-slot:$sha" "../slot-$mode" "$mode"
 done
 ```
 
-The checks use a fresh directory for each result and remove their containers and run volumes on exit. The read test saves the client observations, reconciled decisions, journal, summary and isolation observations. The app-loss test kills the app container after two responses and checks that the run is incomplete. The shared-net test intentionally places both processes in one network namespace and requires startup rejection before ingress is ready. This topology shares a kernel and a trusted Docker operator. Deployment across independent machines requires another transport.
+The checks use a fresh directory for each result and remove their containers and run volumes on exit. The read test saves the client observations, reconciled decisions, journal, summary and isolation observations. The app-loss test kills the app container after two responses and checks that the run is incomplete. The shared-net test intentionally places both processes in one network namespace and requires startup rejection before ingress is ready. The stale-slot test kills the waiting app container with SIGKILL, requires its endpoint to remain in the volume, starts the same container again, requires it to listen once more without any change to the directory, and then takes the read path. This topology shares a kernel and a trusted Docker operator. Deployment across independent machines requires another transport.
 
 ## Deposit a finalized run on a second Linux machine
 
