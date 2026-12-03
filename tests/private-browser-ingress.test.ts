@@ -24,7 +24,7 @@ async function freePort(): Promise<number> {
 }
 
 /** A fake Plane that records what crosses the ingress and answers with every relayable header plus some that must not pass. */
-async function withIngress(run: (context: { port: number; collector: Collector; seen: http.IncomingHttpHeaders[] }) => Promise<void>) {
+async function withIngress(run: (context: { port: number; collector: Collector; seen: http.IncomingHttpHeaders[]; counts: ReturnType<typeof createPrivateBrowserIngress>["counts"] }) => Promise<void>) {
   const seen: http.IncomingHttpHeaders[] = [];
   const plane = http.createServer((req, res) => {
     seen.push(req.headers);
@@ -42,7 +42,7 @@ async function withIngress(run: (context: { port: number; collector: Collector; 
   });
   await ingress.listen();
   try {
-    await run({ port, collector, seen });
+    await run({ port, collector, seen, counts: ingress.counts });
   } finally {
     await ingress.close();
     plane.close();
@@ -124,6 +124,17 @@ test("refuses unauthenticated clients and non-read requests before the Plane", a
       [`GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`]: 400,
     };
     for (const [request, expected] of Object.entries(refused)) assert.equal((await exchange(port, request)).status, expected, request.split("\r\n")[0]);
+    assert.equal(seen.length, 0);
+    assert.equal(collector.size, 0);
+  });
+});
+
+test("accounts once for a missing HTTP/1.1 Host without forwarding or issuing a receipt", async () => {
+  await withIngress(async ({ port, collector, seen, counts }) => {
+    const response = await exchange(port, "GET / HTTP/1.1\r\nConnection: close\r\n\r\n");
+    assert.equal(response.status, 400);
+    assert.equal(response.headers[RECEIPT_HEADER], undefined);
+    assert.deepEqual(counts(), { tlsErrors: 0, httpRefusals: 1, busyRefusals: 0, evidenceRefusals: 0, admitted: 0 });
     assert.equal(seen.length, 0);
     assert.equal(collector.size, 0);
   });
