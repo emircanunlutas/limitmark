@@ -176,7 +176,7 @@ for (const stage of ["open", "periodic-write", "final-write", "file-close"] as c
     const h = harness();
     const create = fs.createWriteStream;
     const injected = new Error(`fixture ${stage} failure`);
-    t.mock.method(fs, "createWriteStream", (file: fs.PathLike, options: BufferEncoding | fs.WriteStreamOptions | undefined) =>
+    t.mock.method(fs, "createWriteStream", (file: fs.PathLike, options: Parameters<typeof create>[1]) =>
       create(file, {
         ...(typeof options === "string" ? { encoding: options } : options),
         fs: {
