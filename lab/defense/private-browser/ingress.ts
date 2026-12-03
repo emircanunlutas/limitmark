@@ -58,13 +58,20 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
   const counts: IngressCounts = { tlsErrors: 0, httpRefusals: 0, busyRefusals: 0, evidenceRefusals: 0, admitted: 0 };
   let inFlight = 0;
   let closing = false;
+  // The first response on a connection that ends it. Node still parses a request pipelined behind such a response and emits it, but
+  // that request's response is never given a socket, so it can neither finish nor close.
+  const closedBy = new WeakMap<Duplex, http.ServerResponse>();
 
   class IngressResponse extends http.ServerResponse {
     constructor(...args: ConstructorParameters<typeof http.ServerResponse>) {
       super(...args);
       const [req] = args;
       // Node creates the response before its HTTP/1.1 Host check, which sends a 400 without emitting request or clientError.
-      if (req.httpVersion === "1.1" && req.headers.host === undefined) counts.httpRefusals++;
+      if (req.httpVersion === "1.1" && req.headers.host === undefined) {
+        counts.httpRefusals++;
+        // Node's own 400 for this case closes the connection.
+        closedBy.set(req.socket, this);
+      }
     }
   }
 
@@ -89,8 +96,15 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
   server.on("clientError", (_error, socket) => { counts.httpRefusals++; socket.destroy(); });
 
   function empty(res: http.ServerResponse, status: number) {
+    if (!closedBy.has(res.req.socket)) closedBy.set(res.req.socket, res);
     res.writeHead(status, { "cache-control": "no-store", connection: "close", "content-length": 0 });
     res.end();
+  }
+
+  /** True when an earlier response on this connection ends it, so a response to this request could never be written. */
+  function behindClosing(req: http.IncomingMessage, res: http.ServerResponse) {
+    const owner = closedBy.get(req.socket);
+    return owner !== undefined && owner !== res;
   }
 
   function refuse(res: http.ServerResponse, status: number) {
@@ -99,13 +113,16 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
   }
 
   function handle(req: http.IncomingMessage, res: http.ServerResponse) {
+    // Evaluated before this response can mark the connection, so only an earlier response counts.
+    const behind = behindClosing(req, res);
+    if (!res.shouldKeepAlive && !closedBy.has(req.socket)) closedBy.set(req.socket, res);
     const target = req.url ?? "";
     if (req.headersDistinct.host?.length !== 1 || req.headers.host !== authority
         || !target.startsWith("/") || target.startsWith("//") || !/^[\x21-\x7e]+$/.test(target)
         || req.headers["content-length"] !== undefined || req.headers["transfer-encoding"] !== undefined
         || req.headers.upgrade !== undefined) return refuse(res, 400);
     if (req.method !== "GET") return refuse(res, 405);
-    if (closing || inFlight >= MAX_IN_FLIGHT) {
+    if (closing || inFlight >= MAX_IN_FLIGHT || behind) {
       counts.busyRefusals++;
       return empty(res, 503);
     }
@@ -120,6 +137,7 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
     counts.admitted++;
     const started = performance.now();
     inFlight++;
+    let completed = false;
     let answer: { result: ClientResultKind; status: number; outcomeHeader?: string } | undefined;
 
     // The HTTPS front owns the measurement tag. Caller headers, including any
@@ -174,10 +192,18 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
     res.once("close", () => {
       if (!res.writableFinished) complete({ result: "reset" });
     });
+    // A response queued behind one that closes the connection never gets a socket, so it emits neither "finish" nor "close".
+    req.socket.once("close", onSocketClose);
+    function onSocketClose() {
+      if (!res.writableFinished) complete({ result: "reset" });
+    }
     upstream.once("error", () => fail("error"));
     upstream.end();
 
     function complete(observed: { result: ClientResultKind; status?: number; outcomeHeader?: string }) {
+      if (completed) return;
+      completed = true;
+      req.socket.off("close", onSocketClose);
       clearTimeout(deadline);
       upstream.destroy();
       ledger.completed(nonce, { ...observed, latencyMs: performance.now() - started });
