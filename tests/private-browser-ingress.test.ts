@@ -139,3 +139,28 @@ test("accounts once for a missing HTTP/1.1 Host without forwarding or issuing a 
     assert.equal(collector.size, 0);
   });
 });
+
+test("counts each absent or unusable Host refusal exactly once, whatever the method or HTTP version, without forwarding it", async () => {
+  await withIngress(async ({ port, collector, seen, counts }) => {
+    // The first four never reach the request handler (Node answers 400 itself). HTTP/1.0 without a Host and an empty Host do reach it
+    // and are counted there, so also counting them in the response constructor would count them twice.
+    const refused: [string, string][] = [
+      ["POST without a Host", "POST / HTTP/1.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"],
+      ["Upgrade without a Host", "GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"],
+      ["Expect without a Host", "GET / HTTP/1.1\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"],
+      ["absolute-form target without a Host", `GET https://127.0.0.1:${port}/ HTTP/1.1\r\nConnection: close\r\n\r\n`],
+      ["HTTP/1.0 without a Host", "GET / HTTP/1.0\r\n\r\n"],
+      ["an empty Host", "GET / HTTP/1.1\r\nHost:\r\nConnection: close\r\n\r\n"],
+    ];
+    let expected = 0;
+    for (const [label, request] of refused) {
+      const response = await exchange(port, request);
+      assert.equal(response.status, 400, label);
+      assert.equal(response.headers[RECEIPT_HEADER], undefined, label);
+      assert.equal(counts().httpRefusals, ++expected, label);
+    }
+    assert.deepEqual(counts(), { tlsErrors: 0, httpRefusals: refused.length, busyRefusals: 0, evidenceRefusals: 0, admitted: 0 });
+    assert.equal(seen.length, 0);
+    assert.equal(collector.size, 0);
+  });
+});
