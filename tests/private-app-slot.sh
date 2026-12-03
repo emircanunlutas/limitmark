@@ -4,7 +4,7 @@ set -euo pipefail
 image=${1:?local candidate image}
 output=${2:?new evidence directory}
 mode=${3:-read}
-[[ "$mode" == read || "$mode" == app-loss || "$mode" == shared-net || "$mode" == supervisor-loss || "$mode" == app-term || "$mode" == legacy ]]
+[[ "$mode" == read || "$mode" == app-loss || "$mode" == shared-net || "$mode" == supervisor-loss || "$mode" == app-term || "$mode" == stale-slot || "$mode" == legacy ]]
 umask 077
 mkdir "$output"
 run="lm-slot-$(date +%s)-$$-$RANDOM"
@@ -55,6 +55,23 @@ for _ in {1..40}; do
     sleep .25
 done
 docker exec "$app" test -S /slot/app-slot.sock
+if [[ "$mode" == stale-slot ]]; then
+    # SIGKILL runs no cleanup, so the app dies with its endpoint still in the volume. The same container started again
+    # must replace the leftover, wait for the supervisor and then take the normal read path below.
+    listens='import pathlib, sys; p = sys.argv[1].encode(); rows = pathlib.Path("/proc/net/unix").read_bytes().splitlines()[1:]; sys.exit(0 if any(len(f := r.split(None, 7)) == 8 and f[7] == p and int(f[3], 16) & 0x10000 for r in rows) else 1)'
+    docker kill "$app" >/dev/null
+    docker run --rm "${runtime[@]}" --network none -v "$run-slot:/slot:ro" "$image" test -S /slot/app-slot.sock
+    killed=$(date +%s.%N)
+    docker start "$app" >/dev/null
+    for _ in {1..80}; do
+        if docker exec "$app" python3 -c "$listens" /slot/app-slot.sock; then break; fi
+        sleep .25
+    done
+    docker exec "$app" python3 -c "$listens" /slot/app-slot.sock
+    [[ $(docker inspect -f '{{.State.Running}}' "$app") == true ]]
+    printf 'restart_to_listening_seconds %s\nrestart_count %s\n' \
+        "$(python3 -c "import time; print(round(time.time() - $killed, 2))")" "$(docker inspect -f '{{.RestartCount}}' "$app")" > "$output/stale-slot.txt"
+fi
 fi
 edge_network=none
 if [[ "$mode" == shared-net ]]; then edge_network="container:$app"; fi
@@ -142,9 +159,9 @@ else
 fi
 code=$(docker wait "$edge")
 docker cp "$edge:/out/run/." "$output/"
-if [[ "$mode" == read || "$mode" == legacy ]]; then
+if [[ "$mode" == read || "$mode" == stale-slot || "$mode" == legacy ]]; then
     [[ "$code" == 0 ]]
-    if [[ "$mode" == read ]]; then [[ $(docker wait "$app") == 0 ]]; fi
+    if [[ "$mode" == read || "$mode" == stale-slot ]]; then [[ $(docker wait "$app") == 0 ]]; fi
     docker run --rm -i "${runtime[@]}" --network none -v "$run-evidence:/out:ro" "$image" sh -ec '
         cat >/tmp/client.json
         node --import tsx lab/defense/private-browser/verify.ts /out/run /tmp/client.json
