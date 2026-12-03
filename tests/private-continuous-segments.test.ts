@@ -224,6 +224,40 @@ for (const stage of ["open", "periodic-write", "final-write", "file-close"] as c
   });
 }
 
+test("a segment whose journal failed is remembered as not final: its late events are not a finality violation", { timeout: 3_000 }, async t => {
+  const h = harness({ latchProducerViolations: true });
+  const create = fs.createWriteStream;
+  const injected = new Error("fixture journal write failure");
+  t.mock.method(fs, "createWriteStream", (file: fs.PathLike, options: Parameters<typeof create>[1]) =>
+    create(file, {
+      ...(typeof options === "string" ? { encoding: options } : options),
+      fs: { open: fs.open, close: fs.close, write: (_fd, data, _offset, _length, _position, done) => done(injected, 0, data) },
+    }));
+  syncBuiltinESMExports();
+  try {
+    h.router.start();
+    const request = h.router.reserve(META);
+    assert.ok(request);
+    for (let check = 0; check < 100 && h.failures.length === 0; check++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(h.failures, ["segment journal write failed"]);
+    await h.router.shutdown("service-exited");
+    assert.equal(h.router.status().finality.sealedThrough, 1);
+    // The producers and the ingress still account for the request after its unsealed segment has left the live set. A segment that never
+    // reached finality must not turn that traffic into a finality violation (and its permanent root latch).
+    h.planeRefusal(request.nonce);
+    h.router.completed(request.nonce, { result: "response", status: 404, outcomeHeader: "rejected", latencyMs: 1 });
+    assert.equal(h.router.totals.finalityViolations, 0);
+    assert.deepEqual(h.violations, []);
+    assert.deepEqual(h.producerViolations, []);
+    assert.deepEqual(h.router.status().finality.violatedSegments, []);
+    assert.equal(h.router.totals.sealed, 0);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    h.cleanup();
+  }
+});
+
 test("a sequence gap or a reported drop makes every live segment incomplete", async () => {
   for (const fault of ["gap", "drop"] as const) {
     const h = harness();
