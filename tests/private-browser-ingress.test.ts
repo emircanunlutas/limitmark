@@ -24,7 +24,7 @@ async function freePort(): Promise<number> {
 }
 
 /** A fake Plane that records what crosses the ingress and answers with every relayable header plus some that must not pass. */
-async function withIngress(run: (context: { port: number; collector: Collector; seen: http.IncomingHttpHeaders[] }) => Promise<void>) {
+async function withIngress(run: (context: { port: number; collector: Collector; seen: http.IncomingHttpHeaders[]; counts: ReturnType<typeof createPrivateBrowserIngress>["counts"] }) => Promise<void>) {
   const seen: http.IncomingHttpHeaders[] = [];
   const plane = http.createServer((req, res) => {
     seen.push(req.headers);
@@ -42,7 +42,7 @@ async function withIngress(run: (context: { port: number; collector: Collector; 
   });
   await ingress.listen();
   try {
-    await run({ port, collector, seen });
+    await run({ port, collector, seen, counts: ingress.counts });
   } finally {
     await ingress.close();
     plane.close();
@@ -124,6 +124,42 @@ test("refuses unauthenticated clients and non-read requests before the Plane", a
       [`GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`]: 400,
     };
     for (const [request, expected] of Object.entries(refused)) assert.equal((await exchange(port, request)).status, expected, request.split("\r\n")[0]);
+    assert.equal(seen.length, 0);
+    assert.equal(collector.size, 0);
+  });
+});
+
+test("accounts once for a missing HTTP/1.1 Host without forwarding or issuing a receipt", async () => {
+  await withIngress(async ({ port, collector, seen, counts }) => {
+    const response = await exchange(port, "GET / HTTP/1.1\r\nConnection: close\r\n\r\n");
+    assert.equal(response.status, 400);
+    assert.equal(response.headers[RECEIPT_HEADER], undefined);
+    assert.deepEqual(counts(), { tlsErrors: 0, httpRefusals: 1, busyRefusals: 0, evidenceRefusals: 0, admitted: 0 });
+    assert.equal(seen.length, 0);
+    assert.equal(collector.size, 0);
+  });
+});
+
+test("counts each absent or unusable Host refusal exactly once, whatever the method or HTTP version, without forwarding it", async () => {
+  await withIngress(async ({ port, collector, seen, counts }) => {
+    // The first four never reach the request handler (Node answers 400 itself). HTTP/1.0 without a Host and an empty Host do reach it
+    // and are counted there, so also counting them in the response constructor would count them twice.
+    const refused: [string, string][] = [
+      ["POST without a Host", "POST / HTTP/1.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"],
+      ["Upgrade without a Host", "GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"],
+      ["Expect without a Host", "GET / HTTP/1.1\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"],
+      ["absolute-form target without a Host", `GET https://127.0.0.1:${port}/ HTTP/1.1\r\nConnection: close\r\n\r\n`],
+      ["HTTP/1.0 without a Host", "GET / HTTP/1.0\r\n\r\n"],
+      ["an empty Host", "GET / HTTP/1.1\r\nHost:\r\nConnection: close\r\n\r\n"],
+    ];
+    let expected = 0;
+    for (const [label, request] of refused) {
+      const response = await exchange(port, request);
+      assert.equal(response.status, 400, label);
+      assert.equal(response.headers[RECEIPT_HEADER], undefined, label);
+      assert.equal(counts().httpRefusals, ++expected, label);
+    }
+    assert.deepEqual(counts(), { tlsErrors: 0, httpRefusals: refused.length, busyRefusals: 0, evidenceRefusals: 0, admitted: 0 });
     assert.equal(seen.length, 0);
     assert.equal(collector.size, 0);
   });

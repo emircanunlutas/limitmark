@@ -59,7 +59,17 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
   let inFlight = 0;
   let closing = false;
 
+  class IngressResponse extends http.ServerResponse {
+    constructor(...args: ConstructorParameters<typeof http.ServerResponse>) {
+      super(...args);
+      const [req] = args;
+      // Node creates the response before its HTTP/1.1 Host check, which sends a 400 without emitting request or clientError.
+      if (req.httpVersion === "1.1" && req.headers.host === undefined) counts.httpRefusals++;
+    }
+  }
+
   const server = https.createServer({
+    ServerResponse: IngressResponse, requireHostHeader: true,
     ...tls, requestCert: true, rejectUnauthorized: true, minVersion: "TLSv1.3", handshakeTimeout: 3_000,
     maxHeaderSize: 8_192, headersTimeout: 5_000, requestTimeout: 5_000, keepAliveTimeout: 1_000,
     connectionsCheckingInterval: 1_000, shouldUpgradeCallback: () => false,
