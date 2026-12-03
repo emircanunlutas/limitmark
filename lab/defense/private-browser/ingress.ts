@@ -61,6 +61,7 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
   // The first response on a connection that ends it. Node still parses a request pipelined behind such a response and emits it, but
   // that request's response is never given a socket, so it can neither finish nor close.
   const closedBy = new WeakMap<Duplex, http.ServerResponse>();
+  const socketCompletions = new WeakMap<Duplex, Set<() => void>>();
 
   class IngressResponse extends http.ServerResponse {
     constructor(...args: ConstructorParameters<typeof http.ServerResponse>) {
@@ -159,7 +160,7 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
       });
       response.once("error", () => fail("error"));
       response.once("end", () => {
-        if (answer || res.destroyed) return;
+        if (completed || answer || res.destroyed) return;
         const status = response.statusCode ?? 502;
         const outcome = response.headers[OUTCOME_HEADER];
         answer = { result: "response", status, outcomeHeader: typeof outcome === "string" ? outcome : undefined };
@@ -175,7 +176,7 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
     });
 
     function fail(result: "error" | "timeout") {
-      if (answer || res.destroyed) return;
+      if (completed || answer || res.destroyed) return;
       answer = { result, status: 502 };
       upstream.destroy();
       res.setHeader(RECEIPT_HEADER, receipt);
@@ -192,8 +193,20 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
     res.once("close", () => {
       if (!res.writableFinished) complete({ result: "reset" });
     });
-    // A response queued behind one that closes the connection never gets a socket, so it emits neither "finish" nor "close".
-    req.socket.once("close", onSocketClose);
+    // Queued responses may never emit a terminal event. Share one socket listener across all admitted requests.
+    const socket = req.socket;
+    let pending = socketCompletions.get(socket);
+    if (!pending) {
+      const completions = new Set<() => void>();
+      pending = completions;
+      socketCompletions.set(socket, completions);
+      socket.once("close", () => {
+        socketCompletions.delete(socket);
+        for (const finish of completions) finish();
+      });
+    }
+    const completions = pending;
+    completions.add(onSocketClose);
     function onSocketClose() {
       if (!res.writableFinished) complete({ result: "reset" });
     }
@@ -203,7 +216,7 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
     function complete(observed: { result: ClientResultKind; status?: number; outcomeHeader?: string }) {
       if (completed) return;
       completed = true;
-      req.socket.off("close", onSocketClose);
+      completions.delete(onSocketClose);
       clearTimeout(deadline);
       upstream.destroy();
       ledger.completed(nonce, { ...observed, latencyMs: performance.now() - started });
