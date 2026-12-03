@@ -8,7 +8,7 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import { evidenceSafeError } from "../evidence/redact";
 import { EvidenceRun, REPOSITORY_ROOT, collectEnvironment, collectGitState } from "../evidence/manifest";
-import { EXPECTED_DB_TESTS } from "../linux/results";
+import { evaluateDbRun, EXPECTED_DB_TESTS } from "../linux/results";
 import { assertVersion, labDbDown, labDbUp, teardownOnCrash, testEnvironment, type PgVersion } from "./lab-db";
 
 /** Reviewed count of TEST_DATABASE_URL-gated tests; a different count is reported as FAIL so it is noticed. */
@@ -18,9 +18,10 @@ const SUITES = [
   "tests/notification-outbox.integration.test.ts",
   "tests/admin-inquiry-repository.integration.test.ts",
   "tests/admin-inquiry-mutations.integration.test.ts",
+  "tests/admin-notification-delivery.integration.test.ts",
 ];
 
-type Summary = { tests: number; pass: number; fail: number; skipped: number; cancelled: number; exitCode: number };
+type Summary = ReturnType<typeof evaluateDbRun>;
 
 function runSuites(environment: Record<string, string>): Promise<Summary> {
   return new Promise((resolve, reject) => {
@@ -33,9 +34,8 @@ function runSuites(environment: Record<string, string>): Promise<Summary> {
     child.stderr.on("data", (chunk) => { output += chunk; });
     child.on("error", reject);
     child.on("close", (code) => {
-      const read = (label: string) => Number(new RegExp(`^ℹ ${label} (\\d+)`, "m").exec(output)?.[1] ?? NaN);
-      process.stdout.write(output.split("\n").filter((line) => /^(ℹ|✖|✔ )/.test(line) || line.includes("ℹ")).slice(-40).join("\n") + "\n");
-      resolve({ tests: read("tests"), pass: read("pass"), fail: read("fail"), skipped: read("skipped"), cancelled: read("cancelled"), exitCode: code ?? 1 });
+      process.stdout.write(output);
+      resolve(evaluateDbRun(output, code ?? 1));
     });
   });
 }
@@ -65,11 +65,8 @@ async function main(): Promise<void> {
       const outcome = await runVersion(version);
       serverVersion = outcome.serverVersion;
       const { summary } = outcome;
-      metrics = { ...summary, expectedTests: EXPECTED_DB_TESTS };
-      if (summary.exitCode !== 0) reasons.push(`test process exit code ${summary.exitCode}`);
-      if (summary.fail !== 0 || summary.cancelled !== 0) reasons.push(`${summary.fail} failed, ${summary.cancelled} cancelled`);
-      if (summary.skipped !== 0) reasons.push(`${summary.skipped} skipped (the lab must run every DB test)`);
-      if (summary.tests !== EXPECTED_DB_TESTS) reasons.push(`ran ${summary.tests} tests, reviewed count is ${EXPECTED_DB_TESTS}`);
+      metrics = { ...summary.counts, expectedTests: EXPECTED_DB_TESTS };
+      if (summary.failure) reasons.push(summary.failure);
       result = reasons.length === 0 ? "PASS" : "FAIL";
     } catch (error) {
       reasons.push(evidenceSafeError(error));

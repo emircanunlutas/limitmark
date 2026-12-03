@@ -6,9 +6,9 @@
 export type NodeTestCounts = { tests: number; pass: number; fail: number; skipped: number; cancelled: number };
 
 /** Reviewed counts. A different number is a failed step so that a silently missing or newly skipped test is noticed. */
-export const EXPECTED_DB_TESTS = 34;
-/** `npm test` skips exactly the TEST_DATABASE_URL-gated tests (they run in the DB steps, and only there). */
-export const EXPECTED_NPM_TEST_SKIPPED = EXPECTED_DB_TESTS;
+export const EXPECTED_DB_TESTS = 40;
+/** `npm test` skips the database-gated tests and the Windows ACL/SID test on Linux. */
+export const EXPECTED_NPM_TEST_SKIPPED = EXPECTED_DB_TESTS + 1;
 
 const KNOWN_FAULT = /Cannot read properties of null \(reading 'write'\)/;
 
@@ -39,6 +39,6 @@ export function evaluateNpmTestRun(output: string, exitCode: number): { counts: 
   if (!counts) return { counts, failure: "no test summary in the output (the tests may not have run)" };
   if (KNOWN_FAULT.test(output)) return { counts, failure: "known postgres.js defect observed in the output (a finding; never a pass)" };
   if (counts.tests < 1 || counts.fail !== 0 || counts.cancelled !== 0) return { counts, failure: "failed or cancelled tests, or none ran" };
-  if (counts.skipped !== EXPECTED_NPM_TEST_SKIPPED) return { counts, failure: `${counts.skipped} tests were skipped; exactly the ${EXPECTED_NPM_TEST_SKIPPED} database-gated tests may be` };
+  if (counts.skipped !== EXPECTED_NPM_TEST_SKIPPED) return { counts, failure: `${counts.skipped} tests were skipped; exactly the ${EXPECTED_NPM_TEST_SKIPPED} database-gated or Windows-only tests may be` };
   return { counts };
 }
