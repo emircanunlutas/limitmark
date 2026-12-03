@@ -16,6 +16,7 @@ import { BA0_COLLAPSE_LOCAL_V1 } from "../collapse-thresholds";
 import { ChainBoundaryProcess, NextAppProcess } from "../field-processes";
 import { HopTrustRoot } from "../hop-keys";
 import { PLANE_L2_ENTRY, PlaneProcess } from "../plane-process";
+import { createAppRelay } from "./app-relay";
 
 export type DefenseChain = {
   readonly plane: PlaneProcess;
@@ -72,20 +73,7 @@ export async function startDefenseChain(
       endpointFd = openSync(path.join(appSlot, "http.sock"), O_PATH | constants.O_NOFOLLOW);
       if (!fstatSync(endpointFd).isSocket()) throw new Error("Expected a Unix socket in the private slot");
       const socketPath = `/proc/self/fd/${endpointFd}`;
-      relay = net.createServer(client => {
-        const upstream = net.connect(socketPath);
-        connections.add(client);
-        const close = () => {
-          client.destroy();
-          upstream.destroy();
-          connections.delete(client);
-        };
-        client.on("error", close).once("close", close);
-        upstream.on("error", close).once("close", close);
-        client.setTimeout(8_000, close);
-        client.pipe(upstream).pipe(client);
-      });
-      relay.maxConnections = 256;
+      relay = createAppRelay(() => net.connect(socketPath), connections);
       relay.listen(0, "127.0.0.1");
       await once(relay, "listening");
       appPort = (relay.address() as net.AddressInfo).port;

@@ -110,6 +110,7 @@ async function main(port: number, tlsDir: string, root: string, appSlot: string 
     onFailure: detail => {
       log({ event: "runtime-failure", detail: detail.slice(0, 120) });
       stop("service-exited");
+      writeStatus();
     },
     // This remains observable even when a preceding stream/channel fault already triggered onFailure.
     onProducerViolation: () => {

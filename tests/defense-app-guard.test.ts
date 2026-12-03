@@ -5,7 +5,7 @@ import { test } from "node:test";
 import type { AppEvent } from "../defense/core/ledger";
 import { importPublicKey } from "../defense/core/hop-proof";
 import { OB_REASONS } from "../defense/core/types";
-import { createAppGuard } from "../defense/origin/app-guard";
+import { createAppGuard, type AppGuardOptions } from "../defense/origin/app-guard";
 import { createSyntheticOrigin, type AppGuardDecision, type RequestFacts } from "../defense/origin/synthetic-origin";
 import { HopTrustRoot, type OracleRequest } from "../lab/defense/hop-keys";
 
@@ -22,20 +22,20 @@ const INVALID_POST: OracleRequest = { ...VALID_POST, body: Buffer.from("name=A")
 let counter = 0;
 const nonce = () => String(++counter).padStart(22, "A");
 
-type Rig = { root: HopTrustRoot; port: number; origin: ReturnType<typeof createSyntheticOrigin>; events: AppEvent[]; facts: RequestFacts[]; close(): Promise<void> };
-async function rig(options: { maxConcurrent?: number } = {}): Promise<Rig> {
+type Rig = { root: HopTrustRoot; port: number; origin: ReturnType<typeof createSyntheticOrigin>; events: AppEvent[]; facts: RequestFacts[]; guardStats: ReturnType<typeof createAppGuard>["stats"]; close(): Promise<void> };
+async function rig(options: { maxConcurrent?: number; clocks?: Pick<AppGuardOptions, "now" | "mono"> } = {}): Promise<Rig> {
   const root = new HopTrustRoot();
   const material = root.keyMaterial();
   const built = createAppGuard({
     keyB: importPublicKey(material.publicB), kidB: root.kidB, keyP: importPublicKey(material.publicP), kidP: root.kidP, appId: root.appId, boundaryId: root.boundaryId,
-    replayCapacity: 64, bodyDeadlineMs: 500,
+    replayCapacity: 64, bodyDeadlineMs: 500, ...options.clocks,
   });
   const events: AppEvent[] = []; const facts: RequestFacts[] = [];
   let seq = 0;
   const guard = async (req: http.IncomingMessage): Promise<AppGuardDecision> => { const decision = await built.guard(req); if (decision.ok) facts.push(decision.facts); return decision; };
   const origin = createSyntheticOrigin({ instance: "protected", maxConcurrent: options.maxConcurrent, onObservation: () => undefined, guard, onApp: (event) => { events.push({ ...event, seq: ++seq, t: 0 }); } });
   const port = await origin.listen();
-  return { root, port, origin, events, facts, close: () => origin.close() };
+  return { root, port, origin, events, facts, guardStats: built.stats, close: () => origin.close() };
 }
 
 function send(port: number, request: OracleRequest, headers: [string, string][], body: Buffer = request.body): Promise<{ status: number; body: string; raw: string }> {
@@ -68,6 +68,36 @@ test("a genuine BA+PB chain is admitted, executed and completed: the application
     assert.ok(r.events.every((event) => event.nonce === id), "events carry the SIGNED correlation id");
     const counters = r.origin.appStats();
     assert.deepEqual([counters.admitted, counters.executed, counters.stateMutations, counters.refused], [1, 1, 0, 0]);
+  } finally { await r.close(); }
+});
+
+test("a proof-clock step stays observable after time recovers and a fresh verifier restores admission", async () => {
+  const epoch = 1_700_000_000_000;
+  let offset = 0;
+  const clocks = { now: () => epoch + offset, mono: () => 0 };
+  const r = await rig({ clocks });
+  const freshRead = (receiver: Rig) => {
+    const corr = nonce();
+    const spec = { request: GET, corr, iat: epoch };
+    const pb = receiver.root.mintPb(spec);
+    const ba = receiver.root.mintBa({ ...spec, hop: pb.hop, pb });
+    return send(receiver.port, GET, [["X-Ba0-Hop-Ba", ba.header], ["X-Ba0-Hop-Pb", pb.header], ["X-Ba0-Nonce", corr]]);
+  };
+  try {
+    assert.equal((await freshRead(r)).status, 200);
+    offset = 251;
+    assert.equal((await freshRead(r)).status, 403);
+    offset = 0;
+    assert.equal((await freshRead(r)).status, 403);
+    assert.equal(r.guardStats().clockStepMs, 0);
+    assert.equal(r.guardStats().clockStep, true);
+    assert.equal(r.origin.appStats().refusedByReason["ob.clock_step"], 2);
+
+    const replacement = await rig({ clocks });
+    try {
+      assert.equal(replacement.guardStats().clockStep, false);
+      assert.equal((await freshRead(replacement)).status, 200);
+    } finally { await replacement.close(); }
   } finally { await r.close(); }
 });
 
