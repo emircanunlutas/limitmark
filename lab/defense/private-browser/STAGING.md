@@ -19,7 +19,7 @@ Open `https://127.0.0.1:18643/`. Confirm an empty 401 without credentials and a 
 
 ## Observation and custody
 
-The gate JSONL records a generated ID per request, visitor aliases for successful authorization, and the ingress status and receipt where available. A 401 from the gate has no ingress receipt. A downstream status alone cannot identify its refusal stage. Join receipt-bearing outcomes to finalized chain evidence with `verify.ts`. Delivery events describe the server-side response stream. Save browser observations for client-side delivery evidence.
+The gate JSONL records a generated ID per request, visitor aliases for successful authorization, and the ingress status and receipt where available. A 401 from the gate has no ingress receipt. A downstream status alone cannot identify its refusal stage. Join receipt-bearing outcomes to finalized chain evidence with `verify.ts`. Delivery events describe the server-side response stream. A visitor who leaves before the ingress answers keeps its admission slot until the ingress outcome is known, so the receipt is recorded with a `delivery_reset`. Requests pipelined behind a response that ends the connection are neither decided, forwarded nor audited, and malformed requests that Node refuses before the handler runs have no gate record. Save browser observations for client-side delivery evidence.
 
 ```sh
 python3 -B lab/defense/private-browser/staging_observation.py /secure/gate.jsonl --cgroup runtime=/sys/fs/cgroup/PATH

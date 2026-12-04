@@ -3,7 +3,7 @@ import { closeSync, fsyncSync, openSync, readFileSync, writeFileSync } from "nod
 import type { IncomingMessage, OutgoingHttpHeaders, ServerResponse } from "node:http";
 import { createServer, request, type ServerOptions } from "node:https";
 import { resolve } from "node:path";
-import { pipeline } from "node:stream";
+import { pipeline, type Duplex } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { RESPONSE_RELAY_HEADERS } from "../../../defense/core/types";
 import { RECEIPT_HEADER } from "./ingress";
@@ -60,6 +60,20 @@ export function createStagingGateway(options: {
   }
   let active = 0;
   let auditHealthy = true;
+  // A response that ends its connection. Node still emits requests pipelined behind it, but never gives their responses a socket.
+  const closing = new WeakSet<Duplex>();
+  // Releases for requests whose response may never get a socket, so they cannot rely on the response's own close event.
+  const watching = new WeakMap<Duplex, Set<() => void>>();
+  function watch(socket: Duplex, gone: () => void) {
+    let gones = watching.get(socket);
+    if (!gones) {
+      const set = (gones = new Set<() => void>());
+      watching.set(socket, set);
+      socket.once("close", () => { watching.delete(socket); for (const fn of set) fn(); });
+    }
+    gones.add(gone);
+    return () => gones.delete(gone);
+  }
   function record(event: AuditEvent) {
     if (!auditHealthy) return false;
     try {
@@ -73,6 +87,7 @@ export function createStagingGateway(options: {
   }
 
   function empty(res: ServerResponse, status: number, challenge = false) {
+    closing.add(res.req.socket);
     res.writeHead(status, {
       "cache-control": NO_CACHE, "content-length": 0, connection: "close",
       ...(challenge && { "www-authenticate": 'Basic realm="LimitMark staging", charset="UTF-8"' }),
@@ -81,6 +96,10 @@ export function createStagingGateway(options: {
   }
 
   function handle(req: IncomingMessage, res: ServerResponse) {
+    const socket = req.socket;
+    // Nothing can be delivered to a request behind a closing response, so none is decided, audited or forwarded.
+    if (closing.has(socket)) return;
+    if (!res.shouldKeepAlive) closing.add(socket);
     const id = randomUUID();
     const visitor = authenticate(req, credentials);
     if (!visitor) {
@@ -101,22 +120,41 @@ export function createStagingGateway(options: {
     }
 
     active++;
-    let answered = false;
+    // `settled`: the ingress outcome is known. `answered`: it is being relayed. `done`: the delivery outcome is recorded.
+    let settled = false, answered = false, done = false, released = false;
+    const left = () => res.destroyed || socket.destroyed;
+    function release() {
+      if (released) return;
+      released = true;
+      active--;
+      clearTimeout(timer);
+      unwatch();
+      upstream.destroy();
+    }
+    // A visitor who leaves keeps the slot until the ingress outcome is known, so its receipt is still recorded against the visitor.
+    function gone() {
+      if (answered && !done && !res.writableFinished) {
+        done = true;
+        record({ id, kind: "delivery_reset" });
+      }
+      if (settled) release();
+    }
     const upstream = request({
       ...ingressTls, hostname: LOOPBACK, port: ingressPort, path: target, method: "GET",
       agent: false, minVersion: "TLSv1.3", rejectUnauthorized: true,
       headers: { host: LOOPBACK + ":" + ingressPort },
     }, response => {
-      if (res.destroyed) {
-        response.destroy();
-        return;
-      }
+      settled = true;
+      const abandoned = left();
       const status = response.statusCode ?? 502;
       const value = response.headers[RECEIPT_HEADER];
       const receipt = typeof value === "string" && RECEIPT.test(value) ? value : undefined;
-      if (!record({ id, kind: "ingress_response", status, receipt })) {
+      const recorded = record({ id, kind: "ingress_response", status, receipt });
+      if (recorded && abandoned) record({ id, kind: "delivery_reset" });
+      if (!recorded || abandoned) {
         response.destroy();
-        empty(res, 503);
+        if (abandoned) release();
+        else empty(res, 503);
         return;
       }
       answered = true;
@@ -129,33 +167,35 @@ export function createStagingGateway(options: {
       delete headers.etag;
       delete headers["last-modified"];
       if (!receipt) delete headers[RECEIPT_HEADER];
-      res.once("finish", () => record({ id, kind: "delivery_finished" }));
-      res.once("close", () => {
-        if (!res.writableFinished) record({ id, kind: "delivery_reset" });
+      res.once("finish", () => {
+        if (!done) {
+          done = true;
+          record({ id, kind: "delivery_finished" });
+        }
       });
       res.writeHead(status, headers);
       pipeline(response, res, () => {});
     });
     upstream.once("error", () => {
-      if (answered || res.destroyed) return;
+      if (settled) return;
+      settled = true;
+      const abandoned = left();
       const logged = record({ id, kind: "upstream_failure", status: 502 });
-      empty(res, logged ? 502 : 503);
+      if (abandoned) release();
+      else empty(res, logged ? 502 : 503);
     });
     const timer = setTimeout(() => {
       upstream.destroy(new Error("Staging ingress deadline"));
       if (answered) res.destroy();
     }, TIMEOUT_MS);
-    res.once("close", () => {
-      active--;
-      clearTimeout(timer);
-      upstream.destroy();
-    });
+    res.once("close", gone);
+    const unwatch = watch(socket, gone);
     upstream.end();
   }
 
   const server = createServer({
-    ...browserTls, minVersion: "TLSv1.2", requestCert: false, maxHeaderSize: 8192,
-    headersTimeout: 5000, requestTimeout: 5000, keepAliveTimeout: 1000,
+    ...browserTls, minVersion: "TLSv1.2", requestCert: false, maxHeaderSize: 8192, handshakeTimeout: 3000,
+    headersTimeout: 5000, requestTimeout: 5000, keepAliveTimeout: 1000, connectionsCheckingInterval: 1000,
   }, handle);
   server.on("checkContinue", handle);
   server.on("checkExpectation", handle);
