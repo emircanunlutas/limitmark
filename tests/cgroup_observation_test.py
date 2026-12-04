@@ -5,6 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lab/defense/private-browser"))
 from cgroup_observation import sample_cgroup
+from staging_observation import observe
 
 
 class CgroupObservationTest(unittest.TestCase):
@@ -44,6 +45,25 @@ class CgroupObservationTest(unittest.TestCase):
             "oomKill": None,
         })
 
+
+
+    def test_staging_keeps_gate_outcomes_and_unknown_resource_samples_distinct(self):
+        self.write("gate.jsonl", '{"kind":"visitor_denied"}\n'
+                   '{"kind":"visitor_authorized"}\n'
+                   '{"kind":"ingress_response","status":404,"receipt":"receipt"}\n')
+        self.write("memory.events.local", "oom_kill_x 8\noom_group_kill 3\n")
+        result = observe(self.base / "gate.jsonl", {"staging": self.base})
+        self.assertEqual(result["requests"]["visitor_denied"], 1)
+        self.assertEqual(result["requests"]["visitor_authorized"], 1)
+        self.assertEqual(result["requests"]["ingress_receipt"], 1)
+        self.assertEqual(result["requests"]["upstream_failure"], 0)
+        self.assertIsNone(result["resources"]["staging"]["oomKill"])
+        self.write("memory.events.local", "oom 1\noom_kill 0\n")
+        self.assertEqual(observe(self.base / "gate.jsonl", {"staging": self.base})
+                         ["resources"]["staging"]["oomKill"], 0)
+        self.write("gate.jsonl", '{"kind":"visitor_denied"}')
+        with self.assertRaisesRegex(ValueError, "Partial staging audit record"):
+            observe(self.base / "gate.jsonl", {})
 
 if __name__ == "__main__":
     unittest.main()
