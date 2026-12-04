@@ -1,27 +1,20 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, request } from "node:https";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
 import { createStagingGateway, visitorCredentials } from "../lab/defense/private-browser/staging-gateway";
+import { syntheticTlsCertificate } from "./workers/support/synthetic-tls";
 
 test("private staging gates the complete origin and records ingress outcomes separately", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "lm-staging-test-"));
   const servers: ReturnType<typeof createServer>[] = [];
   try {
-    execFileSync(process.env.STAGING_TEST_OPENSSL ?? "openssl", [
-      "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
-      "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", "tls.key", "-out", "tls.crt",
-    ], { cwd: dir, stdio: "ignore" });
-    const cert = readFileSync(join(dir, "tls.crt"));
-    const key = readFileSync(join(dir, "tls.key"));
+    const browserTls = syntheticTlsCertificate();
+    const ingressTls = syntheticTlsCertificate();
+    const gatewayTls = syntheticTlsCertificate();
     const paths: string[] = [];
     const receipt = "00000000-0000-0000-0000-000000000001.r1";
-    const ingress = createServer({ cert, key, ca: cert, requestCert: true, rejectUnauthorized: true }, (req, res) => {
+    const ingress = createServer({ ...ingressTls, ca: gatewayTls.cert, requestCert: true, rejectUnauthorized: true }, (req, res) => {
       paths.push(req.url!);
       assert.deepEqual(req.headers, { host: "127.0.0.1:" + ingressPort, connection: "close" });
       res.writeHead(req.url === "/admin" ? 404 : 200, {
@@ -46,7 +39,7 @@ test("private staging gates the complete origin and records ingress outcomes sep
     let auditFailure = false;
     // Bind the test server on an OS-assigned port without reserving a second listener.
     const gateway = createStagingGateway({
-      ingressPort, browserTls: { cert, key }, ingressTls: { cert, key, ca: cert }, credentials,
+      ingressPort, browserTls, ingressTls: { ...gatewayTls, ca: ingressTls.cert }, credentials,
       audit(event) {
         if (auditFailure) throw new Error("test audit unavailable");
         audit.push(event);
@@ -56,7 +49,7 @@ test("private staging gates the complete origin and records ingress outcomes sep
     function get(path: string, authorized = false, method = "GET") {
       return new Promise<{ status: number; body: string; headers: Record<string, unknown> }>((resolve, reject) => {
         const req = request({
-          ca: cert, hostname: "127.0.0.1", port, path, method, agent: false,
+          ca: browserTls.cert, hostname: "127.0.0.1", port, path, method, agent: false,
           headers: authorized ? { authorization, "x-forwarded-for": "ignored", "if-none-match": '"private"' } : {},
         }, res => {
           let body = "";
@@ -99,6 +92,5 @@ test("private staging gates the complete origin and records ingress outcomes sep
     assert.deepEqual(paths, ["/", "/admin"]);
   } finally {
     await Promise.all(servers.map(server => new Promise<void>(resolve => server.close(() => resolve()))));
-    rmSync(dir, { recursive: true, force: true });
   }
 });
