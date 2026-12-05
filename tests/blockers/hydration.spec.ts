@@ -53,7 +53,7 @@ for (const profile of ["observe", "third-party-and-tracking"] as const) {
       await page.waitForLoadState("networkidle");
       await expect(page.getByRole("heading", { name: "Demo akışı tamamlandı.", exact: true })).toBeVisible();
       expect(audit.requests.filter((request) => request.method === "POST")).toHaveLength(1);
-      if (profile !== "observe") expect(audit.blocked.some((request) => request.reason === "third-party")).toBe(true);
+      if (profile !== "observe") expect(audit.blocked.filter((request) => request.reason === "third-party")).toEqual([]);
       audit.observations.heldScripts = heldScripts;
       audit.assertHealthy();
     } finally {

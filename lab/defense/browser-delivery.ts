@@ -7,7 +7,7 @@
  *
  * Usage: node --import tsx lab/defense/browser-delivery.ts <output-directory>
  * Environment: BROWSER_CHANNEL (default "chrome"; "chromium" for a Playwright-managed build) or BROWSER_EXECUTABLE.
- * Set NEXT_PUBLIC_LIMITMARK_DOCUMENT_LINKS=1 for both the build and the harness to verify native public links. The harness derives the mode
+ * Native public links are the default. Set NEXT_PUBLIC_LIMITMARK_DOCUMENT_LINKS=0 for both the build and the harness to verify client routing. The harness derives the mode
  * from the build's observed behaviour and fails if the environment disagrees.
  */
 import assert from "node:assert/strict";

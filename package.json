@@ -70,6 +70,7 @@
     "gate6:credential:verify": "tsx scripts/gate6-credential-verify.ts",
     "validate:worker-config": "tsx scripts/validate-worker-contracts.ts",
     "test:e2e": "playwright test",
+    "test:private-browser-continuity": "tsx tests/private-browser-continuity.integration.ts",
     "test:persistence-guard": "playwright test --config=playwright.persistence-guard.config.ts",
     "test:edge-origin": "playwright test --config=playwright.edge-origin.config.ts",
     "test:closed-intake": "playwright test --config=playwright.configuration.config.ts",

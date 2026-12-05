@@ -42,7 +42,7 @@ test("blocked third parties do not prevent recovery from a failed submission tra
     await settle(page);
     await expect(page.getByRole("heading", { name: "Demo akışı tamamlandı.", exact: true })).toBeVisible();
     expect(audit.requests.filter((request) => request.method === "POST")).toHaveLength(2);
-    expect(audit.blocked.some((request) => request.reason === "third-party")).toBe(true);
+    expect(audit.blocked.filter((request) => request.reason === "third-party")).toEqual([]);
     audit.assertHealthy();
   } finally { await audit.save(); }
 });
@@ -75,7 +75,7 @@ test(`${profile}: without JavaScript preserves server validation and native subm
     await settle(page);
     await expect(page.getByRole("heading", { name: "Demo akışı tamamlandı.", exact: true })).toBeVisible();
     expect(audit.requests.filter((request) => request.method === "POST")).toHaveLength(2);
-    if (profile !== "observe") expect(audit.blocked.some((request) => request.reason === "third-party")).toBe(true);
+    if (profile !== "observe") expect(audit.blocked.filter((request) => request.reason === "third-party")).toEqual([]);
     audit.assertHealthy();
   } finally { await audit.save(); await context.close(); }
 });
@@ -107,7 +107,7 @@ test("simulation rules block representative tracker names but allow the real fir
   }
 });
 
-test("unblocked inventory identifies external dependencies and resource names", async ({ context, page, baseURL }, info) => {
+test("unblocked inventory serves Inter from the application origin", async ({ context, page, baseURL }, info) => {
   const audit = await installAudit(context, page, baseURL!, "observe", info);
   try {
     for (const route of ["/", "/test-talep-et", "/test-talep-et/tesekkurler"]) {
@@ -118,11 +118,10 @@ test("unblocked inventory identifies external dependencies and resource names", 
     }
     const origin = new URL(baseURL!).origin;
     const external = audit.requests.filter((request) => new URL(request.url).origin !== origin);
-    expect(external.length).toBeGreaterThan(0);
-    for (const request of external) {
-      expect(["fonts.googleapis.com", "fonts.gstatic.com"]).toContain(new URL(request.url).hostname);
-      expect(["stylesheet", "font"]).toContain(request.type);
-    }
+    expect(external).toEqual([]);
+    const fonts = audit.requests.filter((request) => request.type === "font");
+    expect(fonts.length).toBeGreaterThan(0);
+    for (const font of fonts) expect(new URL(font.url).pathname).toMatch(/^\/_next\/static\/media\/[^/]+\.woff2$/);
     expect(audit.requests.filter((request) => blockReason("tracking-only", request.url, request.type, origin)), "Observed tracker-like names").toEqual([]);
     audit.observations.externalOrigins = [...new Set(external.map((request) => new URL(request.url).origin))];
     audit.assertHealthy();
@@ -143,7 +142,7 @@ for (const { profile, width, optional } of scenarios) {
       await settle(page);
       await assertLayout(page);
       await expect(page.getByRole("heading", { level: 1 })).toContainText("Ölçün.");
-      if (profile !== "tracking-only" && profile !== "observe") audit.observations.fallback = await assertFallback(page);
+      if (profile === "font-files") audit.observations.fallback = await assertFallback(page);
       await page.screenshot({ path: info.outputPath("homepage.png") });
 
       const navigation = page.getByRole("navigation", { name: "Ana gezinme" });
@@ -245,7 +244,7 @@ for (const { profile, width, optional } of scenarios) {
       await expect(page).toHaveURL(/\/#hizmetler$/);
       await expect(page.locator("#hizmetler h2")).toBeVisible();
       await settle(page);
-      if (profile === "third-party-and-tracking") expect(audit.blocked.some((request) => new URL(request.url).hostname === "fonts.googleapis.com")).toBe(true);
+      if (profile === "third-party-and-tracking") expect(audit.blocked.filter((request) => request.reason === "third-party")).toEqual([]);
       if (profile === "font-files") expect(audit.blocked.some((request) => request.type === "font")).toBe(true);
       audit.assertHealthy();
     } finally { await audit.save(); }

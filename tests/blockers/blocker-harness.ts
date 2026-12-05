@@ -92,11 +92,6 @@ export async function installAudit(context: BrowserContext, page: Page, baseURL:
     const correlated = blocked.some((request) => message.url === request.url || message.text.includes(request.url));
     if (networkDiagnostic && correlated) return "expected-blocked-resource";
     if (networkDiagnostic && failures.some((request) => isOptionalPrefetchCancellation(request) && (message.url === request.url || message.text.includes(request.url)))) return "optional-prefetch-cancellation";
-    // axe-core/axe.js emits this exact warning from its CSSOM preloader catch.
-    // Require the analyzer phase AND an actually blocked font stylesheet request
-    // made during that phase. The same warning from application code still fails.
-    if (message.phase === "axe" && message.type === "warning" && message.text.startsWith("Couldn't load preload assets:")
-      && blocked.some((request) => request.phase === "axe" && new URL(request.url).hostname === "fonts.googleapis.com")) return "axe-blocked-css-preload";
     // Reproduced in unblocked no-JS and held-script controls. Firefox attributes
     // the early layout query to Playwright, before application scripts can run.
     if ((options.javaScriptDisabled || options.delayedHydration) && info.project.name === "firefox" && message.url === "debugger eval code"

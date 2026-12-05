@@ -22,12 +22,12 @@ test("an incomplete, excessive or unrecognised reference trace is rejected", () 
 });
 
 test("the inferred mode must agree with the environment, in both directions", () => {
-  assertModeMatchesEnvironment("client", undefined);
+  assertModeMatchesEnvironment("document", undefined);
   assertModeMatchesEnvironment("client", "0");
   assertModeMatchesEnvironment("document", "1");
   assert.throws(() => assertModeMatchesEnvironment("client", "1"), /does not match the build under test/u);
-  assert.throws(() => assertModeMatchesEnvironment("document", undefined), /does not match the build under test/u);
-  assert.throws(() => assertModeMatchesEnvironment("document", "true"), /does not match the build under test/u);
+  assert.throws(() => assertModeMatchesEnvironment("client", undefined), /does not match the build under test/u);
+  assert.throws(() => assertModeMatchesEnvironment("document", "0"), /does not match the build under test/u);
 });
 
 test("a mixed trace is rejected before the environment is consulted", () => {
