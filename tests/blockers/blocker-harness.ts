@@ -148,7 +148,8 @@ export async function installAudit(context: BrowserContext, page: Page, baseURL:
   function assertHealthy() {
     expect(pageErrors, "Uncaught browser errors").toEqual([]);
     expect(navigationFailures, "Failed document navigations").toEqual([]);
-    expect(failures.filter((request) => new URL(request.url).origin === origin && request.reason !== "injected-submit-failure" && !isOptionalPrefetchCancellation(request) && !isCompletedServerActionRedirectCancellation(request) && !isCompletedRouterNavigationCancellation(request) && !isDisabledScript(request)), "Failed first-party critical requests").toEqual([]);
+    // The font-only profile deliberately aborts first-party fonts to exercise fallback.
+    expect(failures.filter((request) => new URL(request.url).origin === origin && request.reason !== "font-file" && request.reason !== "injected-submit-failure" && !isOptionalPrefetchCancellation(request) && !isCompletedServerActionRedirectCancellation(request) && !isCompletedRouterNavigationCancellation(request) && !isDisabledScript(request)), "Failed first-party critical requests").toEqual([]);
     expect(failures.filter((request) => request.reason === "injected-submit-failure"), "Explicitly injected transport failures").toHaveLength(options.failFirstSubmission ? 1 : 0);
     expect(badResponses, "Unexpected HTTP failures").toEqual([]);
     expect(messages.filter((message) => ["error", "warning"].includes(message.type) && consoleClassification(message) === "unexpected"), "Unexpected console diagnostics (full log retained)").toEqual([]);
