@@ -84,8 +84,10 @@ async function lostAcknowledgement(state: PgLabState, output: string, admin: pos
         const context = await browser.newContext({ httpCredentials: { username: "customer", password, origin: profile.origin } });
         const page = await context.newPage();
         await page.goto(profile.origin + "/test-talep-et");
-        await fillInquiry(page);
         const submit = page.getByRole("button", { name: "Talebi Gönder" });
+        // The staging form enables submission only once hydrated. Filling earlier can race the controlled inputs.
+        await page.waitForFunction(() => document.querySelector<HTMLButtonElement>("form.request-form button[type=submit]")?.disabled === false);
+        await fillInquiry(page);
         for (const heading of ["Gönderim sonucu belirsiz.", "Talebinizi aldık."]) {
           const response = page.waitForResponse(received => received.url().endsWith(MUTATION_TARGET));
           await submit.click();
@@ -199,13 +201,17 @@ async function run(state: PgLabState, output: string) {
         const invalid = new URLSearchParams(body);
         invalid.set("email", "invalid");
         const invalidResult = await control("invalid-field", controls.post(url, { headers, data: invalid.toString() }), 400);
-        assert((await invalidResult.json()).state.errors.email);
+        const invalidState = (await invalidResult.json()).state;
+        assert(invalidState.errors.email);
+        assert.equal(invalidState.values, undefined, "A staging validation response does not echo submitted fields");
         invalid.set("email", fields.email);
         invalid.set("objective", "A different request using the same submission identity.");
         await control("changed-retry", controls.post(url, { headers, data: invalid.toString() }), 400);
         await control("l1-duplicate-field", controls.post(url, { headers, data: body + "&email=duplicate" }), 422);
         await control("foreign-origin", controls.post(url, { headers: { ...headers, origin: "https://example.invalid" }, data: body }), 403);
         await control("oversized", controls.post(url, { headers, data: "x".repeat(32769) }), 413);
+        // The profile opens exactly one POST target at the gateway. A request body for any other target is refused there.
+        await control("other-post", controls.post(profile.origin + "/test-talep-et", { headers, data: body }), 400);
         await control("customer-admin", controls.get(profile.origin + "/admin"), 404);
 
         const anonymous = await browser.newContext({ ignoreHTTPSErrors: true });
@@ -220,22 +226,28 @@ async function run(state: PgLabState, output: string) {
         assert.equal(appResponse.status, 403);
         observations.push({ label: "direct-app", status: appResponse.status });
 
-        const directIngress = await new Promise<Observation>((resolve, reject) => {
+        const ingressPost = (label: string, client: { cert: string; key: string }, origin: string) => new Promise<Observation>((resolve, reject) => {
           const request = tlsRequest({
-            ...otherClient, ca: ingressTls.cert, hostname: "127.0.0.1", port: ingressPort, path: MUTATION_TARGET, method: "POST",
-            headers: { ...headers, "content-length": Buffer.byteLength(body) },
+            ...client, ca: ingressTls.cert, hostname: "127.0.0.1", port: ingressPort, path: MUTATION_TARGET, method: "POST",
+            headers: { ...headers, origin, "content-length": Buffer.byteLength(body) },
           }, response => {
             response.resume();
             response.once("end", () => resolve({
-              label: "wrong-ingress-certificate", status: response.statusCode!, receipt: response.headers[RECEIPT_HEADER] as string | undefined,
+              label, status: response.statusCode!, receipt: response.headers[RECEIPT_HEADER] as string | undefined,
             }));
           });
           request.once("error", reject);
           request.end(body);
         });
-        assert.equal(directIngress.status, 403);
-        assert.equal(directIngress.receipt, undefined);
-        observations.push(directIngress);
+        // The ingress refuses both before the chain: no receipt. It checks the origin even for the pinned gateway leaf.
+        for (const direct of [
+          await ingressPost("wrong-ingress-certificate", otherClient, profile.origin),
+          await ingressPost("ingress-foreign-origin", gatewayTls, "https://example.invalid"),
+        ]) {
+          assert.equal(direct.status, 403, direct.label);
+          assert.equal(direct.receipt, undefined, direct.label);
+          observations.push(direct);
+        }
         await controls.dispose();
         await context.close();
       } finally {
@@ -256,7 +268,8 @@ async function run(state: PgLabState, output: string) {
     let inquiryId: string | undefined;
     for (const observation of observations) {
       if (!observation.receipt) {
-        assert(["foreign-origin", "oversized", "anonymous-submit", "direct-plane", "direct-app", "wrong-ingress-certificate"].includes(observation.label));
+        assert(["foreign-origin", "oversized", "other-post", "anonymous-submit", "direct-plane", "direct-app", "wrong-ingress-certificate", "ingress-foreign-origin"]
+          .includes(observation.label));
         continue;
       }
       assert(!matched.has(observation.receipt));
@@ -282,7 +295,7 @@ async function run(state: PgLabState, output: string) {
     assert.equal(matched.size, result.requests);
     assert(inquiryId);
     assert(audit.some(event => event.kind === "visitor_denied" && event.status === 401));
-    assert.deepEqual(audit.filter(event => event.kind === "gateway_refused").map(event => event.status).sort(), [403, 413]);
+    assert.deepEqual(audit.filter(event => event.kind === "gateway_refused").map(event => event.status).sort(), [400, 403, 413]);
     const journal = readFileSync(join(output, "journal.jsonl"));
     assert.equal(createHash("sha256").update(journal).digest("hex"), result.journal?.sha256);
     assert(journal.includes("inquiry." + inquiryId));
