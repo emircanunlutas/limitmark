@@ -138,7 +138,7 @@ export function createStagingGateway(options: {
       active--;
       clearTimeout(timer);
       unwatch();
-      req.unpipe(upstream);
+      if (post) req.unpipe(upstream);
       upstream.destroy();
     }
     // A visitor who leaves keeps the slot until the ingress outcome is known, so its receipt is still recorded against the visitor.

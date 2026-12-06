@@ -238,7 +238,7 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
       completed = true;
       completions.delete(onSocketClose);
       clearTimeout(deadline);
-      req.unpipe(upstream);
+      if (post) req.unpipe(upstream);
       upstream.destroy();
       ledger.completed(nonce, { ...observed, latencyMs: performance.now() - started });
       inFlight--;
