@@ -45,6 +45,12 @@ jobs:
         run: npm run typecheck
       - name: Test suite (no external field traffic)
         run: npm test
+      - name: Build the standard protected browser release
+        run: npm run build
+      - name: Install Chromium for private browser continuity
+        run: npx playwright install --with-deps chromium
+      - name: Private browser continuity through staging gateway
+        run: npm run test:private-browser-continuity -- "$RUNNER_TEMP/private-browser-continuity.json"
       - name: Field cgroup observation regression tests
         run: python3 -B tests/cgroup_observation_test.py -v
       - name: Required PostgreSQL 16 integration tests

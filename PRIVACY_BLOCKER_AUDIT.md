@@ -47,6 +47,8 @@ Twenty-seven full-page Axe analyses run with WCAG 2 A/AA, 2.1 AA and 2.2 AA tags
 
 The only observed external origins were `https://fonts.googleapis.com` (Inter CSS) and `https://fonts.gstatic.com` (font files). Inter uses the existing Arial/sans-serif fallback. Blocking the stylesheet or the font files does not break the journey. Fonts remain an external privacy consideration even though they are not a functional dependency.
 
+> **Superseded (PR #98):** Inter is now self-hosted (`src/app/fonts/`, SIL OFL 1.1) and served from the application origin as immutable build assets. A current unblocked run observes no external origin; the Google Fonts findings above describe the earlier build only.
+
 The prior source inspection found no analytics SDK, tracking script, beacon, third-party form service or remote critical script. The runtime inventory corroborates this for the tested routes. Application documents, Next scripts/styles, navigation/RSC requests and Server Action submission remain first-party. No observed critical request matched the tracker-like rules, and no resource was renamed.
 
 Rule checks include representative blocked names/hosts and allowed real routes, Next chunks and ordinary words such as `header.js` and `download`. Tracking-only journeys blocked zero real requests because the application has no observed trackers. These are collision/regression checks, not evidence of executing a real analytics integration under failure. External/font aborts exercise actual optional-request failure. Future integrations and changing generated asset names must be retested.

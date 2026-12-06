@@ -2,7 +2,11 @@
 
 Run this profile on an isolated engineering host with a fresh instance of the [private browser chain](README.md). Build the accepted product with default build flags and closed intake. Allocate separate ports, TLS credentials, evidence and custody from the operational deployment. Use the existing isolated app-slot topology for a persistent instance.
 
-The browser connects to the HTTPS gateway over an authorized SSH forward. The gateway accepts a unique visitor alias and randomly generated 32-byte base64url password through the browser's HTTP Basic prompt. It forwards bodyless GETs to the fixed loopback ingress with its own mTLS credential. The ingress, Plane, Origin Boundary and guarded app impose the existing release-local scope. App Router framework requests outside the read profile can be refused. Use direct document navigation for the supported read pages.
+The browser connects to the HTTPS gateway over an authorized SSH forward. The gateway accepts a unique visitor alias and randomly generated 32-byte base64url password through the browser's HTTP Basic prompt. It forwards bodyless GETs to the fixed loopback ingress with its own mTLS credential. The ingress, Plane, Origin Boundary and guarded app impose the existing release-local scope. Public links in the standard build use native document navigation, which matches this read profile. Use the default link mode for staging. Inter ships as immutable build assets through the same authenticated path as CSS and JavaScript.
+
+## Check browser continuity locally
+
+Run `npm run build`, `npx playwright install chromium`, then `npm run test:private-browser-continuity -- PATH_TO_REPORT.json` from the checkout. The test uses temporary loopback listeners, synthetic TLS credentials and a closed-intake build. Desktop and mobile Chromium exercise links, a page fragment and browser history. The test checks console and network errors, both Inter subsets used by Turkish pages, visitor denial and the application and gateway records behind each browser receipt. Set `BROWSER_EXECUTABLE` to use an installed Chromium-based browser.
 
 ## Provision and start
 
