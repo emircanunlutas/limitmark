@@ -1,4 +1,3 @@
-import { MUTATION_TARGET } from "../../../defense/core/lanes";
 import { FORM_CONTENT_TYPE } from "../../../defense/core/semantic-request";
 import { once } from "node:events";
 import http from "node:http";
@@ -6,7 +5,7 @@ import https, { type ServerOptions } from "node:https";
 import type { TLSSocket } from "node:tls";
 import type { Duplex } from "node:stream";
 import type { ClientResultKind } from "../../../defense/core/ledger";
-import { L1_LIMITS, NONCE_HEADER, OUTCOME_HEADER, RESPONSE_RELAY_HEADERS } from "../../../defense/core/types";
+import { L1_LIMITS, MUTATION_TARGET, NONCE_HEADER, OUTCOME_HEADER, RESPONSE_RELAY_HEADERS } from "../../../defense/core/types";
 import { MAX_RELAYED_ASSET_BYTES, READ_ONLY_PAGE_TARGETS } from "../browser-scope";
 import { newNonce } from "../client";
 import type { Collector, RequestMeta } from "../collector";

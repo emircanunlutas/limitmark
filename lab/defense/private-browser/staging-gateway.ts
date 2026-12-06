@@ -1,4 +1,3 @@
-import { MUTATION_TARGET } from "../../../defense/core/lanes";
 import { FORM_CONTENT_TYPE } from "../../../defense/core/semantic-request";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { closeSync, fsyncSync, openSync, readFileSync, writeFileSync } from "node:fs";
@@ -7,7 +6,7 @@ import { createServer, request, type ServerOptions } from "node:https";
 import { resolve } from "node:path";
 import { pipeline, type Duplex } from "node:stream";
 import { pathToFileURL } from "node:url";
-import { L1_LIMITS, RESPONSE_RELAY_HEADERS } from "../../../defense/core/types";
+import { L1_LIMITS, MUTATION_TARGET, RESPONSE_RELAY_HEADERS } from "../../../defense/core/types";
 import { RECEIPT_HEADER } from "./ingress";
 
 const LOOPBACK = "127.0.0.1";

@@ -17,10 +17,9 @@ import { EGRESS_ERROR_KINDS } from "../core/ledger";
 import { admitHopRequest, newAdmissionStats, type PbAdmissionConfig, type Refused } from "../core/hop-admission";
 import { issueBa, type BaIssuerConfig } from "../core/hop-proof";
 import { ClockFence, ReplayGuard } from "../core/replay-guard";
-import { MUTATION_TARGET } from "../core/lanes";
 import { READ_ONLY_PAGE_TARGETS } from "../core/read-only-scope";
 import { HOP_BA_HEADER, HOP_PB_HEADER, readMeasurementTag, semanticWireHeaders } from "../core/semantic-request";
-import { OB_REASONS, type ObReason } from "../core/types";
+import { MUTATION_TARGET, OB_REASONS, type ObReason } from "../core/types";
 import { validateStaticAssets } from "../layers/a7-static-assets";
 import type { BoundaryLimits, BoundaryStats } from "./protocol";
 
