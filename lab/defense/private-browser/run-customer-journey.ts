@@ -52,10 +52,11 @@ async function main() {
       result = await profile.close();
     }
     const summary = {
-      schema: "private-customer-journey-v1", runId: profile.runId, reason,
+      schema: "private-customer-journey-v2", runId: profile.runId, reason,
       complete: result.complete && reason !== "service-exited",
       drained: result.drained, mutations: result.mutations, requests: result.requests,
       ingress: result.ingress, anomalyTotal: result.verdict.anomalyTotal, journal: result.journal,
+      inquiries: result.inquiries,
     };
     assertEvidenceSafe(summary);
     writeFileSync(join(evidenceDirectory, "journey.json"), JSON.stringify(summary, null, 2) + "\n", { mode: 0o600, flag: "wx" });

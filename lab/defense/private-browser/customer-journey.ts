@@ -2,10 +2,12 @@ import { randomBytes, randomUUID, X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { join } from "node:path";
 import { REPOSITORY_ROOT } from "../../evidence/manifest";
+import { verifyDisposableDatabase } from "../../../tests/support/test-database-guard";
 import { staticAssetTargets } from "../browser-scope";
 import { Collector, DEFAULT_COLLECTOR_LIMITS } from "../collector";
 import { startDefenseChain } from "./chain";
 import { createPrivateBrowserIngress, runLedger } from "./ingress";
+import { readQuiescentInquiryIds, reconcileInquiries, type InquiryReconciliation } from "./inquiry-reconciliation";
 import { createStagingGateway } from "./staging-gateway";
 
 type GatewayOptions = Parameters<typeof createStagingGateway>[0];
@@ -37,11 +39,13 @@ export async function startCustomerJourney(options: {
   let ingress: ReturnType<typeof createPrivateBrowserIngress> | undefined;
   let gateway: ReturnType<typeof createStagingGateway> | undefined;
   let closing: ReturnType<typeof finish> | undefined;
+  let baseline: Set<string> | null = null;
 
   async function finish() {
     let journal: Awaited<ReturnType<Collector["closeJournal"]>>;
     let drained = false;
     let mutations: number | null = null;
+    let inquiries: InquiryReconciliation | null = null;
     try {
       if (gateway?.listening) await new Promise<void>(resolve => gateway!.close(() => resolve()));
       await ingress?.close();
@@ -56,12 +60,20 @@ export async function startCustomerJourney(options: {
         journal = await collector.closeJournal();
       }
     }
+    // The app has stopped. Every inquiry it committed must carry APP_MUTATED evidence, and only those.
+    if (baseline) {
+      const mutated = [...collector.allRecords()].flatMap(record => record.app.filter(event => event.kind === "APP_MUTATED")).map(event => event.inquiryId);
+      inquiries = reconcileInquiries(baseline, await readQuiescentInquiryIds(options.runtimeUrl), mutated);
+    }
     const verdict = collector.finalize();
-    const complete = drained && verdict.anomalyTotal === 0 && !journal?.overflow && collector.size > 0;
-    return { complete, drained, mutations, requests: collector.size, ingress: ingress?.counts(), verdict, journal };
+    const complete = drained && verdict.anomalyTotal === 0 && !journal?.overflow && collector.size > 0 && inquiries?.status === "reconciled";
+    return { complete, drained, mutations, requests: collector.size, ingress: ingress?.counts(), verdict, journal, inquiries };
   }
 
   try {
+    await verifyDisposableDatabase(options.runtimeUrl, options.proof);
+    baseline = await readQuiescentInquiryIds(options.runtimeUrl);
+    if (!baseline) throw new Error("The disposable inquiry database is unreadable or has another writer session");
     chain = await startDefenseChain(collector, assets, undefined, "finite", {
       planeKey, app: { runtimeUrl: options.runtimeUrl, proof: options.proof, browserOrigin: origin },
     });
