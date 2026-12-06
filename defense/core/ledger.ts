@@ -146,6 +146,8 @@ export type AppEvent = {
   pbTag?: string;
   baTag?: string;
   status?: number;
+  /** APP_MUTATED, finite private inquiry only: opaque persisted row identifier. */
+  inquiryId?: string;
   /** APP_ADMITTED: spoofable headers that reached the app. Must be 0. */
   spoofed?: number;
 };

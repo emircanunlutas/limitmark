@@ -55,3 +55,5 @@ jobs:
         run: python3 -B tests/cgroup_observation_test.py -v
       - name: Required PostgreSQL 16 integration tests
         run: npm run lab:db:test -- 16
+      - name: Protected customer inquiry browser journey
+        run: npm run test:private-customer-journey -- "$RUNNER_TEMP/private-customer-journey"

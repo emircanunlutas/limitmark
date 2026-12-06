@@ -170,6 +170,8 @@ export const L1_LIMITS = Object.freeze({
   submissionTokenLength: 43,
 });
 
+export const MUTATION_TARGET = "/api/public-inquiries";
+
 /**
  * Header names that only a trusted hop may set. The front removes them from what layers see and from what is forwarded:
  * a client cannot inject them. (The harness correlation header is read by the front for measurement and removed like the rest.)

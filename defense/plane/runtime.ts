@@ -82,6 +82,9 @@ export function startPlane(deps: PlaneRuntimeDeps = {}): PlaneRuntimeHandle {
         if (raw.localOpenReads !== undefined && (raw.localOpenReads !== true || raw.ingress !== undefined)) {
           throw new Error("invalid continuous private read mode");
         }
+        if (raw.privateInquiryKey !== undefined && (raw.ingress || raw.localOpenReads)) {
+          throw new Error("Private inquiry requires a finite loopback Plane");
+        }
         const assetGate = assets.length > 0 ? new StaticAssetGate(gate, assets) : gate;
         const browserGate = raw.authorizationPage === true ? new AuthorizationPageGate(assetGate) : assetGate;
         const semantic = new SemanticGate(browserGate);
@@ -97,7 +100,7 @@ export function startPlane(deps: PlaneRuntimeDeps = {}): PlaneRuntimeHandle {
         });
         front = createFront({
           upstream: { host: "127.0.0.1", port: raw.upstreamPort }, emit: (event) => { finality.observe(event); return ch.emit(event); }, admit: (nonce) => finality.admit(nonce), layer: l1, hop, l2: stage, verdictOverride: deps.verdictOverride,
-          composer: raw.composer, bodyDeadlineMs: raw.bodyDeadlineMs, egressTimeoutMs: raw.egressTimeoutMs, maxResponseBytes: MAX_RESPONSE_BYTES, ingress: raw.ingress,
+          composer: raw.composer, bodyDeadlineMs: raw.bodyDeadlineMs, egressTimeoutMs: raw.egressTimeoutMs, maxResponseBytes: MAX_RESPONSE_BYTES, ingress: raw.ingress, privateInquiryKey: raw.privateInquiryKey,
         });
         const ready = await front.listen();
         const tickMs = raw.telemetry?.tickMs;

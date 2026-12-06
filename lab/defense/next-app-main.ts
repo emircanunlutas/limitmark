@@ -12,7 +12,7 @@ import { createAppGuard } from "../../defense/origin/app-guard";
 import type { AppControl, AppFinStats, AppInit, AppMessage } from "../../defense/origin/app-protocol";
 import { READ_ONLY_PAGE_TARGETS, staticAssetTargets } from "./browser-scope";
 
-import { openInquiryLab, type InquiryLabConfig } from "./protected-inquiry";
+import { openInquiryLab, type InquiryLabConfig, type StagingInquiryConfig } from "./protected-inquiry";
 import { MUTATION_TARGET } from "../../defense/core/lanes";
 
 /** A fin may carry an evidence-finality fence (defense/core/finality.ts); the reply then carries its report. */
@@ -31,12 +31,12 @@ function empty(res: http.ServerResponse, status: number, refused = false): void 
   res.end();
 }
 
-async function start(init: AppInit & { inquiry?: InquiryLabConfig }, send: (message: Message) => void) {
-  const inquiry = init.inquiry && openInquiryLab(init.inquiry);
+async function start(init: AppInit & { inquiry?: InquiryLabConfig | StagingInquiryConfig }, send: (message: Message) => void) {
+  const inquiry = init.inquiry && await openInquiryLab(init.inquiry);
   if (inquiry) {
     process.env.REQUEST_SUBMISSION_MODE = "demo";
     process.env.ALLOW_DEMO_SUBMISSIONS = "true";
-    Reflect.set(globalThis, Symbol.for("limitmark.lab.protectedInquiry"), true);
+    Reflect.set(globalThis, Symbol.for("limitmark.lab.protectedInquiry"), init.inquiry && "browserOrigin" in init.inquiry ? "staging" : true);
   }
   const targets = new Set([...READ_ONLY_PAGE_TARGETS, ...staticAssetTargets(process.cwd())]);
   const { guard, stats: guardStats } = createAppGuard({
@@ -122,9 +122,9 @@ async function start(init: AppInit & { inquiry?: InquiryLabConfig }, send: (mess
     if (inquiry && facts.method === "POST" && facts.url === MUTATION_TARGET) {
       counters.executed++;
       emit({ ...identity, kind: "APP_EXECUTED" });
-      const result = await inquiry.submit(facts, () => {
+      const result = await inquiry.submit(facts, (inquiryId) => {
         counters.stateMutations++;
-        emit({ ...identity, kind: "APP_MUTATED" });
+        emit({ ...identity, kind: "APP_MUTATED", ...(inquiryId && { inquiryId }) });
       });
       res.writeHead(result.status, { "content-type": "application/json", "cache-control": "private, no-store" });
       res.end(JSON.stringify(result.body));

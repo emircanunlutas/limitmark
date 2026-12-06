@@ -8,7 +8,7 @@
  * accounting); events already delivered survive and events not yet delivered are lost AND detected. There is no restart and no fallback.
  * Stopping is graceful first (`stop`, then a bounded wait); a kill is only the bounded last resort.
  */
-import type { InquiryLabConfig } from "./protected-inquiry";
+import type { InquiryLabConfig, StagingInquiryConfig } from "./protected-inquiry";
 import { fork, type ChildProcess, type ForkOptions } from "node:child_process";
 import path from "node:path";
 import type { AppEvent, BoundaryEvent, EventFrame } from "../../defense/core/ledger";
@@ -163,7 +163,7 @@ export class ChainBoundaryProcess extends FieldChild<EventFrame<BoundaryEvent>, 
 }
 
 export class NextAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMessage, never> {
-  static start(collector: CollectorSink, init: Omit<AppInit, "type">, inquiry?: InquiryLabConfig, appSlot?: string): Promise<NextAppProcess> {
+  static start(collector: CollectorSink, init: Omit<AppInit, "type">, inquiry?: InquiryLabConfig | StagingInquiryConfig, appSlot?: string): Promise<NextAppProcess> {
     if (appSlot && inquiry) throw new Error("Isolated app placement supports the private read deployment");
     const hooks: Hooks<EventFrame<AppEvent>, AppFinMessage, never> = {
       frame: (frame) => collector.ingestAppFrame(frame),

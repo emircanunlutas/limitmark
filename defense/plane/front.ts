@@ -22,6 +22,7 @@ import {
   HOP_HEADER, L1_LIMITS, NONCE_HEADER, NONCE_PATTERN, OUTCOME_HEADER, REJECT_STAGE, REJECT_STATUS, RESPONSE_RELAY_HEADERS, isSpoofableHeader,
   type BodyStatus, type Layer, type LayerOutcome, type LayerRequest,
 } from "../core/types";
+import { timingSafeEqual } from "node:crypto";
 import { peerClassOf, validateIngressBind, type IngressBind, type PeerClass } from "../core/ingress-class";
 import { ShapeGate } from "../layers/a7-shape-gate";
 import { HOP_PB_HEADER, buildApprovedRequest, semanticWireHeaders, type ApprovedRequest } from "../core/semantic-request";
@@ -57,6 +58,7 @@ export type FrontOptions = {
    * Slice-1/2/3 composition, which binds 127.0.0.1 on an ephemeral port exactly as before.
    */
   ingress?: { ip: string; port: number };
+  privateInquiryKey?: string;
   /** Connection cap of the listener (default 512). */
   maxConnections?: number;
   /**
@@ -225,6 +227,11 @@ export function createFront(options: FrontOptions): Front {
   };
 
   // requireHostHeader is off so a missing Host is a measured L1 rejection (a7.host_header_invalid) rather than an unattributed parser answer.
+  const inquiryKey = options.privateInquiryKey;
+  if (inquiryKey !== undefined && (!/^[a-f0-9]{64}$/.test(inquiryKey) || options.ingress !== undefined)) {
+    throw new Error("Invalid private inquiry ingress configuration");
+  }
+  const inquiryAuthorization = inquiryKey === undefined ? undefined : Buffer.from("Bearer " + inquiryKey);
   const server = http.createServer({
     maxHeaderSize: 16_384, requestTimeout: timeouts.requestTimeoutMs ?? 15_000, headersTimeout: timeouts.headersTimeoutMs ?? 10_000,
     keepAliveTimeout: timeouts.keepAliveTimeoutMs ?? 5_000, requireHostHeader: false,
@@ -278,6 +285,15 @@ export function createFront(options: FrontOptions): Front {
   });
 
   async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    if (inquiryAuthorization && req.method === "POST") {
+      const header = req.headersDistinct.authorization;
+      const supplied = Buffer.from(header?.length === 1 ? header[0] : "");
+      if (supplied.length !== inquiryAuthorization.length || !timingSafeEqual(supplied, inquiryAuthorization)) {
+        res.writeHead(403, { "content-length": 0, connection: "close", "cache-control": "no-store" });
+        res.end();
+        return;
+      }
+    }
     // --- ingress: read the correlation nonce (measurement only) and strip every spoofable header from what happens next
     // The peer class is the kernel's view of the connection. A REMOTE peer can never choose the nonce: the header is stripped and counted
     // like any other spoofable one, the plane mints the id, and the request belongs to the external lane.
@@ -293,6 +309,7 @@ export function createFront(options: FrontOptions): Front {
       const value = req.rawHeaders[index + 1];
       // The harness correlation header is consumed here and is not counted as a stripped spoof attempt (a local peer only).
       if (name === NONCE_HEADER && !remote) { rawNonces.push(value); continue; }
+      if (inquiryAuthorization && req.method === "POST" && name === "authorization") continue;
       if (isSpoofableHeader(name)) { stripped++; continue; }
       layerHeaders.push([name, value]);
     }

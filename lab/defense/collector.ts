@@ -351,7 +351,7 @@ export class Collector implements CollectorSink {
     if (event.kind === "APP_ADMITTED") record.origin.push({ instance: "protected", nonce, kind: "ORIGIN_RECEIVED", hop: event.hop ?? null, spoofed: event.spoofed ?? 0 });
     else if (event.kind === "APP_COMPLETED") record.origin.push({ instance: "protected", nonce, kind: "ORIGIN_COMPLETED", hop: event.hop ?? null, status: event.status });
     else if (event.kind === "APP_ABORTED") record.origin.push({ instance: "protected", nonce, kind: "ORIGIN_ABORTED", hop: event.hop ?? null });
-    this.journal?.append({ src: "a", rid: record.rid, seq: event.seq, k: event.kind, reason: event.reason ?? null, hop: event.hop ?? null, pb: event.pbTag ?? null, ba: event.baTag ?? null, status: event.status ?? null, spoofed: event.spoofed ?? null });
+    this.journal?.append({ src: "a", rid: record.rid, seq: event.seq, k: event.kind, reason: event.reason ?? null, hop: event.hop ?? null, pb: event.pbTag ?? null, ba: event.baTag ?? null, status: event.status ?? null, spoofed: event.spoofed ?? null, ...(event.kind === "APP_MUTATED" && event.inquiryId && { inquiryRef: "inquiry." + event.inquiryId }) });
   }
 
   boundaryExited(detail: string): void { if (this.boundaryStream.crashed === null && this.boundaryStream.fin === null) this.boundaryStream.crashed = detail; }
