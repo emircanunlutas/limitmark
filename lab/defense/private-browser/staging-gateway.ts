@@ -1,3 +1,5 @@
+import { MUTATION_TARGET } from "../../../defense/core/lanes";
+import { FORM_CONTENT_TYPE } from "../../../defense/core/semantic-request";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { closeSync, fsyncSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, OutgoingHttpHeaders, ServerResponse } from "node:http";
@@ -5,7 +7,7 @@ import { createServer, request, type ServerOptions } from "node:https";
 import { resolve } from "node:path";
 import { pipeline, type Duplex } from "node:stream";
 import { pathToFileURL } from "node:url";
-import { RESPONSE_RELAY_HEADERS } from "../../../defense/core/types";
+import { L1_LIMITS, RESPONSE_RELAY_HEADERS } from "../../../defense/core/types";
 import { RECEIPT_HEADER } from "./ingress";
 
 const LOOPBACK = "127.0.0.1";
@@ -52,9 +54,10 @@ export function createStagingGateway(options: {
   browserTls: TLS;
   ingressTls: TLS;
   credentials: ReadonlyMap<string, Buffer>;
+  inquiryOrigin?: string;
   audit: (event: AuditEvent) => void;
 }) {
-  const { ingressPort, browserTls, ingressTls, credentials, audit } = options;
+  const { ingressPort, browserTls, ingressTls, credentials, inquiryOrigin, audit } = options;
   if (!Number.isInteger(ingressPort) || ingressPort < 1 || ingressPort > 65535 || !ingressTls.ca) {
     throw new Error("Expected a loopback ingress port and an explicit ingress CA");
   }
@@ -109,11 +112,18 @@ export function createStagingGateway(options: {
     if (!record({ id, kind: "visitor_authorized", visitor })) return empty(res, 503);
 
     const target = req.url ?? "";
+    const post = inquiryOrigin !== undefined && req.method === "POST" && target === MUTATION_TARGET;
+    const length = req.headersDistinct["content-length"];
     const invalid = req.headersDistinct.host?.length !== 1 || req.headers.host !== LOOPBACK + ":" + req.socket.localPort
-      || !/^\/(?!\/)[\x21-\x7e]*$/.test(target) || req.headers["content-length"] !== undefined
-      || req.headers["transfer-encoding"] !== undefined || req.headers.expect !== undefined
-      || req.headers.upgrade !== undefined;
-    const refusal = invalid ? 400 : req.method !== "GET" ? 405 : active >= MAX_ACTIVE ? 503 : 0;
+      || !/^\/(?!\/)[\x21-\x7e]*$/.test(target) || req.headers["transfer-encoding"] !== undefined
+      || req.headers.expect !== undefined || req.headers.upgrade !== undefined
+      || (post ? length?.length !== 1 || !/^[1-9]\d{0,8}$/.test(length[0]) : length !== undefined);
+    const tooLarge = post && Number(length?.[0]) > L1_LIMITS.maxBodyBytes;
+    const wrongType = post && (req.headersDistinct["content-type"]?.length !== 1 || req.headers["content-type"] !== FORM_CONTENT_TYPE
+      || req.headers["content-encoding"] !== undefined);
+    const forbidden = post && (req.headersDistinct.origin?.length !== 1 || req.headers.origin !== inquiryOrigin);
+    const refusal = invalid ? 400 : tooLarge ? 413 : forbidden ? 403 : wrongType ? 415
+      : !post && req.method !== "GET" ? 405 : active >= MAX_ACTIVE ? 503 : 0;
     if (refusal) {
       const logged = record({ id, kind: "gateway_refused", status: refusal });
       return empty(res, logged ? refusal : 503);
@@ -129,6 +139,7 @@ export function createStagingGateway(options: {
       active--;
       clearTimeout(timer);
       unwatch();
+      req.unpipe(upstream);
       upstream.destroy();
     }
     // A visitor who leaves keeps the slot until the ingress outcome is known, so its receipt is still recorded against the visitor.
@@ -140,9 +151,11 @@ export function createStagingGateway(options: {
       if (settled) release();
     }
     const upstream = request({
-      ...ingressTls, hostname: LOOPBACK, port: ingressPort, path: target, method: "GET",
+      ...ingressTls, hostname: LOOPBACK, port: ingressPort, path: target, method: req.method,
       agent: false, minVersion: "TLSv1.3", rejectUnauthorized: true,
-      headers: { host: LOOPBACK + ":" + ingressPort },
+      headers: { host: LOOPBACK + ":" + ingressPort, ...(post && {
+        origin: inquiryOrigin, "content-type": FORM_CONTENT_TYPE, "content-length": length![0],
+      }) },
     }, response => {
       settled = true;
       const abandoned = left();
@@ -190,7 +203,10 @@ export function createStagingGateway(options: {
     }, TIMEOUT_MS);
     res.once("close", gone);
     const unwatch = watch(socket, gone);
-    upstream.end();
+    if (post) {
+      req.once("error", () => upstream.destroy());
+      req.pipe(upstream);
+    } else upstream.end();
   }
 
   const server = createServer({

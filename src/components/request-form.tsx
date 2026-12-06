@@ -19,10 +19,11 @@ const authorityOptions = [
 const initialState: RequestState = { errors: {} };
 const unconfirmedMessage = "Talebinizin alınıp alınmadığını doğrulayamadık. Bu sayfayı açık tutun ve bilgilerinizi değiştirmeden tekrar gönderin.";
 
-export function RequestForm({ initialService, submissionToken: issuedSubmissionToken, turnstile }: {
+export function RequestForm({ initialService, submissionToken: issuedSubmissionToken, turnstile, staging = false }: {
   initialService: string;
   submissionToken: string;
   turnstile: null | { siteKey: string; action: string };
+  staging?: boolean;
 }) {
   const router = useRouter();
   const [serverState, formAction, serverPending] = useActionState(submitTestRequest, initialState);
@@ -39,12 +40,14 @@ export function RequestForm({ initialService, submissionToken: issuedSubmissionT
   const [clientErrors, setClientErrors] = useState<FieldErrors | null>(null);
   const [validationAttempt, setValidationAttempt] = useState(0);
   const summaryRef = useRef<HTMLDivElement>(null);
+  const [formReady, setFormReady] = useState(false);
   const hydrateForm = useCallback((form: HTMLFormElement | null) => {
     if (!form) return;
     // Adopt native edits made before hydration. Otherwise the next controlled
     // render replaces those DOM values with the empty initial React state.
     const draft = getRequestValues(readRequestFormData(new FormData(form)));
     setValues((previous) => ({ ...previous, ...draft }));
+    setFormReady(true);
   }, []);
   const errors = clientErrors ?? state.errors;
   const hasErrors = Object.keys(errors).length > 0;
@@ -73,7 +76,9 @@ export function RequestForm({ initialService, submissionToken: issuedSubmissionT
   if (outcome === "persisted") return (
     <div className="confirmation-page" role="status" tabIndex={-1} ref={summaryRef}>
       <h2>Talebinizi aldık.</h2>
-      <p>Talebinizi inceleyip belirttiğiniz e-posta adresinden sizinle iletişime geçeceğiz.</p>
+      {staging
+        ? <p>Sentetik talep geçici test veritabanına kaydedildi. E-posta gönderilmez.</p>
+        : <p>Talebinizi inceleyip belirttiğiniz e-posta adresinden sizinle iletişime geçeceğiz.</p>}
       <div className="confirmation-authorization">
         <p>Başvurunuz test başlatmaz veya test zamanı ayırmaz. Testten önce kapsamı birlikte belirleyip açık yetkilendirmeyi belgeleyeceğiz.</p>
       </div>
@@ -215,7 +220,8 @@ export function RequestForm({ initialService, submissionToken: issuedSubmissionT
         <div className="cf-turnstile" data-sitekey={turnstile.siteKey} data-action={turnstile.action} data-appearance="interaction-only" />
         <noscript><p className="helper">Güvenlik doğrulaması için JavaScript gereklidir. JavaScript&apos;i etkinleştirip sayfayı yenileyin.</p></noscript>
       </>}
-      <button className="button button-primary" type="submit" disabled={pending}>{pending ? "Gönderiliyor…" : "Talebi Gönder"}</button>
+      {staging && <noscript><p className="helper">Bu test ortamında talep göndermek için JavaScript gereklidir.</p></noscript>}
+      <button className="button button-primary" type="submit" disabled={pending || (staging && !formReady)}>{pending ? "Gönderiliyor…" : "Talebi Gönder"}</button>
       <span className="sr-only" role="status">{pending ? "Talebiniz işleniyor. Lütfen bekleyin." : ""}</span>
     </form>
   </>

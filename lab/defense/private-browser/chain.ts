@@ -11,6 +11,7 @@ import { once } from "node:events";
 import { closeSync, constants, fstatSync, openSync } from "node:fs";
 import path from "node:path";
 import type { FenceRequest } from "../../../defense/core/finality";
+import type { StagingInquiryConfig } from "../protected-inquiry";
 import type { CollectorSink } from "../collector";
 import { BA0_COLLAPSE_LOCAL_V1 } from "../collapse-thresholds";
 import { ChainBoundaryProcess, NextAppProcess } from "../field-processes";
@@ -39,7 +40,9 @@ export type DefenseChain = {
 
 export async function startDefenseChain(
   sink: CollectorSink, assets: readonly string[], appSlot: string | undefined, mode: "finite" | "continuous",
+  inquiry?: { app: StagingInquiryConfig; planeKey: string },
 ): Promise<DefenseChain> {
+  if (inquiry && (mode !== "finite" || appSlot)) throw new Error("Protected inquiry requires an isolated finite run");
   const trust = new HopTrustRoot();
   const { hop, l2 } = BA0_COLLAPSE_LOCAL_V1;
   const limits = { replayCapacity: hop.replayCapacity, bodyDeadlineMs: hop.bodyDeadlineMs };
@@ -64,7 +67,7 @@ export async function startDefenseChain(
   }
 
   try {
-    app = await NextAppProcess.start(sink, trust.appInit(limits), undefined, appSlot);
+    app = await NextAppProcess.start(sink, trust.appInit(limits), inquiry?.app, appSlot);
     let appPort = app.port;
     if (appSlot) {
       // Pin the inode before serving. A later rename in the shared slot cannot
@@ -81,9 +84,11 @@ export async function startDefenseChain(
     boundary = await ChainBoundaryProcess.start(sink, {
       ...trust.boundaryInit(appPort, { ...limits, forwardTimeoutMs: 5_000, baLifetimeMs: hop.baLifetimeMs }),
       readOnlyAssets: assets,
+      ...(inquiry && { privateInquiry: true }),
     });
     plane = await PlaneProcess.start(sink, {
       upstreamPort: boundary.port, hop: trust.planeInit(hop.pbLifetimeMs), l2, egressTimeoutMs: 6_000, assets: [...assets], authorizationPage: true,
+      ...(inquiry && { privateInquiryKey: inquiry.planeKey }),
       ...(mode === "continuous" && { localOpenReads: true }),
     }, 20_000, PLANE_L2_ENTRY);
   } catch (error) {

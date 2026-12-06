@@ -32,3 +32,29 @@ python3 -B lab/defense/private-browser/staging_observation.py /secure/gate.jsonl
 The observation command reports cumulative per-file counts with explicit zeros and reads the accepted PR96 cgroup v2 counters for the supplied component directories. Missing counters remain null. Select the correct cgroup for each process using the host's process or container metadata. Shared cgroups give aggregate resource measurements. Take file and sample timestamps into account when comparing snapshots. The gate counts are private staging telemetry.
 
 Stop the gateway before withdrawing the ingress. Archive the closed gate file, browser observations and observation snapshots with a manifest under private operator custody. Use the existing finalized-run custody transfer for the chain journal and summary, with a dedicated staging destination. Retain their original bytes for receipt verification. The gateway journal uses a new owner-only filename and synchronous append with fsync. Loss of audit writes withdraws gateway admission until restart. Choose a bounded run and a dedicated quota for gateway evidence. The gate log does not use the chain's segment sealing protocol.
+
+## Protected customer inquiry profile
+
+Use a separate finite run on a trusted engineering host with synthetic data and a disposable PostgreSQL database. The profile adds the exact same-origin form POST at /api/public-inquiries. It uses the staging visitor credential for customer access, the designated gateway certificate at ingress, local Plane dispatch authentication, and the existing L1 and L2 admission, signed hops and guarded application. Existing read routes remain available. PostgreSQL verifies the disposable database marker at startup. The writer role can insert inquiries, events and pending outbox entries. The operator role can read inquiry details via the existing admin repository.
+
+### Automated acceptance
+
+With the production build, Chromium and Docker available:
+
+~~~sh
+npm run test:private-customer-journey -- NEW_EVIDENCE_DIRECTORY
+~~~
+
+The command uses its own loopback listeners, ephemeral certificates and PostgreSQL 17 lab. It removes the database after the run. Set BROWSER_EXECUTABLE to use an installed Chromium-based browser. Run test:private-browser-continuity separately to verify the default closed profile. The GitHub workflow runs both journeys.
+
+The test follows a real browser from the homepage through form validation to submission and confirmation. It verifies retry behavior, a same-token change, an invalid field at the application, duplicate form fields at L1, size and origin checks, anonymous access, customer access to the admin route, and direct access to the Plane, app and ingress. The test checks the operator record and the single database transaction's inquiry, audit event and pending outbox row. Keep journey.json and journal.jsonl together. The report records every observed receipt and the matching gateway events. Its journal digest covers the original bytes.
+
+### Manual browser and operator
+
+1. Prepare a fresh database with npm run lab:db:up -- 17 --inquiry PRIVATE_STATE_DIRECTORY. Keep pg17.json in an owner-only directory. Use the generated runtime password for lab_runtime and the operator password for lab_inquiry_operator. The corresponding loopback URLs are postgres://ROLE:PASSWORD@127.0.0.1:55417/limitmark_lab_pg17. Set TEST_DATABASE_PROOF from proofToken in each trusted session. Give the launcher LIMITMARK_INQUIRY_RUNTIME_URL and the separate operator session LIMITMARK_INQUIRY_OPERATOR_URL. Give the visitor only their gateway Basic credentials.
+2. Use the TLS and visitor file conventions above. Put the ingress server certificate and key in server.crt and server.key, and its client trust chain in client-ca.crt. The profile pins the leaf in gateway.crt for writes. Use a separate trusted browser profile and forward only the loopback browser port if working remotely.
+3. Run npm run staging:customer-journey -- BROWSER_PORT INGRESS_PORT TLS_DIRECTORY VISITOR_DIGESTS NEW_EVIDENCE_DIRECTORY. Open the printed address, authenticate and submit synthetic fields. The launcher closes after five minutes or on Ctrl+C. A finite run can reserve up to 512 chain records.
+4. Join the browser's X-LimitMark-Receipt to gateway.jsonl and then to the r-number at the end of the receipt in journal.jsonl. For a new inquiry, its APP_MUTATED row contains inquiryRef in the form inquiry.UUID. Use that UUID with npm run staging:inquiry-detail -- UUID in the operator session. Operator output contains inquiry fields. Keep it separate from request evidence. An identical retry returns confirmation without a second mutation.
+5. After the launcher stops and the operator finishes, remove the database with npm run lab:db:down -- 17 --inquiry PRIVATE_STATE_DIRECTORY.
+
+The inquiry run has its own evidence summary. The existing read-only verifier still expects zero mutations for the standard profile. The finite journey uses loopback processes on one trusted host, with no notification sender or browser admin routes. Public provider integration and the persistent Unix app slot require separate validation.

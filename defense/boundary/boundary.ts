@@ -17,6 +17,7 @@ import { EGRESS_ERROR_KINDS } from "../core/ledger";
 import { admitHopRequest, newAdmissionStats, type PbAdmissionConfig, type Refused } from "../core/hop-admission";
 import { issueBa, type BaIssuerConfig } from "../core/hop-proof";
 import { ClockFence, ReplayGuard } from "../core/replay-guard";
+import { MUTATION_TARGET } from "../core/lanes";
 import { READ_ONLY_PAGE_TARGETS } from "../core/read-only-scope";
 import { HOP_BA_HEADER, HOP_PB_HEADER, readMeasurementTag, semanticWireHeaders } from "../core/semantic-request";
 import { OB_REASONS, type ObReason } from "../core/types";
@@ -34,6 +35,8 @@ export type BoundaryOptions = {
   appId: string;
   limits: BoundaryLimits;
   readOnlyAssets?: readonly string[];
+  /** Opens only the guarded inquiry POST alongside the private read scope. */
+  privateInquiry?: true;
   emit: (event: Omit<BoundaryEvent, "seq" | "t">) => number;
   /**
    * Continuous evidence only (core/finality.ts): false refuses a request of an already fenced evidence segment, without forwarding it
@@ -146,7 +149,9 @@ export function createBoundary(options: BoundaryOptions): Boundary {
       crossCheck: (claims) => claims.pairs.every(([name, value]) => req.headers[name] === value) && (["content-type", "host", "origin"] as const).every((name) => req.headers[name] === undefined || claims.pairs.some(([key]) => key === name)),
     });
     if (!outcome.ok) { refuse(res, outcome); return; }
-    if (readOnlyTargets !== null && (outcome.request.method !== "GET" || !readOnlyTargets.has(outcome.request.target))) {
+    const { method, target } = outcome.request;
+    const inquiry = options.privateInquiry === true && method === "POST" && target === MUTATION_TARGET;
+    if (readOnlyTargets !== null && !inquiry && (method !== "GET" || !readOnlyTargets.has(target))) {
       const { nonce, hop, pbTag } = outcome;
       refuse(res, { ok: false, reason: "ob.read_scope_denied", nonce }, { hop, pbTag });
       return;
