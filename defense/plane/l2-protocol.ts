@@ -46,6 +46,8 @@ export type PlaneL2Init = PlaneInit & {
   authorizationPage?: true;
   /** Continuous private composition only. The evaluator stays in use for all other operations. */
   localOpenReads?: true;
+  /** Finite private inquiry only. The loopback HTTPS ingress authenticates its POST dispatch. */
+  privateInquiryKey?: string;
 };
 
 /** One 1-second plane tick: exact monotonic counters and bounded gauges. Observation only; no layer or lane ever reads any of it. */

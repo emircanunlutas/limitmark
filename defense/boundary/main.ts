@@ -31,6 +31,7 @@ function main(): void {
           keyB: importPrivateKey(raw.privateKeyB), kidB: raw.kidB, appId: raw.appId,
           limits: raw.limits,
           readOnlyAssets: raw.readOnlyAssets,
+          privateInquiry: raw.privateInquiry,
           emit: (event) => { finality.observe(event); return ch.emit(event); },
           admit: (nonce) => finality.admit(nonce),
         });

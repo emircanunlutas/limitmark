@@ -31,6 +31,8 @@ export type BoundaryInit = {
   limits: BoundaryLimits;
   /** Enables the private read-only profile with this build's exact static assets. Supplied only at startup. */
   readOnlyAssets?: readonly string[];
+  /** Opens only the guarded inquiry POST alongside the private read scope. */
+  privateInquiry?: true;
   channel?: ChannelOptions;
 };
 

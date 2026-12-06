@@ -12,9 +12,9 @@ const integer = (value: number) => der(0x02, Buffer.from([value]));
 const pem = (label: string, value: Uint8Array) => `-----BEGIN ${label}-----\n${Buffer.from(value).toString("base64").match(/.{1,64}/gu)!.join("\n")}\n-----END ${label}-----\n`;
 
 /** Ephemeral localhost certificate; no key material is stored in the repository. */
-export function syntheticTlsCertificate(): { key: string; cert: string } {
+export function syntheticTlsCertificate(commonName = "localhost"): { key: string; cert: string } {
   const pair = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-  const subject = sequence(der(0x31, sequence(oid("550403"), der(0x0c, Buffer.from("localhost")))));
+  const subject = sequence(der(0x31, sequence(oid("550403"), der(0x0c, Buffer.from(commonName)))));
   const algorithm = sequence(oid("2a8648ce3d040302")); // ecdsa-with-SHA256
   const now = new Date();
   const from = new Date(now.getTime() - 60_000);

@@ -124,6 +124,31 @@ test("the Boundary process enforces the private read scope delivered in its star
   }
 });
 
+test("the inquiry profile adds one proof-bound POST to the closed read scope", async () => {
+  const trust = new HopTrustRoot();
+  const sign = planeIssuer(trust);
+  const app = await instrumentedApp();
+  const scoped = await ChainBoundaryProcess.start(boundarySink().sink, {
+    ...trust.boundaryInit(app.port, LIMITS), readOnlyAssets: [ASSET], privateInquiry: true,
+  });
+  const closed = await ChainBoundaryProcess.start(boundarySink().sink, {
+    ...trust.boundaryInit(app.port, LIMITS), readOnlyAssets: [ASSET],
+  });
+  try {
+    const target = "/api/public-inquiries";
+    assert.equal((await send(closed.port, "POST", target, sign("POST", target).header)).status, 403);
+    assert.equal((await send(scoped.port, "POST", target, "invalid-proof")).status, 403);
+    const alternate = target + "?other=1";
+    assert.equal((await send(scoped.port, "POST", alternate, sign("POST", alternate).header)).status, 403);
+    assert.equal((await send(scoped.port, "POST", target, sign("POST", target).header)).status, 200);
+    assert.deepEqual(app.lines, ["POST /api/public-inquiries HTTP/1.1"]);
+  } finally {
+    await scoped.stop();
+    await closed.stop();
+    await app.close();
+  }
+});
+
 test("the private-browser chain composes its Boundary with the release's read scope", () => {
   const chain = readFileSync(path.join(__dirname, "..", "lab", "defense", "private-browser", "chain.ts"), "utf8");
   const start = /ChainBoundaryProcess\.start\(sink, \{([\s\S]*?)\}\);/.exec(chain)?.[1] ?? "";

@@ -91,13 +91,21 @@ const READ_SCOPE_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
   "defense/core/lineage.ts": "783d7cfe44289a22c05363d073b4407d73c393bc1c4918d410f1128f56aff40c",
 };
 
+/** Finite private inquiry permits one exact POST after hop admission. The read-only and finality baseline pins remain above. */
+const PRIVATE_INQUIRY_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
+  "defense/boundary/boundary.ts": "c008e5d9c0891135627f21b1712cd0d35c727099ad34c9b71b25fff8ca338178",
+  "defense/boundary/main.ts": "fe043aeb7d4c2a21f2c3e4be8360f0c4b1235508fdc8ea41b9b6c4d75679a6fd",
+  "defense/boundary/protocol.ts": "071605abbe29fc3bcca80447d49aeb1df2d6f9826211470b2248ee35e7fc3416",
+};
+
 test("Slice-1/2 files retain exact baseline pins outside the explicitly pinned amendments", () => {
   for (const [file, expected] of Object.entries(BASELINE_SHA256)) {
-    const pinned = READ_SCOPE_AMENDMENT_SHA256[file] ?? FINALITY_FENCE_AMENDMENT_SHA256[file] ?? CLOCK_SECURITY_AMENDMENT_SHA256[file] ?? expected;
+    const pinned = PRIVATE_INQUIRY_AMENDMENT_SHA256[file] ?? READ_SCOPE_AMENDMENT_SHA256[file] ?? FINALITY_FENCE_AMENDMENT_SHA256[file] ?? CLOCK_SECURITY_AMENDMENT_SHA256[file] ?? expected;
     assert.equal(createHash("sha256").update(read(file)).digest("hex"), pinned, `${file} changed`);
   }
   for (const file of Object.keys(FINALITY_FENCE_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256, `${file} amends a baseline pin`);
   for (const file of Object.keys(READ_SCOPE_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256, `${file} amends a baseline pin`);
+  for (const file of Object.keys(PRIVATE_INQUIRY_AMENDMENT_SHA256)) assert.ok(file in READ_SCOPE_AMENDMENT_SHA256, `${file} amends a private browser pin`);
 });
 
 test("the evidence-finality amendment of the Boundary can only add unattributed refusals", () => {
@@ -148,6 +156,7 @@ const SLICE3_ONLY = [
 test("the legacy Slice-1/2 plane entry has NO L2 code in its runtime module graph: L2 is absent, not disabled", () => {
   const graph = runtimeGraph("defense/plane/main.ts");
   for (const file of SLICE3_ONLY) assert.equal(graph.has(file), false, `${file} must not be reachable from the legacy entry`);
+  assert.equal(runtimeGraph("defense/boundary/main.ts").has("defense/core/lanes.ts"), false, "The Boundary does not make L2 lane decisions");
   for (const file of graph) assert.equal(file.startsWith("lab/"), false, file);
 });
 

@@ -21,7 +21,7 @@
  *       ever returned, whatever happens downstream. There is no refund, rollback or decrement anywhere in this file (a static test pins it).
  */
 import { createHash } from "node:crypto";
-import { AUTHORIZATION_PAGE_TARGET, type LayerRequest } from "./types";
+import { AUTHORIZATION_PAGE_TARGET, MUTATION_TARGET, type LayerRequest } from "./types";
 import { CreditFilter, type FilterStats } from "./credit-filter";
 import { FORM_ROUTE_TARGETS } from "./enrollment";
 
@@ -36,7 +36,7 @@ export type ShedReason = (typeof SHED_REASONS)[number];
 export const L2_ERROR_KINDS = ["throw", "timeout", "invalid_verdict", "ledger_full"] as const;
 export type L2ErrorKind = (typeof L2_ERROR_KINDS)[number];
 
-export const MUTATION_TARGET = "/api/public-inquiries";
+export { MUTATION_TARGET } from "./types";
 const OPEN_TARGETS: ReadonlySet<string> = new Set(["/", "/gizlilik", "/test-talep-et/tesekkurler", ...FORM_ROUTE_TARGETS]);
 
 /** Closed, exact-match classification. It rejects nothing: an unrecognised request is `unknown`, which is quarantined, not refused here. */

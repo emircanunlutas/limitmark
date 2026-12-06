@@ -1,9 +1,11 @@
+import { FORM_CONTENT_TYPE } from "../../../defense/core/semantic-request";
 import { once } from "node:events";
 import http from "node:http";
 import https, { type ServerOptions } from "node:https";
+import type { TLSSocket } from "node:tls";
 import type { Duplex } from "node:stream";
 import type { ClientResultKind } from "../../../defense/core/ledger";
-import { NONCE_HEADER, OUTCOME_HEADER, RESPONSE_RELAY_HEADERS } from "../../../defense/core/types";
+import { L1_LIMITS, MUTATION_TARGET, NONCE_HEADER, OUTCOME_HEADER, RESPONSE_RELAY_HEADERS } from "../../../defense/core/types";
 import { MAX_RELAYED_ASSET_BYTES, READ_ONLY_PAGE_TARGETS } from "../browser-scope";
 import { newNonce } from "../client";
 import type { Collector, RequestMeta } from "../collector";
@@ -40,6 +42,7 @@ type Options = {
   tls: Pick<ServerOptions, "ca" | "cert" | "key">;
   ledger: IngressLedger;
   assets: ReadonlySet<string>;
+  inquiry?: { origin: string; gatewayFingerprint: string; planeKey: string };
 };
 /**
  * `admitted` requests were recorded and forwarded to the Plane. The refusals never reach the Plane: `httpRefusals` (malformed, wrong
@@ -48,7 +51,7 @@ type Options = {
  */
 export type IngressCounts = { tlsErrors: number; httpRefusals: number; busyRefusals: number; evidenceRefusals: number; admitted: number };
 
-export function createPrivateBrowserIngress({ port, planePort, tls, ledger, assets }: Options) {
+export function createPrivateBrowserIngress({ port, planePort, tls, ledger, assets, inquiry }: Options) {
   for (const value of [port, planePort]) {
     if (!Number.isInteger(value) || value < 1 || value > 65_535) throw new Error("Expected a fixed listener port");
   }
@@ -118,18 +121,29 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
     const behind = behindClosing(req, res);
     if (!res.shouldKeepAlive && !closedBy.has(req.socket)) closedBy.set(req.socket, res);
     const target = req.url ?? "";
-    if (req.headersDistinct.host?.length !== 1 || req.headers.host !== authority
-        || !target.startsWith("/") || target.startsWith("//") || !/^[\x21-\x7e]+$/.test(target)
-        || req.headers["content-length"] !== undefined || req.headers["transfer-encoding"] !== undefined
-        || req.headers.upgrade !== undefined) return refuse(res, 400);
-    if (req.method !== "GET") return refuse(res, 405);
+    const post = inquiry?.origin !== undefined && req.method === "POST" && target === MUTATION_TARGET;
+    const length = req.headersDistinct["content-length"];
+    const invalid = req.headersDistinct.host?.length !== 1 || req.headers.host !== authority
+      || !/^\/(?!\/)[\x21-\x7e]*$/.test(target) || req.headers["transfer-encoding"] !== undefined
+      || req.headers.expect !== undefined || req.headers.upgrade !== undefined
+      || (post ? length?.length !== 1 || !/^[1-9]\d{0,8}$/.test(length[0]) : length !== undefined);
+    const tooLarge = post && Number(length?.[0]) > L1_LIMITS.maxBodyBytes;
+    const wrongType = post && (req.headersDistinct["content-type"]?.length !== 1 || req.headers["content-type"] !== FORM_CONTENT_TYPE
+      || req.headers["content-encoding"] !== undefined);
+    const forbidden = post && (req.headersDistinct.origin?.length !== 1 || req.headers.origin !== inquiry?.origin
+      || (req.socket as TLSSocket).getPeerCertificate().fingerprint256 !== inquiry.gatewayFingerprint);
+    if (invalid) return refuse(res, 400);
+    if (tooLarge) return refuse(res, 413);
+    if (forbidden) return refuse(res, 403);
+    if (wrongType) return refuse(res, 415);
+    if (!post && req.method !== "GET") return refuse(res, 405);
     if (closing || inFlight >= MAX_IN_FLIGHT || behind) {
       counts.busyRefusals++;
       return empty(res, 503);
     }
 
-    const scenario = pages.has(target) ? "document" : assets.has(target) ? "static-asset" : "other-read";
-    const reserved = ledger.reserve({ lane: "protected", phase: "private-browser", cls: "canary", scenario, journey: null, step: null, method: "GET" });
+    const scenario = post ? "inquiry" : pages.has(target) ? "document" : assets.has(target) ? "static-asset" : "other-read";
+    const reserved = ledger.reserve({ lane: "protected", phase: "private-browser", cls: "canary", scenario, journey: null, step: null, method: post ? "POST" : "GET" });
     if (reserved === null) {
       counts.evidenceRefusals++;
       return empty(res, 503);
@@ -144,8 +158,11 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
     // The HTTPS front owns the measurement tag. Caller headers, including any
     // caller-selected identity or forwarding metadata, never cross this hop.
     const upstream = http.request({
-      host: LOOPBACK, port: planePort, method: "GET", path: target, agent: false,
-      headers: { host: authority, [NONCE_HEADER]: nonce },
+      host: LOOPBACK, port: planePort, method: req.method, path: target, agent: false,
+      headers: { host: authority, [NONCE_HEADER]: nonce, ...(post && {
+        authorization: "Bearer " + inquiry.planeKey, origin: inquiry.origin,
+        "content-type": FORM_CONTENT_TYPE, "content-length": length![0],
+      }) },
     }, response => {
       const chunks: Buffer[] = [];
       let bytes = 0;
@@ -211,13 +228,17 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
       if (!res.writableFinished) complete({ result: "reset" });
     }
     upstream.once("error", () => fail("error"));
-    upstream.end();
+    if (post) {
+      req.once("error", () => upstream.destroy());
+      req.pipe(upstream);
+    } else upstream.end();
 
     function complete(observed: { result: ClientResultKind; status?: number; outcomeHeader?: string }) {
       if (completed) return;
       completed = true;
       completions.delete(onSocketClose);
       clearTimeout(deadline);
+      if (post) req.unpipe(upstream);
       upstream.destroy();
       ledger.completed(nonce, { ...observed, latencyMs: performance.now() - started });
       inFlight--;

@@ -17,7 +17,7 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import postgres from "postgres";
 import * as schema from "../../src/lib/db/schema";
-import { PROOF_PURPOSE, PROOF_SCHEMA, PROOF_TABLE, verifyDisposableDatabase } from "../../tests/support/test-database-guard";
+import { PROOF_PURPOSE, PROOF_SCHEMA, PROOF_TABLE, parseProofToken, parseTestDatabaseUrl, verifyDisposableDatabase } from "../../tests/support/test-database-guard";
 import { containerExists, docker, removeLabContainer } from "../host/docker";
 import { REPOSITORY_ROOT } from "../evidence/manifest";
 import { isPostgresJsNullSocketWrite, libraryFaults } from "./known-faults";
@@ -36,6 +36,7 @@ export type PgLabState = {
   adminPassword: string;
   migratorPassword: string;
   runtimePassword: string;
+  operatorPassword?: string;
   startedAt: string;
   serverVersion: string;
 };
@@ -55,6 +56,10 @@ const url = (state: PgLabState, role: "lab_admin" | "lab_migrator" | "lab_runtim
   `postgres://${role}:${password}@127.0.0.1:${state.port}/${database}`;
 export const migratorUrl = (state: PgLabState) => url(state, "lab_migrator", state.migratorPassword);
 export const runtimeUrl = (state: PgLabState) => url(state, "lab_runtime", state.runtimePassword);
+export function operatorUrl(state: PgLabState) {
+  if (!state.operatorPassword) throw new Error("This lab has no inquiry operator");
+  return `postgres://lab_inquiry_operator:${state.operatorPassword}@127.0.0.1:${state.port}/${state.database}`;
+}
 export const adminUrl = (state: PgLabState, database = state.database) => url(state, "lab_admin", state.adminPassword, database);
 
 const random = (bytes: number) => randomBytes(bytes).toString("hex");
@@ -69,7 +74,7 @@ async function connectAdmin(state: PgLabState, attempts = 60): Promise<ReturnTyp
   throw new Error("PostgreSQL did not accept TCP connections in time");
 }
 
-export async function labDbUp(version: PgVersion, directory = STATE_DIRECTORY): Promise<PgLabState> {
+export async function labDbUp(version: PgVersion, directory = STATE_DIRECTORY, withInquiryOperator = false): Promise<PgLabState> {
   const service = `pg${version}`;
   const container = `limitmark-lab-${service}`;
   if (existsSync(statePath(version, directory)) || await containerExists(container)) {
@@ -79,43 +84,11 @@ export async function labDbUp(version: PgVersion, directory = STATE_DIRECTORY): 
     version, container, port: PG_PORTS[version], database: `limitmark_lab_${service}`,
     proofToken: random(32), adminPassword: random(24), migratorPassword: random(24), runtimePassword: random(24),
     startedAt: new Date().toISOString(), serverVersion: "unknown",
+    ...(withInquiryOperator && { operatorPassword: random(24) }),
   };
   try {
     await docker(["compose", "-f", COMPOSE_FILE, "up", "-d", "--wait", "--wait-timeout", "90", service], { env: composeEnv(state.adminPassword), timeoutMs: 180_000 });
-    const admin = await connectAdmin(state);
-    try {
-      state.serverVersion = (await admin`SHOW server_version`)[0].server_version as string;
-      const db = state.database;
-      // Roles: a DDL-owning migration role and a DML-only runtime role, mirroring DATABASE_MIGRATION_URL / DATABASE_URL.
-      await admin.unsafe(`CREATE ROLE lab_migrator LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '${state.migratorPassword}'`);
-      await admin.unsafe(`CREATE ROLE lab_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '${state.runtimePassword}'`);
-      await admin.unsafe(`REVOKE ALL ON DATABASE ${db} FROM PUBLIC`);
-      await admin.unsafe(`GRANT CONNECT, CREATE ON DATABASE ${db} TO lab_migrator`);
-      await admin.unsafe(`GRANT CONNECT ON DATABASE ${db} TO lab_runtime`);
-      await admin.unsafe(`REVOKE ALL ON SCHEMA public FROM PUBLIC`);
-      await admin.unsafe(`GRANT USAGE, CREATE ON SCHEMA public TO lab_migrator`);
-      await admin.unsafe(`GRANT USAGE ON SCHEMA public TO lab_runtime`);
-      // The runtime never deletes or truncates (see src/): SELECT/INSERT/UPDATE only, applied to tables the migrator creates.
-      await admin.unsafe(`ALTER DEFAULT PRIVILEGES FOR ROLE lab_migrator IN SCHEMA public GRANT SELECT, INSERT, UPDATE ON TABLES TO lab_runtime`);
-      // Positive disposable proof, created here and never by the tests.
-      await admin.unsafe(`CREATE SCHEMA ${PROOF_SCHEMA} AUTHORIZATION lab_admin`);
-      await admin.unsafe(`CREATE TABLE ${PROOF_SCHEMA}.${PROOF_TABLE} (
-        id boolean PRIMARY KEY DEFAULT true CHECK (id),
-        purpose text NOT NULL, nonce text NOT NULL, database_name text NOT NULL,
-        system_identifier text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`);
-      await admin`INSERT INTO ${admin(PROOF_SCHEMA)}.${admin(PROOF_TABLE)} (purpose, nonce, database_name, system_identifier)
-        VALUES (${PROOF_PURPOSE}, ${state.proofToken}, current_database(), (SELECT system_identifier::text FROM pg_control_system()))`;
-      await admin.unsafe(`GRANT USAGE ON SCHEMA ${PROOF_SCHEMA} TO lab_migrator`);
-      await admin.unsafe(`GRANT SELECT ON ${PROOF_SCHEMA}.${PROOF_TABLE} TO lab_migrator`);
-      // pg_control_system() is superuser-restricted by default; the guard connects as lab_migrator and needs it.
-      await admin.unsafe(`GRANT EXECUTE ON FUNCTION pg_control_system() TO lab_migrator`);
-    } finally { await admin.end({ timeout: 2 }); }
-
-    const migrationClient = postgres(migratorUrl(state), { max: 1, prepare: false, onnotice: () => undefined });
-    try { await migrate(drizzle(migrationClient, { schema }), { migrationsFolder: path.join(REPOSITORY_ROOT, "drizzle") }); }
-    finally { await migrationClient.end({ timeout: 2 }); }
-
-    await selfCheck(state);
+    await prepareLabDatabase(state);
     mkdirSync(directory, { recursive: true });
     writeFileSync(statePath(version, directory), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
     try { chmodSync(statePath(version, directory), 0o600); } catch { /* best effort on Windows */ }
@@ -124,6 +97,70 @@ export async function labDbUp(version: PgVersion, directory = STATE_DIRECTORY): 
     await labDbDown(version, directory).catch(() => undefined);
     throw error;
   }
+}
+
+/** Prepare an already-created disposable cluster. Called only by lab provisioning. */
+export async function prepareLabDatabase(state: PgLabState): Promise<void> {
+  parseTestDatabaseUrl(adminUrl(state));
+  parseTestDatabaseUrl(migratorUrl(state));
+  parseTestDatabaseUrl(runtimeUrl(state));
+  if (state.operatorPassword !== undefined) parseTestDatabaseUrl(operatorUrl(state));
+  parseProofToken(state.proofToken);
+  const admin = await connectAdmin(state);
+  try {
+    state.serverVersion = (await admin`SHOW server_version`)[0].server_version as string;
+    const db = state.database;
+    // Roles: a DDL-owning migration role and a DML-only runtime role, mirroring DATABASE_MIGRATION_URL / DATABASE_URL.
+    await admin.unsafe(`CREATE ROLE lab_migrator LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '${state.migratorPassword}'`);
+    await admin.unsafe(`CREATE ROLE lab_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '${state.runtimePassword}'`);
+    await admin.unsafe(`REVOKE ALL ON DATABASE ${db} FROM PUBLIC`);
+    await admin.unsafe(`GRANT CONNECT, CREATE ON DATABASE ${db} TO lab_migrator`);
+    await admin.unsafe(`GRANT CONNECT ON DATABASE ${db} TO lab_runtime`);
+    await admin.unsafe(`REVOKE ALL ON SCHEMA public FROM PUBLIC`);
+    await admin.unsafe(`GRANT USAGE, CREATE ON SCHEMA public TO lab_migrator`);
+    await admin.unsafe(`GRANT USAGE ON SCHEMA public TO lab_runtime`);
+    // The runtime never deletes or truncates (see src/): SELECT/INSERT/UPDATE only, applied to tables the migrator creates.
+    if (!state.operatorPassword) {
+      await admin.unsafe("ALTER DEFAULT PRIVILEGES FOR ROLE lab_migrator IN SCHEMA public GRANT SELECT, INSERT, UPDATE ON TABLES TO lab_runtime");
+    }
+    // Positive disposable proof, created here and never by the tests.
+    await admin.unsafe(`CREATE SCHEMA ${PROOF_SCHEMA} AUTHORIZATION lab_admin`);
+    await admin.unsafe(`CREATE TABLE ${PROOF_SCHEMA}.${PROOF_TABLE} (
+      id boolean PRIMARY KEY DEFAULT true CHECK (id),
+      purpose text NOT NULL, nonce text NOT NULL, database_name text NOT NULL,
+      system_identifier text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`);
+    await admin`INSERT INTO ${admin(PROOF_SCHEMA)}.${admin(PROOF_TABLE)} (purpose, nonce, database_name, system_identifier)
+      VALUES (${PROOF_PURPOSE}, ${state.proofToken}, current_database(), (SELECT system_identifier::text FROM pg_control_system()))`;
+    await admin.unsafe(`GRANT USAGE ON SCHEMA ${PROOF_SCHEMA} TO lab_migrator`);
+    await admin.unsafe(`GRANT SELECT ON ${PROOF_SCHEMA}.${PROOF_TABLE} TO lab_migrator`);
+    // pg_control_system() is superuser-restricted by default; the guard connects as lab_migrator and needs it.
+    await admin.unsafe(`GRANT EXECUTE ON FUNCTION pg_control_system() TO lab_migrator`);
+    if (state.operatorPassword) {
+      await admin.unsafe(`CREATE ROLE lab_inquiry_operator LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '${state.operatorPassword}'`);
+      await admin.unsafe(`GRANT CONNECT ON DATABASE ${db} TO lab_inquiry_operator`);
+      await admin.unsafe("GRANT USAGE ON SCHEMA public TO lab_inquiry_operator");
+      await admin.unsafe(`GRANT USAGE ON SCHEMA ${PROOF_SCHEMA} TO lab_runtime, lab_inquiry_operator`);
+      await admin.unsafe(`GRANT SELECT ON ${PROOF_SCHEMA}.${PROOF_TABLE} TO lab_runtime, lab_inquiry_operator`);
+      await admin.unsafe("GRANT EXECUTE ON FUNCTION pg_control_system() TO lab_runtime, lab_inquiry_operator");
+    }
+  } finally { await admin.end({ timeout: 2 }); }
+
+  const migrationClient = postgres(migratorUrl(state), { max: 1, prepare: false, onnotice: () => undefined });
+  try { await migrate(drizzle(migrationClient, { schema }), { migrationsFolder: path.join(REPOSITORY_ROOT, "drizzle") }); }
+  finally { await migrationClient.end({ timeout: 2 }); }
+
+  if (state.operatorPassword) {
+    const admin = await connectAdmin(state);
+    try {
+      // The inquiry writer needs INSERT plus idempotency reads. The operator needs
+      // the existing detail repository's three tables and receives SELECT only.
+      await admin.unsafe("GRANT INSERT ON inquiries TO lab_runtime");
+      await admin.unsafe("GRANT SELECT (id, submission_token, payload_fingerprint) ON inquiries TO lab_runtime");
+      await admin.unsafe("GRANT INSERT ON inquiry_events, notification_outbox TO lab_runtime");
+      await admin.unsafe("GRANT SELECT ON inquiries, inquiry_events, admin_notes TO lab_inquiry_operator");
+    } finally { await admin.end({ timeout: 2 }); }
+  }
+  await selfCheck(state);
 }
 
 /** Role separation and the TEST_DATABASE_URL guard must hold before the lab reports ready. */
@@ -137,8 +174,8 @@ async function selfCheck(state: PgLabState): Promise<void> {
     }
     // Runtime can still do its real work.
     await runtime.begin(async (tx) => {
-      await tx`SELECT count(*) FROM inquiries`;
-      await tx`UPDATE inquiries SET notes = notes WHERE false`;
+      await tx`SELECT id FROM inquiries LIMIT 0`;
+      if (!state.operatorPassword) await tx`UPDATE inquiries SET notes = notes WHERE false`;
     });
   } finally { await runtime.end({ timeout: 2 }); }
   await verifyDisposableDatabase(migratorUrl(state), state.proofToken);
@@ -204,13 +241,17 @@ export function testEnvironment(state: PgLabState): Record<string, string> {
 }
 
 async function main(): Promise<void> {
-  const [command, versionArg] = process.argv.slice(2);
+  const [command, versionArg, option, stateDirectory, ...extra] = process.argv.slice(2);
+  const inquiry = option === "--inquiry" && Boolean(stateDirectory) && (command === "up" || command === "down");
+  if ((option !== undefined && !inquiry) || extra.length) {
+    throw new Error("usage: lab-db.ts up|down 16|17 [--inquiry STATE_DIRECTORY]");
+  }
   const version = assertVersion(versionArg);
   if (command === "up") {
-    const state = await labDbUp(version);
+    const state = await labDbUp(version, stateDirectory, inquiry);
     console.log(`PostgreSQL ${state.serverVersion} lab ready: container=${state.container} port=127.0.0.1:${state.port} database=${state.database}`);
   } else if (command === "down") {
-    await labDbDown(version);
+    await labDbDown(version, stateDirectory);
     console.log(`PostgreSQL ${version} lab removed`);
   } else if (command === "status") {
     console.log(JSON.stringify(await labDbStatus(version)));
