@@ -157,7 +157,7 @@ export function createStagingGateway(options: {
     waiting.set(socket, { visitor, start: () => finishWaiting(true), cancel });
 
     function refuse(status: number, admissionRefusal?: AdmissionRefusal) {
-      const logged = record({ id, kind: "gateway_refused", status, admissionRefusal });
+      const logged = record({ id, kind: "gateway_refused", status, ...(admissionRefusal && { admissionRefusal }) });
       empty(res, logged ? status : 503);
     }
 
