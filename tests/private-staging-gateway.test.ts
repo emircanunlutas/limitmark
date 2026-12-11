@@ -178,14 +178,14 @@ test("private staging queues bounded reads, removes cancelled work and expires w
     const active = Array.from({ length: 11 }, (_, i) => staging.raw(staging.get("/held" + i, end), 8000));
     await saturated;
 
-    const queued = once(events, "gateway_queued");
+    const queued = once(events, "gateway_queued", { signal: AbortSignal.timeout(5000) });
     const abandoned = staging.exchange(staging.get("/cancelled", end));
     await queued;
-    const cancelled = once(events, "gateway_cancelled");
+    const cancelled = once(events, "gateway_cancelled", { signal: AbortSignal.timeout(5000) });
     abandoned.socket.destroy();
     await cancelled;
 
-    const waitForRead = once(events, "gateway_queued");
+    const waitForRead = once(events, "gateway_queued", { signal: AbortSignal.timeout(5000) });
     reusable.socket.write(staging.get("/after-slot", end));
     await waitForRead;
     assert.equal(seen.includes("/after-slot"), false);
