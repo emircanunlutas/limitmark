@@ -23,6 +23,7 @@ const TOKEN = /^[a-zA-Z0-9_-]{43}$/; // 32 random bytes, base64url
 const RECEIPT = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.r[1-9]\d*$/;
 
 type TLS = Pick<ServerOptions, "cert" | "key" | "ca">;
+type AdmissionRefusal = "shutdown" | "post-busy" | "socket-busy" | "queue-full" | "visitor-wait-limit" | "queue-deadline";
 type AuditEvent = {
   id: string;
   kind: "visitor_denied" | "visitor_authorized" | "gateway_refused" | "gateway_queued" | "gateway_cancelled"
@@ -30,6 +31,7 @@ type AuditEvent = {
   visitor?: string;
   status?: number;
   receipt?: string;
+  admissionRefusal?: AdmissionRefusal;
 };
 
 export function visitorCredentials(raw: string) {
@@ -74,7 +76,7 @@ export function createStagingGateway(options: {
   });
   let active = 0;
   let auditHealthy = true;
-  type Waiting = { visitor: string; start: () => void };
+  type Waiting = { visitor: string; start: () => void; cancel: () => void };
   const waiting = new Map<Duplex, Waiting>();
   // A response that ends its connection. Node still emits requests pipelined behind it, but never gives their responses a socket.
   const closing = new WeakSet<Duplex>();
@@ -138,32 +140,39 @@ export function createStagingGateway(options: {
     const forbidden = post && (req.headersDistinct.origin?.length !== 1 || req.headers.origin !== inquiryOrigin);
     const refusal = invalid ? 400 : tooLarge ? 413 : forbidden ? 403 : wrongType ? 415 : !post && req.method !== "GET" ? 405 : 0;
     if (refusal) return refuse(refusal);
-    if (!server.listening) return refuse(503);
+    if (!server.listening) return refuse(503, "shutdown");
     const dispatch = () => relay(req, res, id, target, post, length?.[0]);
     if (active < MAX_ACTIVE && !waiting.has(socket)) return dispatch();
-    if (post || waiting.has(socket) || watching.get(socket)?.size || waiting.size >= MAX_WAITING
-      || [...waiting.values()].filter(entry => entry.visitor === visitor).length >= MAX_WAITING_PER_VISITOR) {
-      return refuse(503);
+    if (post) return refuse(503, "post-busy");
+    if (waiting.has(socket)) return refuse(503, "socket-busy");
+    if (waiting.size >= MAX_WAITING) return refuse(503, "queue-full");
+    if ([...waiting.values()].filter(entry => entry.visitor === visitor).length >= MAX_WAITING_PER_VISITOR) {
+      return refuse(503, "visitor-wait-limit");
     }
     if (!record({ id, kind: "gateway_queued" })) return empty(res, 503);
     const deadline = performance.now() + WAIT_MS;
     const expiry = setTimeout(() => finishWaiting(false), WAIT_MS);
-    const unwatch = watch(socket, () => finishWaiting(false));
-    waiting.set(socket, { visitor, start: () => finishWaiting(true) });
+    const cancel = () => finishWaiting(false, true);
+    const unwatch = watch(socket, cancel);
+    waiting.set(socket, { visitor, start: () => finishWaiting(true), cancel });
 
-    function refuse(status: number) {
-      const logged = record({ id, kind: "gateway_refused", status });
+    function refuse(status: number, admissionRefusal?: AdmissionRefusal) {
+      const logged = record({ id, kind: "gateway_refused", status, admissionRefusal });
       empty(res, logged ? status : 503);
     }
 
-    function finishWaiting(admit: boolean) {
+    function finishWaiting(admit: boolean, abandoned = false) {
       waiting.delete(socket);
       clearTimeout(expiry);
       unwatch();
-      if (res.destroyed || socket.destroyed) {
+      if (abandoned || res.destroyed || socket.destroyed) {
         record({ id, kind: "gateway_cancelled" });
-      } else if (!admit || performance.now() >= deadline || !auditHealthy || !server.listening) {
-        refuse(503);
+      } else if (!server.listening) {
+        refuse(503, "shutdown");
+      } else if (!auditHealthy) {
+        empty(res, 503);
+      } else if (!admit || performance.now() >= deadline) {
+        refuse(503, "queue-deadline");
       } else dispatch();
     }
   }
@@ -197,6 +206,11 @@ export function createStagingGateway(options: {
       }
       if (settled) release();
     }
+    function failDelivery(status: number) {
+      // This active response precedes any queued response on the same socket.
+      waiting.get(socket)?.cancel();
+      empty(res, status);
+    }
     const upstream = request({
       hostname: LOOPBACK, port: ingressPort, path: target, method: req.method, agent: ingressAgent,
       headers: { host: LOOPBACK + ":" + ingressPort, ...(post && {
@@ -214,7 +228,7 @@ export function createStagingGateway(options: {
       if (!recorded || abandoned) {
         response.destroy();
         if (abandoned) release();
-        else empty(res, 503);
+        else failDelivery(503);
         return;
       }
       answered = true;
@@ -232,6 +246,7 @@ export function createStagingGateway(options: {
           done = true;
           record({ id, kind: "delivery_finished" });
         }
+        release();
       });
       res.writeHead(status, headers);
       pipeline(response, res, () => {});
@@ -242,7 +257,7 @@ export function createStagingGateway(options: {
       const abandoned = left();
       const logged = record({ id, kind: "upstream_failure", status: 502 });
       if (abandoned) release();
-      else empty(res, logged ? 502 : 503);
+      else failDelivery(logged ? 502 : 503);
     });
     const timer = setTimeout(() => {
       abortUpstream(new Error("Staging ingress deadline"));

@@ -162,19 +162,20 @@ async function startStaging(handler: RequestListener, onAudit?: (event: Audit) =
 
 test("private staging queues bounded reads, removes cancelled work and expires waiting reads without forwarding", async () => {
   const events = new EventEmitter();
-  const held: import("node:http").ServerResponse[] = [];
+  const held = new Map<string, import("node:http").ServerResponse>();
   const seen: string[] = [];
   const staging = await startStaging((req, res) => {
     seen.push(req.url!);
     if (req.url?.startsWith("/held")) {
-      held.push(res);
-      if (held.length === 12) events.emit("saturated");
+      held.set(req.url, res);
+      if (held.size === 12) events.emit("saturated");
     } else res.end("ok");
   }, event => events.emit(event.kind));
   const end = "Connection: close\r\n";
   try {
     const saturated = once(events, "saturated", { signal: AbortSignal.timeout(5000) });
-    const active = Array.from({ length: 12 }, (_, i) => staging.raw(staging.get("/held" + i, end), 8000));
+    const reusable = staging.exchange(staging.get("/held-reused"), 8000);
+    const active = Array.from({ length: 11 }, (_, i) => staging.raw(staging.get("/held" + i, end), 8000));
     await saturated;
 
     const queued = once(events, "gateway_queued");
@@ -185,20 +186,22 @@ test("private staging queues bounded reads, removes cancelled work and expires w
     await cancelled;
 
     const waitForRead = once(events, "gateway_queued");
-    const read = staging.raw(staging.get("/after-slot", end));
+    reusable.socket.write(staging.get("/after-slot", end));
     await waitForRead;
     assert.equal(seen.includes("/after-slot"), false);
-    held.shift()!.end("ok");
-    assert.deepEqual(staging.statuses(await read), [200]);
+    held.get("/held-reused")!.end("ok");
+    held.delete("/held-reused");
+    assert.deepEqual(staging.statuses(await reusable.response), [200, 200]);
 
     // Refill the freed slot. Pending responses must not extend their own deadline or dispatch after expiration.
-    const nextHeld = new Promise<void>(resolve => events.once("saturated", resolve));
+    const nextHeld = once(events, "saturated", { signal: AbortSignal.timeout(5000) });
     const replacement = staging.raw(staging.get("/held-replacement", end), 8000);
     await nextHeld;
     const expired = await staging.raw(staging.get("/expired", end));
     assert.deepEqual(staging.statuses(expired), [503]);
     assert.match(expired, /retry-after: 1/i);
-    for (const response of held) response.end("ok");
+    assert(staging.audit.some(event => event.kind === "gateway_refused" && event.admissionRefusal === "queue-deadline"));
+    for (const response of held.values()) response.end("ok");
     await Promise.all([...active, replacement]);
     assert.deepEqual(staging.statuses(await staging.raw(staging.get("/recovered", end))), [200]);
     assert.deepEqual(seen.filter(path => path === "/cancelled" || path === "/expired"), []);
