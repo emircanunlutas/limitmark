@@ -207,7 +207,44 @@ test("private staging queues bounded reads, removes cancelled work and expires w
     assert.deepEqual(seen.filter(path => path === "/cancelled" || path === "/expired"), []);
     const cancel = staging.audit.find(event => event.kind === "gateway_cancelled");
     assert(cancel && staging.audit.some(event => event.id === cancel.id && event.kind === "visitor_authorized"));
+    assert.equal(cancel.cancellation, "connection-closed");
     assert(!staging.audit.some(event => event.id === cancel.id && event.kind === "ingress_response"));
+  } finally {
+    await staging.close();
+  }
+});
+
+test("private staging attributes a wait cancelled by an earlier failed response on its connection", async () => {
+  const events = new EventEmitter();
+  const held = new Map<string, import("node:http").ServerResponse>();
+  const seen: string[] = [];
+  const staging = await startStaging((req, res) => {
+    seen.push(req.url!);
+    if (req.url?.startsWith("/held")) {
+      held.set(req.url, res);
+      events.emit("held");
+    } else res.end("ok");
+  }, event => events.emit(event.kind));
+  const end = "Connection: close\r\n";
+  try {
+    const active = Array.from({ length: 11 }, (_, i) => staging.raw(staging.get("/held" + i, end), 8000));
+    while (held.size < 11) await once(events, "held", { signal: AbortSignal.timeout(5000) });
+    // The twelfth slot fails at the ingress while a second read waits behind it on the same keep-alive connection.
+    const queued = once(events, "gateway_queued", { signal: AbortSignal.timeout(5000) });
+    const shared = staging.raw(staging.get("/held-fail") + staging.get("/behind"), 8000);
+    await queued;
+    while (!held.has("/held-fail")) await once(events, "held", { signal: AbortSignal.timeout(5000) });
+    held.get("/held-fail")!.socket!.destroy();
+    held.delete("/held-fail");
+    assert.deepEqual(staging.statuses(await shared), [502]);
+    const cancel = staging.audit.find(event => event.kind === "gateway_cancelled");
+    assert(cancel && staging.audit.some(event => event.id === cancel.id && event.kind === "gateway_queued"));
+    assert.equal(cancel.cancellation, "earlier-response-failed");
+    assert(!staging.audit.some(event => event.id === cancel.id && event.kind === "ingress_response"));
+    assert(!seen.includes("/behind"));
+    for (const response of held.values()) response.end("ok");
+    await Promise.all(active);
+    assert.deepEqual(staging.statuses(await staging.raw(staging.get("/recovered", end))), [200]);
   } finally {
     await staging.close();
   }

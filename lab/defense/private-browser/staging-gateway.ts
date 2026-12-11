@@ -24,6 +24,8 @@ const RECEIPT = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.r[1-9]\d*$/;
 
 type TLS = Pick<ServerOptions, "cert" | "key" | "ca">;
 type AdmissionRefusal = "shutdown" | "post-busy" | "socket-busy" | "queue-full" | "visitor-wait-limit" | "queue-deadline";
+// Why a waiting read ended without dispatch: its connection closed, or an earlier failed response on it is closing it.
+type Cancellation = "connection-closed" | "earlier-response-failed";
 type AuditEvent = {
   id: string;
   kind: "visitor_denied" | "visitor_authorized" | "gateway_refused" | "gateway_queued" | "gateway_cancelled"
@@ -32,6 +34,7 @@ type AuditEvent = {
   status?: number;
   receipt?: string;
   admissionRefusal?: AdmissionRefusal;
+  cancellation?: Cancellation;
 };
 
 export function visitorCredentials(raw: string) {
@@ -76,7 +79,7 @@ export function createStagingGateway(options: {
   });
   let active = 0;
   let auditHealthy = true;
-  type Waiting = { visitor: string; start: () => void; cancel: () => void };
+  type Waiting = { visitor: string; start: () => void; cancel: (reason: Cancellation) => void };
   const waiting = new Map<Duplex, Waiting>();
   // A response that ends its connection. Node still emits requests pipelined behind it, but never gives their responses a socket.
   const closing = new WeakSet<Duplex>();
@@ -152,8 +155,8 @@ export function createStagingGateway(options: {
     if (!record({ id, kind: "gateway_queued" })) return empty(res, 503);
     const deadline = performance.now() + WAIT_MS;
     const expiry = setTimeout(() => finishWaiting(false), WAIT_MS);
-    const cancel = () => finishWaiting(false, true);
-    const unwatch = watch(socket, cancel);
+    const cancel = (reason: Cancellation) => finishWaiting(false, reason);
+    const unwatch = watch(socket, () => cancel("connection-closed"));
     waiting.set(socket, { visitor, start: () => finishWaiting(true), cancel });
 
     function refuse(status: number, admissionRefusal?: AdmissionRefusal) {
@@ -161,12 +164,12 @@ export function createStagingGateway(options: {
       empty(res, logged ? status : 503);
     }
 
-    function finishWaiting(admit: boolean, abandoned = false) {
+    function finishWaiting(admit: boolean, cancelled?: Cancellation) {
       waiting.delete(socket);
       clearTimeout(expiry);
       unwatch();
-      if (abandoned || res.destroyed || socket.destroyed) {
-        record({ id, kind: "gateway_cancelled" });
+      if (cancelled || res.destroyed || socket.destroyed) {
+        record({ id, kind: "gateway_cancelled", cancellation: cancelled ?? "connection-closed" });
       } else if (!server.listening) {
         refuse(503, "shutdown");
       } else if (!auditHealthy) {
@@ -208,7 +211,7 @@ export function createStagingGateway(options: {
     }
     function failDelivery(status: number) {
       // This active response precedes any queued response on the same socket.
-      waiting.get(socket)?.cancel();
+      waiting.get(socket)?.cancel("earlier-response-failed");
       empty(res, status);
     }
     const upstream = request({
