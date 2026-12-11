@@ -2,7 +2,7 @@ import { FORM_CONTENT_TYPE } from "../../../defense/core/semantic-request";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { closeSync, fsyncSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, OutgoingHttpHeaders, ServerResponse } from "node:http";
-import { createServer, request, type ServerOptions } from "node:https";
+import { Agent, createServer, request, type ServerOptions } from "node:https";
 import { resolve } from "node:path";
 import { pipeline, type Duplex } from "node:stream";
 import { pathToFileURL } from "node:url";
@@ -12,6 +12,11 @@ import { RECEIPT_HEADER } from "./ingress";
 const LOOPBACK = "127.0.0.1";
 const NO_CACHE = "private, no-store";
 const MAX_ACTIVE = 12;
+// Four ordinary six-connection browser fan-outs can share twelve active slots.
+const MAX_WAITING = 16;
+const MAX_WAITING_PER_VISITOR = 12;
+const WAIT_MS = 500;
+const KEEP_ALIVE_MS = 5_000;
 const TIMEOUT_MS = 12_000;
 const USER = /^[a-zA-Z0-9_-]{1,48}$/;
 const TOKEN = /^[a-zA-Z0-9_-]{43}$/; // 32 random bytes, base64url
@@ -20,7 +25,8 @@ const RECEIPT = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.r[1-9]\d*$/;
 type TLS = Pick<ServerOptions, "cert" | "key" | "ca">;
 type AuditEvent = {
   id: string;
-  kind: "visitor_denied" | "visitor_authorized" | "gateway_refused" | "ingress_response" | "upstream_failure" | "delivery_finished" | "delivery_reset";
+  kind: "visitor_denied" | "visitor_authorized" | "gateway_refused" | "gateway_queued" | "gateway_cancelled"
+    | "ingress_response" | "upstream_failure" | "delivery_finished" | "delivery_reset";
   visitor?: string;
   status?: number;
   receipt?: string;
@@ -60,8 +66,16 @@ export function createStagingGateway(options: {
   if (!Number.isInteger(ingressPort) || ingressPort < 1 || ingressPort > 65535 || !ingressTls.ca) {
     throw new Error("Expected a loopback ingress port and an explicit ingress CA");
   }
+  const ingressAgent = new Agent({
+    ...ingressTls, minVersion: "TLSv1.3", rejectUnauthorized: true,
+    keepAlive: true, maxSockets: MAX_ACTIVE, maxFreeSockets: 4, timeout: 4_000,
+    // New connections must present the gateway leaf, including after a pooled connection retires.
+    maxCachedSessions: 0,
+  });
   let active = 0;
   let auditHealthy = true;
+  type Waiting = { visitor: string; start: () => void };
+  const waiting = new Map<Duplex, Waiting>();
   // A response that ends its connection. Node still emits requests pipelined behind it, but never gives their responses a socket.
   const closing = new WeakSet<Duplex>();
   // Releases for requests whose response may never get a socket, so they cannot rely on the response's own close event.
@@ -93,6 +107,7 @@ export function createStagingGateway(options: {
     res.writeHead(status, {
       "cache-control": NO_CACHE, "content-length": 0, connection: "close",
       ...(challenge && { "www-authenticate": 'Basic realm="LimitMark staging", charset="UTF-8"' }),
+      ...(status === 503 && { "retry-after": "1" }),
     });
     res.end();
   }
@@ -121,17 +136,49 @@ export function createStagingGateway(options: {
     const wrongType = post && (req.headersDistinct["content-type"]?.length !== 1 || req.headers["content-type"] !== FORM_CONTENT_TYPE
       || req.headers["content-encoding"] !== undefined);
     const forbidden = post && (req.headersDistinct.origin?.length !== 1 || req.headers.origin !== inquiryOrigin);
-    const refusal = invalid ? 400 : tooLarge ? 413 : forbidden ? 403 : wrongType ? 415
-      : !post && req.method !== "GET" ? 405 : active >= MAX_ACTIVE ? 503 : 0;
-    if (refusal) {
-      const logged = record({ id, kind: "gateway_refused", status: refusal });
-      return empty(res, logged ? refusal : 503);
+    const refusal = invalid ? 400 : tooLarge ? 413 : forbidden ? 403 : wrongType ? 415 : !post && req.method !== "GET" ? 405 : 0;
+    if (refusal) return refuse(refusal);
+    if (!server.listening) return refuse(503);
+    const dispatch = () => relay(req, res, id, target, post, length?.[0]);
+    if (active < MAX_ACTIVE && !waiting.has(socket)) return dispatch();
+    if (post || waiting.has(socket) || watching.get(socket)?.size || waiting.size >= MAX_WAITING
+      || [...waiting.values()].filter(entry => entry.visitor === visitor).length >= MAX_WAITING_PER_VISITOR) {
+      return refuse(503);
+    }
+    if (!record({ id, kind: "gateway_queued" })) return empty(res, 503);
+    const deadline = performance.now() + WAIT_MS;
+    const expiry = setTimeout(() => finishWaiting(false), WAIT_MS);
+    const unwatch = watch(socket, () => finishWaiting(false));
+    waiting.set(socket, { visitor, start: () => finishWaiting(true) });
+
+    function refuse(status: number) {
+      const logged = record({ id, kind: "gateway_refused", status });
+      empty(res, logged ? status : 503);
     }
 
+    function finishWaiting(admit: boolean) {
+      waiting.delete(socket);
+      clearTimeout(expiry);
+      unwatch();
+      if (res.destroyed || socket.destroyed) {
+        record({ id, kind: "gateway_cancelled" });
+      } else if (!admit || performance.now() >= deadline || !auditHealthy || !server.listening) {
+        refuse(503);
+      } else dispatch();
+    }
+  }
+
+  function relay(req: IncomingMessage, res: ServerResponse, id: string, target: string, post: boolean, length?: string) {
+    const socket = req.socket;
     active++;
     // `settled`: the ingress outcome is known. `answered`: it is being relayed. `done`: the delivery outcome is recorded.
     let settled = false, answered = false, done = false, released = false;
+    let ingressResponse: IncomingMessage | undefined;
     const left = () => res.destroyed || socket.destroyed;
+    function abortUpstream(error?: Error) {
+      // After a complete response the agent may already have given this socket to another request.
+      if (!upstream.writableFinished || !ingressResponse?.complete || !ingressResponse.readableEnded) upstream.destroy(error);
+    }
     function release() {
       if (released) return;
       released = true;
@@ -139,7 +186,8 @@ export function createStagingGateway(options: {
       clearTimeout(timer);
       unwatch();
       if (post) req.unpipe(upstream);
-      upstream.destroy();
+      abortUpstream();
+      while (active < MAX_ACTIVE && waiting.size) waiting.values().next().value!.start();
     }
     // A visitor who leaves keeps the slot until the ingress outcome is known, so its receipt is still recorded against the visitor.
     function gone() {
@@ -150,12 +198,12 @@ export function createStagingGateway(options: {
       if (settled) release();
     }
     const upstream = request({
-      ...ingressTls, hostname: LOOPBACK, port: ingressPort, path: target, method: req.method,
-      agent: false, minVersion: "TLSv1.3", rejectUnauthorized: true,
+      hostname: LOOPBACK, port: ingressPort, path: target, method: req.method, agent: ingressAgent,
       headers: { host: LOOPBACK + ":" + ingressPort, ...(post && {
-        origin: inquiryOrigin, "content-type": FORM_CONTENT_TYPE, "content-length": length![0],
+        origin: inquiryOrigin, "content-type": FORM_CONTENT_TYPE, "content-length": length,
       }) },
     }, response => {
+      ingressResponse = response;
       settled = true;
       const abandoned = left();
       const status = response.statusCode ?? 502;
@@ -197,24 +245,25 @@ export function createStagingGateway(options: {
       else empty(res, logged ? 502 : 503);
     });
     const timer = setTimeout(() => {
-      upstream.destroy(new Error("Staging ingress deadline"));
+      abortUpstream(new Error("Staging ingress deadline"));
       if (answered) res.destroy();
     }, TIMEOUT_MS);
     res.once("close", gone);
     const unwatch = watch(socket, gone);
     if (post) {
-      req.once("error", () => upstream.destroy());
+      req.once("error", abortUpstream);
       req.pipe(upstream);
     } else upstream.end();
   }
 
   const server = createServer({
     ...browserTls, minVersion: "TLSv1.2", requestCert: false, maxHeaderSize: 8192, handshakeTimeout: 3000,
-    headersTimeout: 5000, requestTimeout: 5000, keepAliveTimeout: 1000, connectionsCheckingInterval: 1000,
+    headersTimeout: 5000, requestTimeout: 5000, keepAliveTimeout: KEEP_ALIVE_MS, connectionsCheckingInterval: 1000,
   }, handle);
   server.on("checkContinue", handle);
   server.on("checkExpectation", handle);
   server.maxConnections = 48;
+  server.once("close", () => ingressAgent.destroy());
   return server;
 }
 

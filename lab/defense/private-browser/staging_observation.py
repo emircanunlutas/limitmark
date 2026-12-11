@@ -11,7 +11,7 @@ from cgroup_observation import sample_cgroup
 def observe(audit: Path, cgroups: dict[str, Path]) -> dict:
     counts = Counter({
         kind: 0 for kind in (
-            "visitor_denied", "visitor_authorized", "gateway_refused",
+            "visitor_denied", "visitor_authorized", "gateway_refused", "gateway_queued", "gateway_cancelled",
             "ingress_response", "upstream_failure", "ingress_receipt",
             "delivery_finished", "delivery_reset",
         )

@@ -32,8 +32,10 @@ async function main() {
   const ingressTls = syntheticTlsCertificate();
   const browserTls = syntheticTlsCertificate();
   const gatewayTls = syntheticTlsCertificate();
-  const password = randomBytes(32).toString("base64url");
-  const credentials = visitorCredentials(JSON.stringify({ continuity: createHash("sha256").update(password).digest("hex") }));
+  const visitors = ["desktop-a", "mobile-a", "desktop-b", "mobile-b"];
+  const passwords = new Map(visitors.map(visitor => [visitor, randomBytes(32).toString("base64url")]));
+  const credentials = visitorCredentials(JSON.stringify(Object.fromEntries([...passwords].map(([visitor, password]) =>
+    [visitor, createHash("sha256").update(password).digest("hex")]))));
   const audit: Parameters<Parameters<typeof createStagingGateway>[0]["audit"]>[0][] = [];
   const ingressPort = await unusedPort();
   const port = await unusedPort();
@@ -49,10 +51,16 @@ async function main() {
   });
 
   const requests: { url: string; type: string; rsc: boolean }[] = [];
-  const responses: { url: string; type: string; status: number; receipt?: string; contentType?: string }[] = [];
+  type CachePass = "initial" | "returning";
+  const responses: { visitor: string; pass: CachePass; url: string; type: string; status: number; receipt?: string; contentType?: string }[] = [];
   const errors: string[] = [];
   const fonts: { weight: number; sample: string; loaded: boolean }[] = [];
   const controls: { target: string; status: number; receipt: string | null }[] = [];
+  const journeys: { visitor: string; pass: CachePass; complete: boolean; error?: string }[] = [];
+  const cache = { initial: { reusedConnection: 0, freshConnection: 0, cacheResponses: 0 },
+    returning: { reusedConnection: 0, freshConnection: 0, cacheResponses: 0 } };
+  let tlsConnections = 0;
+  gateway.on("secureConnection", () => tlsConnections++);
   try {
     await ingress.listen();
     gateway.listen(port, "127.0.0.1");
@@ -66,53 +74,82 @@ async function main() {
       ],
     });
     try {
-      for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
-        const context = await browser.newContext({ viewport, httpCredentials: { username: "continuity", password, origin } });
+      const clients = await Promise.all(visitors.map(async visitor => {
+        const mobile = visitor.startsWith("mobile");
+        const viewport = mobile ? { width: 390, height: 844 } : { width: 1280, height: 800 };
+        const context = await browser.newContext({
+          viewport, isMobile: mobile, hasTouch: mobile, deviceScaleFactor: mobile ? 2 : 1,
+          httpCredentials: { username: visitor, password: passwords.get(visitor)!, origin },
+        });
         const page = await context.newPage();
+        page.setDefaultTimeout(8_000);
+        let pass: CachePass = "initial";
+        const cachedRequests = new Set<string>();
+        const cdp = await context.newCDPSession(page);
+        await cdp.send("Network.enable");
+        cdp.on("Network.requestServedFromCache", ({ requestId }) => cachedRequests.add(requestId));
+        cdp.on("Network.responseReceived", ({ requestId, response }) => {
+          if (!response.url.startsWith(origin + "/")) return;
+          if (cachedRequests.delete(requestId) || response.fromDiskCache || response.fromServiceWorker) cache[pass].cacheResponses++;
+          else if (response.connectionReused) cache[pass].reusedConnection++;
+          else cache[pass].freshConnection++;
+        });
         page.on("request", request => requests.push({
           url: request.url(), type: request.resourceType(), rsc: request.headers().rsc === "1",
         }));
         page.on("response", response => responses.push({
-          url: response.url(), type: response.request().resourceType(), status: response.status(),
+          visitor, pass, url: response.url(), type: response.request().resourceType(), status: response.status(),
           receipt: response.headers()[RECEIPT_HEADER], contentType: response.headers()["content-type"],
         }));
         page.on("requestfailed", request => errors.push(request.url() + " " + request.failure()?.errorText));
         page.on("console", message => { if (message.type() === "error") errors.push(message.location().url + " " + message.text()); });
         page.on("pageerror", error => errors.push(error.message));
-        const visit = async (href: string, click: () => Promise<unknown>) => {
-          await click();
-          await page.waitForURL(origin + href, { waitUntil: "load" });
-          await page.locator("main h1").waitFor({ state: "visible" });
-          await page.evaluate(() => document.fonts.ready.then(() => undefined));
-        };
-        await visit("/", () => page.goto(origin));
-        fonts.push(...await page.evaluate(async () => {
-          const results = [];
-          for (const weight of [400, 500, 600]) {
-            for (const sample of ["Inter", "İışŞğĞ"]) {
-              const faces = await document.fonts.load(weight + " 16px Inter", sample);
-              results.push({ weight, sample, loaded: faces.length > 0 && faces.every(face => face.status === "loaded") });
+        async function navigate(cachePass: CachePass) {
+          pass = cachePass;
+          try {
+            const visit = async (href: string, click: () => Promise<unknown>) => {
+              await click();
+              await page.waitForURL(origin + href, { waitUntil: "load" });
+              await page.locator("main h1").waitFor({ state: "visible" });
+              await page.evaluate(() => document.fonts.ready.then(() => undefined));
+              await page.waitForFunction(() => document.documentElement.style.getPropertyValue("--header-offset"));
+            };
+            await visit("/", () => page.goto(origin));
+            fonts.push(...await page.evaluate(async () => {
+              const results = [];
+              for (const weight of [400, 500, 600]) {
+                for (const sample of ["Inter", "İışŞğĞ"]) {
+                  const faces = await document.fonts.load(weight + " 16px Inter", sample);
+                  results.push({ weight, sample, loaded: faces.length > 0 && faces.every(face => face.status === "loaded") });
+                }
+              }
+              return results;
+            }));
+            const toggle = page.locator(".menu-toggle");
+            if (mobile) {
+              await toggle.click();
+              assert.equal(await toggle.getAttribute("aria-expanded"), "true");
             }
+            await visit("/#hizmetler", () => page.locator('header a[href="/#hizmetler"]').click());
+            if (mobile) await page.locator('.menu-toggle[aria-expanded="false"]').waitFor();
+            await visit("/gizlilik", () => page.locator('footer a[href="/gizlilik"]').click());
+            await visit("/test-yetkilendirmesi", () => page.locator('footer a[href="/test-yetkilendirmesi"]').click());
+            if (mobile) await toggle.click();
+            await visit("/test-talep-et", () => page.locator('header a[href="/test-talep-et"]').click());
+            await visit("/test-yetkilendirmesi", () => page.goBack());
+            await visit("/test-talep-et", () => page.goForward());
+            journeys.push({ visitor, pass, complete: true });
+          } catch (error) {
+            journeys.push({ visitor, pass, complete: false, error: String(error) });
           }
-          return results;
-        }));
-        const toggle = page.locator(".menu-toggle");
-        const mobile = viewport.width < 1024;
-        if (mobile) {
-          await page.waitForFunction(() => document.documentElement.style.getPropertyValue("--header-offset"));
-          await toggle.click();
-          assert.equal(await toggle.getAttribute("aria-expanded"), "true");
         }
-        await visit("/#hizmetler", () => page.locator('header a[href="/#hizmetler"]').click());
-        if (mobile) await page.locator('.menu-toggle[aria-expanded="false"]').waitFor();
-        await visit("/gizlilik", () => page.locator('footer a[href="/gizlilik"]').click());
-        await visit("/test-yetkilendirmesi", () => page.locator('footer a[href="/test-yetkilendirmesi"]').click());
-        if (mobile) await toggle.click();
-        await visit("/test-talep-et", () => page.locator('header a[href="/test-talep-et"]').click());
-        await visit("/test-yetkilendirmesi", () => page.goBack());
-        await visit("/test-talep-et", () => page.goForward());
-        await context.close();
+        return { context, navigate };
+      }));
+      // New browser contexts begin with empty caches. Repeat in the same contexts with normal cache policy and no interception.
+      for (const pass of ["initial", "returning"] as const) {
+        await Promise.all(clients.map(client => client.navigate(pass)));
       }
+      await Promise.all(clients.map(client => client.context.close()));
 
       const font = responses.find(response => response.type === "font" && response.url.startsWith(origin + "/"));
       const anonymous = await browser.newContext({ ignoreHTTPSErrors: true });
@@ -129,11 +166,19 @@ async function main() {
     const fin = await chain.finish(5_000);
     const ledger = [...collector.allRecords()];
     const verdict = collector.finalize();
-    writeFileSync(reportFile, JSON.stringify({ requests, responses, errors, fonts, controls, ingress: ingress.counts(), verdict }, null, 2) + "\n");
+    writeFileSync(reportFile, JSON.stringify({
+      journeys, cache, tlsConnections, requests, responses, errors, fonts, controls, audit, ingress: ingress.counts(), verdict,
+    }, null, 2) + "\n", { flag: "wx" });
 
     assert(fin.app?.drained && fin.boundary?.drained && fin.plane?.drained);
     assert.equal(fin.app.stats.counters.stateMutations, 0);
     assert.equal(verdict.anomalyTotal, 0);
+    assert.equal(journeys.filter(journey => journey.complete).length, 8, JSON.stringify(journeys));
+    for (const { visitor, pass } of journeys) {
+      const delivered = new Set(responses.filter(row => row.visitor === visitor && row.pass === pass).map(row => row.type));
+      for (const type of ["document", "script", "stylesheet", "font"]) assert(delivered.has(type), visitor + " " + pass + " " + type);
+    }
+    assert(cache.initial.reusedConnection > 0 && cache.returning.reusedConnection > 0);
     assert.deepEqual(requests.filter(request => !request.url.startsWith(origin + "/") || request.rsc || new URL(request.url).searchParams.has("_rsc")), []);
     assert.deepEqual(errors, []);
     assert(fonts.every(font => font.loaded), "Inter failed to load for supported weights and Turkish glyphs");
@@ -151,6 +196,7 @@ async function main() {
       assert.equal(record.app.at(-1)?.status, 200);
       const gate = audit.find(event => event.kind === "ingress_response" && event.receipt === response.receipt);
       assert(gate && audit.some(event => event.id === gate.id && event.kind === "delivery_finished"));
+      assert(audit.some(event => event.id === gate.id && event.kind === "visitor_authorized" && event.visitor === response.visitor));
     }
     const forwarded = audit.filter(event => event.kind === "ingress_response");
     assert(forwarded.every(event => event.status === 200), "A browser request was refused by the chain");
