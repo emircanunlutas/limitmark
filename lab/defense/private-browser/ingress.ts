@@ -82,7 +82,7 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
   const server = https.createServer({
     ServerResponse: IngressResponse, requireHostHeader: true,
     ...tls, requestCert: true, rejectUnauthorized: true, minVersion: "TLSv1.3", handshakeTimeout: 3_000,
-    maxHeaderSize: 8_192, headersTimeout: 5_000, requestTimeout: 5_000, keepAliveTimeout: 1_000,
+    maxHeaderSize: 8_192, headersTimeout: 5_000, requestTimeout: 5_000, keepAliveTimeout: 5_000,
     connectionsCheckingInterval: 1_000, shouldUpgradeCallback: () => false,
   }, handle);
   server.maxConnections = 32;
