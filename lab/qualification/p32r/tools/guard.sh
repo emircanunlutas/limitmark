@@ -11,4 +11,7 @@ finish() {
 }
 trap finish EXIT
 trap 'reason=watchdog-signal; exit' TERM INT
-reason=$(python3 "$tool_dir/sample.py" "$run" "$id")
+# A sampler failure must still leave an explicit reason; its traceback stays in the unit journal.
+if ! reason=$(python3 "$tool_dir/sample.py" "$run" "$id") || [[ -z $reason ]]; then
+    reason=watchdog-error
+fi
