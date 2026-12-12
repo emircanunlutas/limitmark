@@ -105,14 +105,17 @@ code=$(curl --noproxy '*' --cacert "$run/control/browser-ca.crt" --max-time 5 -s
 [[ $code == 401 ]]
 printf 'anonymous=%s\n' "$code" >> "$run/evidence/run.txt"
 for _ in {1..20}; do
-    code=$(python3 -c 'import json, sys; print("user = visitor-9:" + json.load(open(sys.argv[1]))["visitor-9"])' \
+    canary=$(python3 -c 'import json, sys; print("user = visitor-9:" + json.load(open(sys.argv[1]))["visitor-9"])' \
         "$run/control/visitors.json" | curl --config - --noproxy '*' --cacert "$run/control/browser-ca.crt" \
-        --max-time 5 -sS -o /dev/null -w '%{http_code}' https://127.0.0.1:18643/)
+        --max-time 5 -sS -o /dev/null -w '%{http_code} %header{x-limitmark-receipt}' https://127.0.0.1:18643/ || true)
+    code=${canary%% *}
     [[ $code == 200 ]] && break
+    printf 'canaryAttempt=%s\n' "$canary" >> "$run/evidence/run.txt"
     sleep .25
 done
 [[ $code == 200 ]]
-printf 'authorizedCanary=%s\n' "$code" >> "$run/evidence/run.txt"
+# The receipt makes the startup-canary stratum joinable with the accepted verifier.
+printf 'authorizedCanary=%s\ncanaryReceipt=%s\n' "$code" "${canary#* }" >> "$run/evidence/run.txt"
 # Host-local time limit and resource watchdog. Operator still stops gracefully before exporting.
 unit="$prefix-guard"
 # Its stop sequence may need 3 x 45 s; the default 90 s TimeoutStopSec would SIGKILL it and leave components running.
