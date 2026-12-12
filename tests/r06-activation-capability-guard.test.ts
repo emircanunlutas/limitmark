@@ -101,6 +101,9 @@ const REVIEWED_UNPROVABLE_REFERENCES: Readonly<Record<string, readonly Reference
   "tests/workers/support/gate6-capture-harness.ts": ["create-require"], "tests/workers/support/gate6-verify-harness.ts": ["create-require"],
   "tests/workers/support/i3b-cli-result-harness.ts": ["create-require"], "tests/workers/support/r06-active-rig.ts": ["create-require"],
   "tests/workers/support/r06-upgrade-rig.ts": ["create-require"],
+  // `createRequire(<checkout>/package.json)("@playwright/test")`: a standalone P3.2R lab CLI that nothing imports loads the browser
+  // driver from the accepted checkout named on its command line; the module name is a literal
+  "lab/qualification/p32r/tools/browser.mjs": ["create-require"],
   // `import(`data:text/javascript;base64,...`)` of an esbuild bundle held in memory
   "tests/i3b-authority.test.ts": ["dynamic-import"], "tests/i3b-dispatch-faults.test.ts": ["dynamic-import"], "tests/i3b-staging-dispatch-faults.test.ts": ["dynamic-import"],
   "tests/i3b-staging.test.ts": ["dynamic-import"],
