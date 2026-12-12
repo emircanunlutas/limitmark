@@ -60,6 +60,11 @@ esac
 [[ $(. /etc/os-release; printf '%s:%s' "$ID" "$VERSION_ID") == ubuntu:24.04 ]]
 [[ -z $(ss -H -ltn '( sport = :18642 or sport = :18643 )') ]]
 [[ $(docker image inspect -f '{{.Id}}' "$image") == "$image" ]]
+# Containers run as 1000:1000 and own the run's keys and audit. That identity must not be a host account or group.
+if getent passwd 1000 >/dev/null || getent group 1000 >/dev/null; then
+    echo "Host UID/GID 1000 exists; recreate it as a system account (useradd --system) before qualification" >&2
+    exit 3
+fi
 [[ $(docker run --rm --network none "$image" git show -s '--format=%H %T' HEAD) == "$commit $tree" ]]
 mkdir -m 700 -- "$run"
 trap 'stop || true' EXIT

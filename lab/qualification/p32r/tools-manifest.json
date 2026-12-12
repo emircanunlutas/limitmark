@@ -64,8 +64,8 @@
     "sha256": "e2e9aa865d1d4f7d9424879697843c3916dbabd65b087b1640b107ec00413907"
   },
   "stack.sh": {
-    "bytes": 6547,
-    "sha256": "77f106e8836ed1b0c005b6419761f2a3b09c92feccb1b314c791ad84b4caa14b"
+    "bytes": 6860,
+    "sha256": "ed7554fb13b798d2bc5567b1554ff4f9423dc2bb0f90c42ef7b0ec813c3c30c9"
   },
   "tls.sh": {
     "bytes": 2394,
