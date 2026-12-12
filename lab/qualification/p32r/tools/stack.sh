@@ -72,7 +72,7 @@ bash "$tool_dir/inventory.sh" "$mount_path" > "$run/evidence/inventory.txt"
 printf '%s\n' "run=$id" "commit=$commit" "tree=$tree" "image=$image" "cpus=$cpus" "gatewayAudit=$audit_mode" > "$run/evidence/run.txt"
 python3 "$tool_dir/topology.py" "$cpus" > "$run/evidence/cpuset.json"
 bash "$tool_dir/tls.sh" "$run"
-runtime=(--pull never --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,size=512m --user 1000:1000 --cpuset-cpus "$cpus" --pids-limit 256 --label "limitmark.p32r=$id" --log-opt max-size=10m --log-opt max-file=2)
+runtime=(--pull never --stop-timeout 45 --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,size=512m --user 1000:1000 --cpuset-cpus "$cpus" --pids-limit 256 --label "limitmark.p32r=$id" --log-opt max-size=10m --log-opt max-file=2)
 docker run -d --name "$prefix-app" "${runtime[@]}" --memory 6g --memory-swap 6g --network none \
     -v "$run/slot:/slot" "$image" python3 lab/defense/private-browser/app-slot.py serve /slot >/dev/null
 for _ in {1..50}; do [[ -S $run/slot/app-slot.sock ]] && break; sleep .2; done
@@ -110,7 +110,10 @@ done
 printf 'authorizedCanary=%s\n' "$code" >> "$run/evidence/run.txt"
 # Host-local time limit and resource watchdog. Operator still stops gracefully before exporting.
 unit="$prefix-guard"
+# Its stop sequence may need 3 x 45 s; the default 90 s TimeoutStopSec would SIGKILL it and leave components running.
+# After=docker.service makes shutdown stop the guard, and so the stack, before the Docker daemon.
 systemd-run --quiet --unit "$unit" --property=RuntimeMaxSec=7500 --property=Type=exec \
+    --property=TimeoutStopSec=300 --property=After=docker.service \
     /bin/bash "$tool_dir/guard.sh" "$mount_path" "$id"
 trap - EXIT
 printf '%s\n' "$run"
