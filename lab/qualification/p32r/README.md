@@ -7,7 +7,7 @@ These tools run a private, closed-intake capacity qualification of the accepted 
 | [`handover/codex/p32r-bare-metal/METHOD.md`](../../../handover/codex/p32r-bare-metal/METHOD.md) | Experimental protocol, estimands and stop conditions |
 | [`handover/codex/p32r-bare-metal/RUNBOOK.md`](../../../handover/codex/p32r-bare-metal/RUNBOOK.md) | Rehearsal, commissioning, run and close-out commands |
 | [`handover/claude/p32r-bare-metal/ACCEPTANCE.md`](../../../handover/claude/p32r-bare-metal/ACCEPTANCE.md) | Independent acceptance, corrections and runbook amendments |
-| [`handover/claude/p32r-bare-metal/PREFLIGHT.md`](../../../handover/claude/p32r-bare-metal/PREFLIGHT.md) | Generator preflight, with limits by workload mode |
+| [`handover/claude/p32r-bare-metal/PREFLIGHT.md`](../../../handover/claude/p32r-bare-metal/PREFLIGHT.md) | Generator preflight: limits by workload mode, transport mechanism, proposed validity rule |
 
 ## History
 
