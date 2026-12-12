@@ -122,7 +122,7 @@ async function start(init: AppInit & { inquiry?: InquiryLabConfig | StagingInqui
     if (inquiry && facts.method === "POST" && facts.url === MUTATION_TARGET) {
       counters.executed++;
       emit({ ...identity, kind: "APP_EXECUTED" });
-      const result = await inquiry.submit(facts, (inquiryId) => {
+      const result = await inquiry.submit(facts, identity.baTag, (inquiryId) => {
         counters.stateMutations++;
         emit({ ...identity, kind: "APP_MUTATED", ...(inquiryId && { inquiryId }) });
       });

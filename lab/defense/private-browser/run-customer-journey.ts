@@ -39,7 +39,7 @@ async function main() {
     process.on("SIGTERM", onSignal);
     const timer = setTimeout(() => stop("window-ended"), WINDOW_MS);
     const watch = setInterval(() => { if (profile.chain.exited) stop("service-exited"); }, WATCH_INTERVAL_MS);
-    console.log("Protected customer journey listening on " + profile.origin);
+    console.log("Protected customer journey listening on " + profile.origin + " (run " + profile.runId + ")");
     let reason: string;
     let result: Awaited<ReturnType<typeof profile.close>>;
     try {

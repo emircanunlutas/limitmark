@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type { TestRequest } from "./request-schema";
 import { inquiries, inquiryEvents, notificationOutbox } from "./db/schema";
@@ -19,11 +19,14 @@ export interface InquiryRepository {
   create(input: CreateInquiryInput): Promise<CreateInquiryResult>;
 }
 
+export type ProtectedInquiryAttribution = Readonly<{ runId: string; boundaryTag: string }>;
+
 export class PostgresInquiryRepository implements InquiryRepository {
   constructor(private readonly database: PostgresJsDatabase<typeof schema>) {}
 
-  async create(input: CreateInquiryInput): Promise<CreateInquiryResult> {
+  async create(input: CreateInquiryInput, attribution?: ProtectedInquiryAttribution): Promise<CreateInquiryResult> {
     return this.database.transaction(async (transaction) => {
+      if (attribution) await transaction.execute(sql`SET LOCAL synchronous_commit = on`);
       const inserted = await transaction.insert(inquiries).values({
         ...input.request,
         submissionToken: input.submissionToken,
@@ -36,6 +39,7 @@ export class PostgresInquiryRepository implements InquiryRepository {
           inquiryId: newInquiry.id,
           eventType: "inquiry_received",
           actorType: "system",
+          ...(attribution && { metadata: { protectedInquiryV1: { runId: attribution.runId, boundaryTag: attribution.boundaryTag } } }),
         });
         await transaction.insert(notificationOutbox).values({
           inquiryId: newInquiry.id,

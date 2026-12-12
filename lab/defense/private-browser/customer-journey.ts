@@ -60,7 +60,7 @@ export async function startCustomerJourney(options: {
         journal = await collector.closeJournal();
       }
     }
-    // The app has stopped. Every inquiry it committed must carry APP_MUTATED evidence, and only those.
+    // Preserve the transport closeout check even when the database can recover mutation attribution.
     if (baseline) {
       const mutated = [...collector.allRecords()].flatMap(record => record.app.filter(event => event.kind === "APP_MUTATED")).map(event => event.inquiryId);
       inquiries = reconcileInquiries(baseline, await readQuiescentInquiryIds(options.runtimeUrl), mutated);
@@ -75,7 +75,7 @@ export async function startCustomerJourney(options: {
     baseline = await readQuiescentInquiryIds(options.runtimeUrl);
     if (!baseline) throw new Error("The disposable inquiry database is unreadable or has another writer session");
     chain = await startDefenseChain(collector, assets, undefined, "finite", {
-      planeKey, app: { runtimeUrl: options.runtimeUrl, proof: options.proof, browserOrigin: origin },
+      planeKey, app: { runtimeUrl: options.runtimeUrl, proof: options.proof, browserOrigin: origin, runId },
     });
     const ledger = runLedger(collector, runId);
     ingress = createPrivateBrowserIngress({
