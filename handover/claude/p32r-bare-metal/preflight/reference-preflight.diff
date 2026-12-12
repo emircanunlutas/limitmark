@@ -1,0 +1,15 @@
+--- tools/reference.mjs
++++ preflight/reference-preflight.mjs
+@@ -1,4 +1,4 @@
+-// Bounded loopback baseline for TLS/tunnel/generator headroom. Run while the gateway is stopped.
++// PREFLIGHT-ONLY COPY of reference.mjs: listen port from REF_PORT (default 18643) so a local SSH forward can own 18643.
+ import { createServer } from "node:https";
+ import { timingSafeEqual } from "node:crypto";
+ import { readFileSync } from "node:fs";
+@@ -43,5 +43,5 @@
+ function stop() { clearTimeout(timer); finish(); }
+ process.once("SIGTERM", stop);
+ process.once("SIGINT", stop);
+-server.listen(18643, "127.0.0.1", () => console.log(JSON.stringify({
++server.listen(Number(process.env.REF_PORT || 18643), "127.0.0.1", () => console.log(JSON.stringify({
+   ready: true, node: process.version, bytesPerResponse: block })));
