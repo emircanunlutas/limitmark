@@ -7,13 +7,14 @@ import * as schema from "../../src/lib/db/schema";
 import { persistPublicInquiry } from "../../src/lib/persist-public-inquiry";
 import { parseStrictUrlEncodedForm } from "../../src/lib/public-inquiry-body";
 import { getFieldErrors, getRequestValues, readRequestFormData, requestSchema } from "../../src/lib/request-schema";
+import { isInquiryUuid as isUuid } from "../../src/lib/admin-inquiry-mutation-input";
 import { readSubmissionToken } from "../../src/lib/submission-token";
 import { turnstileResponseField } from "../../src/lib/turnstile";
 import { connectionOptions, parseTestDatabaseUrl, verifyDisposableDatabase } from "../../tests/support/test-database-guard";
 
 export type InquiryLabConfig = { runtimeUrl: string; key: string; poolSize?: 2 };
 
-export type StagingInquiryConfig = { runtimeUrl: string; proof: string; browserOrigin: string };
+export type StagingInquiryConfig = { runtimeUrl: string; proof: string; browserOrigin: string; runId: string };
 
 // The driver authorizes one synthetic form payload. The browser receives only the expiring MAC.
 // Repeat delivery of the identical payload is intentional: the repository owns idempotency.
@@ -30,6 +31,7 @@ export async function openInquiryLab(config: InquiryLabConfig | StagingInquiryCo
     if (origin.hostname !== "127.0.0.1" || origin.protocol !== "https:" || !origin.port || origin.origin !== config.browserOrigin) {
       throw new Error("Expected a fixed loopback HTTPS browser origin");
     }
+    if (!isUuid(config.runId)) throw new Error("Invalid protected inquiry run ID");
     await verifyDisposableDatabase(config.runtimeUrl, config.proof);
   } else if (!/^[a-f0-9]{64}$/.test(config.key)) {
     throw new Error("Invalid lab configuration");
@@ -39,9 +41,10 @@ export async function openInquiryLab(config: InquiryLabConfig | StagingInquiryCo
   const refused = { status: 403, body: { kind: "state", state: { errors: {}, message: "Talep gönderilemedi." } } };
   return {
     close: () => client.end({ timeout: 2 }),
-    async submit(facts: RequestFacts, created: (inquiryId?: string) => void) {
+    async submit(facts: RequestFacts, boundaryTag: string, created: (inquiryId?: string) => void) {
       if (!facts.body || !facts.origin || facts.contentType !== "application/x-www-form-urlencoded") return refused;
       const staging = "browserOrigin" in config;
+      if (staging && !/^[A-Za-z0-9_-]{16}$/.test(boundaryTag)) return refused;
       if (staging ? facts.origin !== config.browserOrigin : facts.origin !== "http://" + facts.host
         || !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(facts.origin)) return refused;
 
@@ -62,7 +65,8 @@ export async function openInquiryLab(config: InquiryLabConfig | StagingInquiryCo
       const values = getRequestValues(raw);
       if (!parsed.success) return { status: 400, body: { kind: "state", state: { errors: getFieldErrors(parsed.error), ...(!staging && { values }) } } };
       const body = await persistPublicInquiry({ async create(input) {
-        const result = await repository.create(input);
+        // This tag comes from the verified hop identity. It links surviving evidence without storing a proof or form data.
+        const result = await repository.create(input, staging ? { runId: config.runId, boundaryTag } : undefined);
         if (result.status === "created") created(staging ? result.inquiryId : undefined);
         return result;
       } }, parsed.data, token, staging ? undefined : values);

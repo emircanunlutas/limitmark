@@ -6,8 +6,8 @@ import { connectionOptions, parseTestDatabaseUrl } from "../../../tests/support/
  * Joins the inquiries a finite run persisted to the APP_MUTATED evidence it recorded.
  *
  * The app emits APP_MUTATED only after PostgreSQL acknowledges the COMMIT. A lost acknowledgement or an app crash
- * between COMMIT and the event leaves a durable inquiry without evidence: the customer's identical retry then
- * confirms it idempotently and nothing else records it. Only a comparison with the database finds that row.
+ * between COMMIT and the event can leave a durable inquiry without an observed APP_MUTATED. The transactional
+ * audit event can recover attribution independently. It cannot establish that the journal recorded the event.
  */
 export type InquiryReconciliation = {
   status: "reconciled" | "mismatch" | "unavailable";

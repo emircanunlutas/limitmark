@@ -1,25 +1,33 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { createHash, randomBytes, X509Certificate } from "node:crypto";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash, randomBytes, randomUUID, X509Certificate } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { request as tlsRequest } from "node:https";
 import { createServer } from "node:net";
+import { createInterface } from "node:readline";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, request as playwrightRequest, type Page } from "@playwright/test";
+import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { assertEvidenceSafe } from "../lab/evidence/redact";
 import { startCustomerJourney } from "../lab/defense/private-browser/customer-journey";
 import { RECEIPT_HEADER } from "../lab/defense/private-browser/ingress";
 import { visitorCredentials } from "../lab/defense/private-browser/staging-gateway";
 import { adminUrl, labDbDown, labDbUp, operatorUrl, runtimeUrl, type PgLabState } from "../lab/postgres/lab-db";
+import { readInquiryAttribution, reconcileInquiryAttribution } from "../lab/defense/private-browser/inquiry-recovery";
+import { readQuiescentInquiryIds } from "../lab/defense/private-browser/inquiry-reconciliation";
 import { openInquiryOperator } from "../lab/defense/private-browser/inquiry-operator";
 import { syntheticTlsCertificate } from "./workers/support/synthetic-tls";
-import { startLostCommitAcknowledgement } from "./support/lost-commit-acknowledgement";
+import { startInquiryCommitGate } from "./support/lost-commit-acknowledgement";
 import { connectionOptions, parseTestDatabaseUrl, verifyDisposableDatabase } from "./support/test-database-guard";
 import { MUTATION_TARGET } from "../defense/core/lanes";
 import { FORM_CONTENT_TYPE } from "../defense/core/semantic-request";
+import { submissionTokenField } from "../src/lib/submission-token";
+import * as schema from "../src/lib/db/schema";
+import { PostgresInquiryRepository } from "../src/lib/inquiry-repository";
+import { requestSchema } from "../src/lib/request-schema";
 
 async function unusedPort() {
   const socket = createServer().listen(0, "127.0.0.1");
@@ -62,7 +70,7 @@ async function fillInquiry(page: Page) {
  * inquiry, so the run must report it as unattributed and must not count as complete.
  */
 async function lostAcknowledgement(state: PgLabState, output: string, admin: postgres.Sql, existing: string) {
-  const relay = await startLostCommitAcknowledgement(state.port);
+  const relay = await startInquiryCommitGate(state.port, "drop-acknowledgement");
   const directory = join(output, "lost-acknowledgement");
   mkdirSync(directory, { mode: 0o700 });
   try {
@@ -115,13 +123,262 @@ async function lostAcknowledgement(state: PgLabState, output: string, admin: pos
       status: "mismatch", baseline: 1, created: 1, evidenced: 0, unattributed: ["inquiry." + created[0].id],
       unpersisted: [], repeated: [], unidentified: 0, removed: 0,
     });
-    // The lost acknowledgement does not split the inquiry's transaction.
-    for (const table of ["inquiries", "inquiry_events", "notification_outbox"]) {
-      assert.equal((await admin`SELECT count(*)::int AS total FROM ${admin(table)}`)[0].total, 2, table);
-    }
-    return { statuses, complete: result.complete, mutations: result.mutations, anomalyTotal: result.verdict.anomalyTotal, inquiries: result.inquiries };
+    const commits = await readInquiryAttribution(operatorUrl(state), state.proofToken, profile.runId);
+    assert.equal(commits.length, 1);
+    assert.equal(commits[0].inquiryRef, "inquiry." + created[0].id);
+    const reconciliation = reconcileInquiryAttribution(commits, profile.runId, readFileSync(join(directory, "journal.jsonl")));
+    assert.deepEqual(reconciliation.commits[0].observedMutationRows, []);
+    assert.deepEqual(reconciliation.unmatchedMutationRows, []);
+    await assertOneTransaction(admin, commits[0]);
+    return { statuses, complete: result.complete, mutations: result.mutations, anomalyTotal: result.verdict.anomalyTotal, inquiries: result.inquiries, reconciliation };
   } finally {
     await relay.close();
+  }
+}
+
+async function assertOneTransaction(admin: postgres.Sql, commit: { inquiryRef: string; auditEventRef: string }) {
+  const [row] = await admin`
+    SELECT i.xmin::text AS inquiry_xid, e.xmin::text AS event_xid, n.xmin::text AS outbox_xid, n.status
+    FROM inquiries i JOIN inquiry_events e ON e.inquiry_id = i.id
+    JOIN notification_outbox n ON n.inquiry_id = i.id
+    WHERE i.id = ${commit.inquiryRef.slice("inquiry.".length)}::uuid AND e.id = ${commit.auditEventRef.slice("inquiry-event.".length)}::uuid`;
+  assert(row);
+  assert.equal(row.inquiry_xid, row.event_xid);
+  assert.equal(row.inquiry_xid, row.outbox_xid);
+  assert.equal(row.status, "pending");
+}
+
+/**
+ * Pins the durability and listing rules of recovery against the database left by the journey.
+ *
+ * Attributed commits must flush their WAL before the app is acknowledged, even when the writer role defaults to
+ * asynchronous commit. A recording trigger captures the effective setting inside each inquiry transaction. An
+ * unattributed write keeps the role default and has the pre-P4.1 event shape. The full listing must skip it and an
+ * attribution-shaped event from another actor, and a repeated attribution must fail closed.
+ */
+async function assertRecoveryBoundaries(state: PgLabState, admin: postgres.Sql) {
+  const listed = await readInquiryAttribution(operatorUrl(state), state.proofToken);
+  await admin.unsafe("CREATE TABLE p41_commit_mode (event_id uuid PRIMARY KEY, setting text NOT NULL)");
+  await admin.unsafe(`CREATE FUNCTION p41_record_commit_mode() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+    BEGIN INSERT INTO p41_commit_mode VALUES (NEW.id, current_setting('synchronous_commit')); RETURN NEW; END $$`);
+  await admin.unsafe("CREATE TRIGGER p41_record_commit_mode AFTER INSERT ON inquiry_events FOR EACH ROW EXECUTE FUNCTION p41_record_commit_mode()");
+  await admin.unsafe("ALTER ROLE lab_runtime SET synchronous_commit = off");
+  const writer = postgres(connectionOptions(parseTestDatabaseUrl(runtimeUrl(state)), { max: 1 }));
+  const runId = randomUUID();
+  let plain: string;
+  let attributed: string;
+  try {
+    const repository = new PostgresInquiryRepository(drizzle(writer, { schema }));
+    const request = requestSchema.parse(fields);
+    const create = async (attribution?: { runId: string; boundaryTag: string }) => {
+      const result = await repository.create({
+        request, submissionToken: randomBytes(32).toString("base64url"), payloadFingerprint: randomBytes(32).toString("hex"),
+      }, attribution);
+      assert.equal(result.status, "created");
+      return (result as { inquiryId: string }).inquiryId;
+    };
+    plain = await create();
+    attributed = await create({ runId, boundaryTag: "P41-synchronous_" });
+    const modes = await admin`SELECT e.inquiry_id::text AS id, m.setting FROM p41_commit_mode m JOIN inquiry_events e ON e.id = m.event_id`;
+    assert.deepEqual(Object.fromEntries(modes.map(row => [row.id, row.setting])), { [plain]: "off", [attributed]: "on" });
+  } finally {
+    await writer.end({ timeout: 2 });
+    await admin.unsafe("ALTER ROLE lab_runtime RESET synchronous_commit");
+    await admin.unsafe("DROP TRIGGER p41_record_commit_mode ON inquiry_events");
+    await admin.unsafe("DROP FUNCTION p41_record_commit_mode()");
+    await admin.unsafe("DROP TABLE p41_commit_mode");
+  }
+
+  await admin`INSERT INTO inquiry_events (inquiry_id, event_type, actor_type, actor_identifier, metadata)
+    VALUES (${plain}::uuid, 'inquiry_received', 'admin', 'operator@example.invalid', ${admin.json({ protectedInquiryV1: { runId, boundaryTag: "AAAAAAAAAAAAAAAA" } })})`;
+  const all = JSON.parse(execFileSync(process.execPath, [
+    "--import", "tsx", "--conditions=react-server", "lab/defense/private-browser/inquiry-recovery.ts",
+  ], { encoding: "utf8", env: { ...process.env, LIMITMARK_INQUIRY_OPERATOR_URL: operatorUrl(state), TEST_DATABASE_PROOF: state.proofToken } }));
+  const scoped = await readInquiryAttribution(operatorUrl(state), state.proofToken, runId);
+  assert.equal(scoped.length, 1);
+  const [created] = scoped;
+  assert.equal(created.inquiryRef, "inquiry." + attributed);
+  assert.deepEqual(
+    all.commits.map((row: { auditEventRef: string }) => row.auditEventRef).sort(),
+    [...listed, created].map(row => row.auditEventRef).sort(),
+  );
+
+  await admin`INSERT INTO inquiry_events (inquiry_id, event_type, actor_type, metadata)
+    VALUES (${attributed}::uuid, 'inquiry_received', 'system', ${admin.json({ protectedInquiryV1: { runId, boundaryTag: "BBBBBBBBBBBBBBBB" } })})`;
+  // inquiry_events is append-only, so the repeated row stays. Later full listings of this disposable lab fail closed,
+  // while each journey run above remains recoverable by its run ID.
+  await assert.rejects(readInquiryAttribution(operatorUrl(state), state.proofToken, runId), /Invalid or repeated/);
+  for (const commit of listed) {
+    assert.deepEqual(await readInquiryAttribution(operatorUrl(state), state.proofToken, commit.runId), listed.filter(row => row.runId === commit.runId));
+  }
+}
+
+async function terminateAtCommitBoundary(
+  state: PgLabState, output: string, admin: postgres.Sql, phase: "before-commit" | "after-commit" | "launcher",
+) {
+  const beforeCommit = phase === "before-commit";
+  const relay = await startInquiryCommitGate(state.port, beforeCommit ? "hold-before-commit" : "hold-after-commit");
+  const writer = runtimeUrl(state);
+  const throughRelay = writer.replace(`@127.0.0.1:${state.port}/`, `@127.0.0.1:${relay.port}/`);
+  const directory = join(output, phase);
+  const browserTls = syntheticTlsCertificate();
+  const gatewayTls = syntheticTlsCertificate();
+  const ingressTls = syntheticTlsCertificate();
+  const password = randomBytes(32).toString("base64url");
+  const visitors = JSON.stringify({ customer: createHash("sha256").update(password).digest("hex") });
+  const browserPort = await unusedPort();
+  const ingressPort = await unusedPort();
+  const origin = "https://127.0.0.1:" + browserPort;
+  let runId: string;
+  let kill: (() => Promise<unknown>) | undefined;
+  let stop: (() => Promise<unknown>) | undefined;
+  let tls: string | undefined;
+  const tlsFiles: string[] = [];
+  let expected: Awaited<ReturnType<typeof readInquiryAttribution>>;
+  const body = new URLSearchParams({ ...fields, [submissionTokenField]: randomBytes(32).toString("base64url") });
+  const baseline = await readQuiescentInquiryIds(writer);
+  assert(baseline);
+
+  try {
+    if (phase === "launcher") {
+      tls = mkdtempSync(join(tmpdir(), "limitmark-p41-launcher-"));
+      for (const [name, value] of Object.entries({
+        "browser.crt": browserTls.cert, "browser.key": browserTls.key,
+        "gateway.crt": gatewayTls.cert, "gateway.key": gatewayTls.key,
+        "server.crt": ingressTls.cert, "server.key": ingressTls.key,
+        "ingress-ca.crt": ingressTls.cert, "client-ca.crt": gatewayTls.cert, "visitors.json": visitors,
+      })) {
+        const file = join(tls, name);
+        writeFileSync(file, value, { mode: 0o600, flag: "wx" });
+        tlsFiles.push(file);
+      }
+      const child = spawn(process.execPath, [
+        "--import", "tsx", "lab/defense/private-browser/run-customer-journey.ts",
+        String(browserPort), String(ingressPort), tls, join(tls, "visitors.json"), directory,
+      ], {
+        env: { ...process.env, LIMITMARK_INQUIRY_RUNTIME_URL: throughRelay, TEST_DATABASE_PROOF: state.proofToken },
+        stdio: ["ignore", "pipe", "inherit"],
+      });
+      const exited = once(child, "exit");
+      kill = async () => {
+        assert(child.kill("SIGKILL"), "Launcher must still be alive at the fault");
+        const [status] = await exited;
+        assert.notEqual(status, 0);
+      };
+      stop = async () => {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        await exited;
+      };
+      const lines = createInterface({ input: child.stdout });
+      try {
+        const [line] = await once(lines, "line", { signal: AbortSignal.timeout(30_000) });
+        const ready = / \(run ([a-f0-9-]{36})\)$/.exec(line);
+        assert(ready, "Expected the protected launcher readiness line");
+        runId = ready[1];
+      } finally {
+        lines.close();
+      }
+    } else {
+      mkdirSync(directory, { mode: 0o700 });
+      const profile = await startCustomerJourney({
+        browserPort, ingressPort, browserTls, gatewayTls: { ...gatewayTls, ca: ingressTls.cert },
+        ingressTls: { ...ingressTls, ca: gatewayTls.cert }, credentials: visitorCredentials(visitors),
+        audit: () => undefined, proof: state.proofToken, evidenceDirectory: directory, runtimeUrl: throughRelay,
+      });
+      runId = profile.runId;
+      stop = () => profile.close();
+      kill = async () => {
+        assert(profile.chain.app.pid);
+        process.kill(profile.chain.app.pid, "SIGKILL");
+        const result = await profile.close();
+        assert.equal(result.complete, false);
+        assert.deepEqual(result.inquiries?.unattributed, beforeCommit ? [] : expected.map(row => row.inquiryRef));
+      };
+    }
+
+    const context = await playwrightRequest.newContext({ ignoreHTTPSErrors: true, httpCredentials: {
+      username: "customer", password, origin, send: "always",
+    } });
+    try {
+      const post = context.post(origin + MUTATION_TARGET, {
+        headers: { origin, "content-type": FORM_CONTENT_TYPE }, data: body.toString(),
+      }).then(response => response.status(), () => null);
+      await Promise.race([relay.boundary, post.then(() => { throw new Error("POST ended before injected COMMIT boundary"); })]);
+      expected = await readInquiryAttribution(operatorUrl(state), state.proofToken, runId);
+      assert.equal(expected.length, beforeCommit ? 0 : 1);
+      await kill();
+      assert.notEqual(await post, 200);
+    } finally {
+      await context.dispose();
+    }
+
+    const final = await readQuiescentInquiryIds(writer);
+    assert(final, "Writer sessions must exit after process termination");
+    assert.deepEqual([...final].filter(id => !baseline.has(id)), expected.map(row => row.inquiryRef.slice("inquiry.".length)));
+    if (phase === "launcher") assert.equal(existsSync(join(directory, "journey.json")), false);
+    const journalPath = join(directory, "journal.jsonl");
+    const journal = readFileSync(journalPath);
+    const recover = (...args: string[]) => execFileSync(process.execPath, [
+      "--import", "tsx", "--conditions=react-server", "lab/defense/private-browser/inquiry-recovery.ts", runId, ...args,
+    ], { encoding: "utf8", env: { ...process.env, LIMITMARK_INQUIRY_OPERATOR_URL: operatorUrl(state), TEST_DATABASE_PROOF: state.proofToken } });
+    const first = recover(journalPath);
+    assert.equal(recover(journalPath), first, "Recovery is repeatable in fresh processes");
+    assert.deepEqual(readFileSync(journalPath), journal, "Recovery leaves the journal bytes intact");
+    assert.deepEqual(JSON.parse(recover()).commits, expected);
+    const recovered = JSON.parse(first);
+    assert.deepEqual(recovered.journal.commits, expected.map(row => ({ ...row, observedMutationRows: [] })));
+    assert.deepEqual(recovered.journal.unmatchedMutationRows, []);
+    for (const commit of expected) await assertOneTransaction(admin, commit);
+    if (phase === "launcher") {
+      const restartedDirectory = join(output, "after-launcher-restart");
+      mkdirSync(restartedDirectory, { mode: 0o700 });
+      const restarted = await startCustomerJourney({
+        browserPort: await unusedPort(), ingressPort: await unusedPort(), browserTls,
+        gatewayTls: { ...gatewayTls, ca: ingressTls.cert }, ingressTls: { ...ingressTls, ca: gatewayTls.cert },
+        credentials: visitorCredentials(visitors), audit: () => undefined,
+        runtimeUrl: writer, proof: state.proofToken, evidenceDirectory: restartedDirectory,
+      });
+      const resumed = await playwrightRequest.newContext({ ignoreHTTPSErrors: true, httpCredentials: {
+        username: "customer", password, origin: restarted.origin, send: "always",
+      } });
+      const submit = () => resumed.post(restarted.origin + MUTATION_TARGET, {
+        headers: { origin: restarted.origin, "content-type": FORM_CONTENT_TYPE }, data: body.toString(),
+      });
+      try {
+        const retry = await submit();
+        assert.equal(retry.status(), 200);
+        assert.equal((await retry.json()).kind, "persisted");
+
+        // Fail the final insert so both the earlier inquiry insert and its audit row must roll back.
+        body.set(submissionTokenField, randomBytes(32).toString("base64url"));
+        await admin`ALTER TABLE notification_outbox ADD CONSTRAINT p41_test_rollback CHECK (false) NOT VALID`;
+        try {
+          const failed = await submit();
+          assert.equal(failed.status(), 503);
+          assert.equal((await failed.json()).kind, "unconfirmed");
+        } finally {
+          await admin`ALTER TABLE notification_outbox DROP CONSTRAINT p41_test_rollback`;
+        }
+      } finally {
+        await resumed.dispose();
+        await restarted.close();
+      }
+      const restartResult = await restarted.close();
+      assert.equal(restartResult.complete, true);
+      assert.equal(restartResult.mutations, 0);
+      assert.equal(restartResult.inquiries?.created, 0);
+      assert.deepEqual(await readInquiryAttribution(operatorUrl(state), state.proofToken, restarted.runId), []);
+      assert.deepEqual(JSON.parse(recover()).commits, expected, "Retry after restart preserves the original run attribution");
+      recovered.restart = { retryStatus: 200, rollbackStatus: 503, mutations: 0 };
+    }
+    return { phase, recovered };
+  } finally {
+    try {
+      try { await relay.close(); } finally { await stop?.(); }
+    } finally {
+      for (const file of tlsFiles) unlinkSync(file);
+      if (tls) rmdirSync(tls);
+    }
   }
 }
 
@@ -129,6 +386,7 @@ async function run(state: PgLabState, output: string) {
   await verifyDisposableDatabase(adminUrl(state), state.proofToken);
   const admin = postgres(connectionOptions(parseTestDatabaseUrl(adminUrl(state))));
   try {
+    await assert.rejects(readInquiryAttribution(runtimeUrl(state), state.proofToken), /separate inquiry operator role/);
     const [initial] = await admin`SELECT count(*)::int AS total FROM inquiries`;
     assert.equal(initial.total, 0, "The journey requires a fresh database");
     const browserTls = syntheticTlsCertificate();
@@ -326,12 +584,27 @@ async function run(state: PgLabState, output: string) {
     const [outbox] = await admin`SELECT inquiry_id, status FROM notification_outbox`;
     assert.equal(outbox.inquiry_id, inquiryId);
     assert.equal(outbox.status, "pending");
+    const commits = await readInquiryAttribution(operatorUrl(state), state.proofToken, profile.runId);
+    assert.equal(commits.length, 1);
+    assert.equal(commits[0].inquiryRef, "inquiry." + inquiryId);
+    const reconciliation = reconcileInquiryAttribution(commits, profile.runId, journal);
+    assert.deepEqual(reconciliation.unmatchedMutationRows, []);
+    assert.deepEqual(reconciliation.commits[0].observedMutationRows, [observations.find(row => row.label === "customer-submit")?.receipt?.split(".")[1]]);
+    await assertOneTransaction(admin, commits[0]);
     const lost = await lostAcknowledgement(state, output, admin, inquiryId);
+    const crashes = [];
+    for (const phase of ["before-commit", "after-commit", "launcher"] as const) {
+      crashes.push(await terminateAtCommitBoundary(state, output, admin, phase));
+    }
+    for (const table of ["inquiries", "inquiry_events", "notification_outbox"]) {
+      assert.equal((await admin`SELECT count(*)::int AS total FROM ${admin(table)}`)[0].total, 4, table);
+    }
+    await assertRecoveryBoundaries(state, admin);
     const report = {
       runId: profile.runId, inquiryRef: "inquiry." + inquiryId,
       complete: result.complete, drained: result.drained, mutations: result.mutations, requests: result.requests,
       ingress: result.ingress, anomalyTotal: result.verdict.anomalyTotal, journal: result.journal, inquiries: result.inquiries,
-      lostAcknowledgement: lost,
+      lostAcknowledgement: lost, reconciliation, crashes,
       observations: observations.map(({ receipt, ...row }) => ({ ...row, receipt: receipt ?? null })),
       audit: audit.map(({ id, receipt, ...event }) => ({ ...event, gateRef: "gate." + id, receipt: receipt ?? null })),
       operatorVerified: true, outboxStatus: outbox.status, serverVersion: state.serverVersion.split(" ")[0],
@@ -339,7 +612,7 @@ async function run(state: PgLabState, output: string) {
     assertEvidenceSafe(report);
     writeFileSync(join(output, "journey.json"), JSON.stringify(report, null, 2) + "\n", { flag: "wx", mode: 0o600 });
     console.log("Verified " + matched.size + " receipts and one persisted inquiry with operator lookup."
-      + " A lost COMMIT acknowledgement was reported as an unattributed inquiry.");
+      + " Recovered transaction attribution after a lost acknowledgement and process termination.");
   } finally {
     await admin.end({ timeout: 2 });
   }

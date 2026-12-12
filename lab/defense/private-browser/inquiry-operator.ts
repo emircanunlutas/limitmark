@@ -8,11 +8,15 @@ import * as schema from "../../../src/lib/db/schema";
 import { PostgresAdminInquiryReadRepository } from "../../../src/lib/admin-inquiry-repository";
 import { connectionOptions, parseTestDatabaseUrl, verifyDisposableDatabase } from "../../../tests/support/test-database-guard";
 
-export async function openInquiryOperator(url: string, proof: string | undefined) {
+export async function openInquiryOperatorDatabase(url: string, proof: string | undefined) {
   const parsed = parseTestDatabaseUrl(url);
   if (parsed.user !== "lab_inquiry_operator") throw new Error("Expected the separate inquiry operator role");
   await verifyDisposableDatabase(url, proof);
-  const client = postgres(connectionOptions(parsed));
+  return postgres(connectionOptions(parsed));
+}
+
+export async function openInquiryOperator(url: string, proof: string | undefined) {
+  const client = await openInquiryOperatorDatabase(url, proof);
   return {
     repository: new PostgresAdminInquiryReadRepository(drizzle(client, { schema })),
     close: () => client.end({ timeout: 2 }),

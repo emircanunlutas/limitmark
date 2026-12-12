@@ -72,6 +72,7 @@
     "test:e2e": "playwright test",
     "test:private-customer-journey": "tsx --conditions=react-server tests/private-customer-journey.integration.ts",
     "lab:customer-journey": "tsx lab/defense/private-browser/run-customer-journey.ts",
+    "lab:inquiry-recover": "tsx --conditions=react-server lab/defense/private-browser/inquiry-recovery.ts",
     "lab:inquiry-detail": "tsx --conditions=react-server lab/defense/private-browser/inquiry-operator.ts",
     "test:private-browser-continuity": "tsx tests/private-browser-continuity.integration.ts",
     "test:persistence-guard": "playwright test --config=playwright.persistence-guard.config.ts",
