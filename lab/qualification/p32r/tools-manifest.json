@@ -1,0 +1,78 @@
+{
+  "browser.mjs": {
+    "bytes": 5738,
+    "sha256": "13f01bb567ddb6bb383aa79618b3e7ace866a0b64f2b3f88e6f9e1ae14d7d8d8"
+  },
+  "db-compare.py": {
+    "bytes": 2520,
+    "sha256": "2481beac1203c0323659ffc6132bd01c7f5260ebb25b21b3a8e81689f7646e6c"
+  },
+  "db-verify.sql": {
+    "bytes": 1776,
+    "sha256": "7fc9a5727a630c960874fa6a0a8421d1a097dca054f1e78d7417a4db90803c4b"
+  },
+  "guard.sh": {
+    "bytes": 443,
+    "sha256": "165fe45c6a1d37af5f9cb03512b31cbc1d166e039797e3117f686079c84b097a"
+  },
+  "inventory.sh": {
+    "bytes": 943,
+    "sha256": "0aeac42bd37e85f915a7ff56288710f3d472256dc9d7085c0dae4081927b1197"
+  },
+  "lab-db-env.mjs": {
+    "bytes": 1777,
+    "sha256": "5d05bbc06aed023d8250fb8405edd992ccfb61e511f81587c357ed6f2e797616"
+  },
+  "local-smoke.mts": {
+    "bytes": 5455,
+    "sha256": "d67250deb56cce13b8a3459c6f3524bc95e891606ba7ff9687110d27f330558d"
+  },
+  "manifest.py": {
+    "bytes": 1870,
+    "sha256": "2ccf47d36e6fa85f844a9ba6a85732bf952cb356b8c8d071b391f0f6ba214744"
+  },
+  "pairs.py": {
+    "bytes": 2119,
+    "sha256": "c320d0b978d1a21d30bfd771ee9197c752756f94366a12b4329444167802031b"
+  },
+  "phase-example.json": {
+    "bytes": 310,
+    "sha256": "73bfc45b289923e42e23381f73d6342b79e0445ccba2ab340677fbc023a32fd2"
+  },
+  "reads.mjs": {
+    "bytes": 6631,
+    "sha256": "2242b5b632ba35e32be8a80c50020e329a99e794b3d80ac4cedf8866d52e3c43"
+  },
+  "reconcile.py": {
+    "bytes": 7489,
+    "sha256": "909b2aa45a63c0b9d28341cbb51c70986b7c3cfc742fa5c6eb4782fac659ee2e"
+  },
+  "reference.mjs": {
+    "bytes": 2068,
+    "sha256": "e640fac8eaa2df684fdcb735542e691de38943da5c417503e0196cbb481ed2c6"
+  },
+  "sample.py": {
+    "bytes": 6592,
+    "sha256": "6941a5b1c87d59e0db0745b0b538c217e1d62e4f65ae18ae820134af52ce70a4"
+  },
+  "ssh-forward.conf": {
+    "bytes": 467,
+    "sha256": "b175fa8b3341931d5824fdba033e60cf99d40b872145f1bfe5a3646fce6d582a"
+  },
+  "ssh-server.match": {
+    "bytes": 419,
+    "sha256": "e2e9aa865d1d4f7d9424879697843c3916dbabd65b087b1640b107ec00413907"
+  },
+  "stack.sh": {
+    "bytes": 6245,
+    "sha256": "dfbd56556fcd78726e9116adbd4a443dd481f2d657b7f437ce4b38df516101fc"
+  },
+  "tls.sh": {
+    "bytes": 2394,
+    "sha256": "b869becf41428b3e849184ea0ce0a66c0dba844b3e6a80bf8b31f05fd6b6119e"
+  },
+  "topology.py": {
+    "bytes": 1365,
+    "sha256": "a2d26daff15d7e0e89f3003f7b7a2ed1408426b66a65d01dd7f4c96a99c97b2e"
+  }
+}
