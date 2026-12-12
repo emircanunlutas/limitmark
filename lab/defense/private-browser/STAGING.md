@@ -67,7 +67,7 @@ npm run lab:inquiry-recover -- RUN_ID
 npm run lab:inquiry-recover -- RUN_ID EVIDENCE_DIRECTORY/journal.jsonl
 ~~~
 
-The recovery report gives the original inquiry and audit event references, run ID and boundary tag. When a journal is supplied, it lists matching `APP_MUTATED` rows by their existing record IDs and reports unmatched rows, repeated matches and a partial final line. Compare the digest against the journal bytes used for recovery. The comparison is read-only and can be repeated. It does not establish receipt delivery, missing IPC events, or run completeness. Keep the original journals and any closeout summary. Pre-P4.1 entries lack the protected attribution fields. Recover before discarding the disposable database.
+The recovery report gives the original inquiry and audit event references, run ID and boundary tag. When a journal is supplied, it lists matching `APP_MUTATED` rows by their existing record IDs and reports unmatched rows, repeated matches and a partial final line. Compare the digest against the journal bytes used for recovery. The comparison is read-only and can be repeated. It does not establish receipt delivery, missing IPC events, or run completeness. Keep the original journals and any closeout summary. Pre-P4.1 entries lack the protected attribution fields and are not listed. A malformed or repeated attribution, or a damaged complete journal line, fails the command instead of producing a partial report. The writer role can insert audit events, so recovered attribution is only as trustworthy as the protected app and its writer credential; a boundary tag can be checked against the boundary's `APP_PROOF_ISSUED` row in the same journal. Recover before discarding the disposable database.
 
 ### Manual browser and operator
 
