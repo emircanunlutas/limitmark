@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Generator preflight on the candidate VM. Loopback reference server on one physical core, generator on the other.
 Paths: direct (generator -> reference) and ssh (generator -> local restricted ssh forward -> reference).
-Usage: pf.py RESULTS.jsonl [quick]"""
+Usage: pf.py RESULTS.jsonl [quick]
+       pf.py RESULTS.jsonl sweep PATH MODE SECONDS RATE,RATE,... [PROCS] [NODE_FLAG ...]   (no stop at the first invalid rate)"""
 import json, math, os, pwd, signal, socket, subprocess, sys, time, collections
 B = "/opt/lm-p32r-gen"; G = "/home/p32r-gen"; PF = f"{G}/pf"; OUT = f"{PF}/out"; NODE = f"{B}/node/bin/node"
 GEN, REF = "0,2", "1,3"          # SMT sibling pairs on this VM: (0,2) and (1,3)
 HZ = os.sysconf("SC_CLK_TCK")
 results = open(sys.argv[1], "a", buffering=1)
 def emit(row): results.write(json.dumps(row) + "\n")
-def popen(cmd, cpus, env=None):
+def popen(cmd, cpus, env=None, stdout=subprocess.PIPE):
     e = {"HOME": G, "PATH": "/usr/bin:/bin", **(env or {})}
     return subprocess.Popen(["taskset", "-c", cpus, *cmd], user="p32r-gen", group="p32r-gen", extra_groups=[], env=e,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=PF)
+                            stdout=stdout, stderr=subprocess.STDOUT, text=True, cwd=PF)
 def ticks(pids):
     t = 0
     for p in pids:
@@ -45,9 +46,10 @@ def stop_tunnel():
         tunnel[k] = None
     wait_port(18643, up=False)
 n = 0
-def window(path, mode, rate, secs, size, phase, rep=0, procs=1):
+TAG = "w"
+def window(path, mode, rate, secs, size, phase, rep=0, procs=1, node_flags=()):
     global n; n += 1
-    name = f"w{n:03d}-{path}-{mode}-{rate}-{size}-{phase}{rep or ''}" + (f"-x{procs}" if procs > 1 else "")
+    name = f"{TAG}{n:03d}-{path}-{mode}-{rate}-{size}-{phase}{rep or ''}" + (f"-x{procs}" if procs > 1 else "")
     port = 18643 if path == "direct" else 28643
     ref = popen([NODE, f"{B}/pf/reference-preflight.mjs", f"{PF}/tls.crt", f"{PF}/tls.key", f"{PF}/visitors.json", str(size)], REF, {"REF_PORT": str(port)})
     ready = ref.stdout.readline()
@@ -67,11 +69,15 @@ def window(path, mode, rate, secs, size, phase, rep=0, procs=1):
     sshp = [tunnel["ssh"].pid] if tunnel["ssh"] else []
     sshdp = [p for p in pids_of("sshd") if p != tunnel["sshd"].pid] if tunnel["sshd"] else []
     h0, r0, s0, d0, w0 = host(), ticks([ref.pid]), ticks(sshp), ticks(sshdp), time.time()
-    gens = [popen([NODE, f"{B}/pf/reads-preflight.mjs", out, plan, f"{PF}/tls.crt", f"{PF}/visitors.json"], c) for (plan, out), c in zip(files, cpus)]
+    logs = [open(f"{OUT}/{name}-{i}.stdout", "w") for i in range(procs)]
+    for lf in logs: os.chown(lf.name, pw.pw_uid, pw.pw_gid)
+    gens = [popen([NODE, *node_flags, f"{B}/pf/reads-preflight.mjs", out, plan, f"{PF}/tls.crt", f"{PF}/visitors.json"], c, stdout=lf)
+            for (plan, out), c, lf in zip(files, cpus, logs)]
     cpu_s, rss, codes = 0.0, 0, []
     for g in gens:
         _, status, ru = os.wait4(g.pid, 0); g.returncode = os.waitstatus_to_exitcode(status)
         cpu_s += ru.ru_utime + ru.ru_stime; rss = max(rss, ru.ru_maxrss); codes.append(g.returncode)
+    for lf in logs: lf.close()
     h1, r1, s1, d1, w1 = host(), ticks([ref.pid]), ticks(sshp), ticks(sshdp), time.time()
     ref.terminate(); ref.wait(10)
     wall = w1 - w0; dh = [b - a for a, b in zip(h0, h1)]; tot = sum(dh)
@@ -89,7 +95,7 @@ def window(path, mode, rate, secs, size, phase, rep=0, procs=1):
     gen_cores = cpu_s / wall
     busy = (tot - dh[3] - dh[4]) / HZ / wall
     ref_c, ssh_c, sshd_c = (r1 - r0) / HZ / wall, (s1 - s0) / HZ / wall, (d1 - d0) / HZ / wall
-    row = {"name": name, "path": path, "mode": mode, "rate": rate, "procs": procs, "seconds": secs, "size": size, "phase": phase, "exit": codes,
+    row = {"name": name, "path": path, "mode": mode, "rate": rate, "procs": procs, "nodeFlags": list(node_flags), "seconds": secs, "size": size, "phase": phase, "exit": codes,
            "end": end, "skips": dict(skips), "status": dict(collections.Counter(r.get("status") or r.get("error") for r in req)),
            "reused": sum(1 for r in req if r.get("reused")), "resumed": sum(1 for r in req if r.get("sessionResumed")),
            "fullMs": {"p50": q(ok, .5), "p95": q(ok, .95), "p99": q(ok, .99), "max": q(ok, 1)}, "ttfbMs": {"p50": q(tt, .5), "p99": q(tt, .99)},
@@ -108,6 +114,21 @@ def window(path, mode, rate, secs, size, phase, rep=0, procs=1):
     if not clean: limits.append("errors")
     row["valid"] = not limits; row["limits"] = limits
     emit(row); return row
+if len(sys.argv) > 2 and sys.argv[2] == "sweep":
+    _, _, _, spath, smode, ssecs, srates, *rest = sys.argv
+    sprocs = int(rest[0]) if rest and rest[0].isdigit() else 1
+    sflags = tuple(rest[1:] if rest and rest[0].isdigit() else rest)
+    assert spath in ("direct", "ssh") and smode in ("fresh", "reuse") and all(f.startswith("--") for f in sflags)
+    TAG = f"s{int(time.time()) % 100000:05d}-"
+    emit({"kind": "start", "at": time.strftime("%FT%TZ", time.gmtime()), "sweep": [spath, smode, ssecs, srates, sprocs, list(sflags)]})
+    try:
+        if spath == "ssh": start_tunnel()
+        for r in map(int, srates.split(",")):
+            window(spath, smode, r, int(ssecs), 40981, "sweep", procs=sprocs, node_flags=sflags); time.sleep(3)
+    finally:
+        stop_tunnel()
+        emit({"kind": "end", "at": time.strftime("%FT%TZ", time.gmtime())})
+    sys.exit(0)
 quick = len(sys.argv) > 2 and sys.argv[2] == "quick"
 LADDER = {"fresh": [50, 150] if quick else [50, 75, 100, 125, 150, 200, 260],
           "reuse": [50, 150] if quick else [50, 150, 260, 400, 500, 600, 800, 1000, 1300, 1600, 2000]}
