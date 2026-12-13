@@ -56,7 +56,7 @@ node $cli verify $copy $manifestHash
 
 A successful check emits `status: complete`, `integrity: verified`, and `anchored: true` when supplied the matching expected manifest hash. Exit code 2 means incomplete, including a sealed export with documented loss. Exit code 1 means invalid, a blocked gate, or an operation error. A structurally valid but unanchored check exits 0 and exposes `anchored: false`.
 
-If a copy step terminates, keep the source and rerun `export` with the original plan and IDs. The writer freezes the expected file inventory before it copies. It rechecks any committed file and resumes missing files against their original hashes. A changed input or existing file is preserved and reported as a mismatch. If a required capture was missing before the inventory froze, stage the missing data and retry. New records or revised plans use new export IDs. The writer can leave a `.p32r-stage-*` scratch directory after a hard kill. Keep it outside transfers. An operator can inspect it after confirming the corresponding writer has exited. Reattempt an interrupted cross-volume transfer into a new destination, then rehash there.
+If a copy step terminates, keep the source and rerun `export` with the original plan and IDs. The writer freezes the expected file inventory before it copies. It rechecks any committed file and resumes missing files against their original hashes. A changed input or existing file is preserved and reported as a mismatch. If a required capture was missing before the inventory froze, stage the missing data and retry. New records or revised plans use new export IDs. The writer can leave a `.p32r-stage-*` scratch directory after a hard kill. Keep it outside transfers. After confirming the corresponding writer has exited, delete it without editing it. A file in it can be a hard link to published evidence. Reattempt an interrupted cross-volume transfer into a new destination, then rehash there.
 
 The package writer uses atomic hard-link publication and file flushes. Use controlled, local source and destination roots without competing external changes. Process interruption is tested. Recovery from filesystem or device damage depends on independently restored copies. Verify the whole package after any such event.
 
@@ -69,17 +69,19 @@ Use `$members` for the exact package-relative locations selected from the campai
 ~~~powershell
 tar -cf $plainTar -C $custody @members
 if ($LASTEXITCODE -ne 0) { throw 'Evidence archive creation failed' }
-gpg --no-symkey-cache --cipher-algo AES256 --output $encryptedLocal --symmetric $plainTar
-if ($LASTEXITCODE -ne 0) { throw 'Evidence encryption failed' }
+gpg --no-symkey-cache --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --s2k-count 65011712 --output $encryptedLocal --symmetric $plainTar
+if ($LASTEXITCODE -ne 0) { Remove-Item -LiteralPath $encryptedLocal -ErrorAction SilentlyContinue; throw 'Evidence encryption failed' }
 [System.IO.File]::Copy($encryptedLocal, $encryptedMedia, $false)
 $original = (Get-FileHash -LiteralPath $encryptedLocal -Algorithm SHA256).Hash
 $copied = (Get-FileHash -LiteralPath $encryptedMedia -Algorithm SHA256).Hash
 if ($original -ne $copied) { throw 'Ciphertext verification failed' }
 gpg --no-symkey-cache --output $restoredTar --decrypt $encryptedMedia
-if ($LASTEXITCODE -ne 0) { throw 'Evidence decryption failed' }
+if ($LASTEXITCODE -ne 0) { Remove-Item -LiteralPath $restoredTar -ErrorAction SilentlyContinue; throw 'Evidence decryption failed' }
 tar -tf $restoredTar
 if ($LASTEXITCODE -ne 0) { throw 'Evidence archive listing failed' }
 ~~~
+
+The S2K options pin the passphrase key derivation instead of relying on the local gpg-agent calibration, which can fall back to a low iteration count. GnuPG writes partial plaintext before it reports a modification-detection failure, so a failed decryption output is deleted and never extracted. Settle the exact GnuPG and tar builds at commissioning.
 
 Compare the archive member listing with the selected package and manifest paths before extracting. Then `tar -xf $restoredTar -C $restoredRoot` and check the exit code. Rehash the restored packages using the original manifest anchors. Record the encrypted copy's SHA-256, destination, successful recovery time and anchored verification results. Retain the encrypted independent copy and keep the recovery passphrase available to the authorized custodian. If a local preparation or destination write fails, retain the verified sources and use a new archive filename for the retry.
 
@@ -93,7 +95,7 @@ Create a private index with `schemaVersion: 1`, `runs` entries with `runId`, `ex
 node $cli gate $index $custody $restoredRoot
 ~~~
 
-A `custody-verified` result confirms complete anchored packages across both roots for the declared roster, including the final snapshot, dashboards and inventory. Review the inventory covering all billable resources, then obtain explicit owner approval for the exact deletion list. The operator owns any later teardown.
+A `custody-verified` result confirms complete anchored packages across both roots for the declared roster, including the final snapshot, dashboards and inventory. The gate blocks a restored file that shares file identity with primary custody, such as a hard link, and a restore time in the future. It echoes the `secondary` receipt marked operator-attested and reports `restoredOnPrimaryVolume`. A same-volume restore tests the procedure only. The tool cannot verify where the encrypted copy is held or who controls it. Review the inventory covering all billable resources, then obtain explicit owner approval for the exact deletion list. The operator owns any later teardown.
 
 ## Local verification
 

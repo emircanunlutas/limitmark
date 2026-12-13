@@ -420,6 +420,22 @@ function gateEntry(entry, scope) {
   return { ...entry, scope };
 }
 
+// A restored copy that shares file identity with primary custody is not a second copy.
+async function rejectSharedFiles(primaryPackage, restoredPackage, relative = "") {
+  const restoredLocation = path.join(restoredPackage, relative);
+  for (const entry of await readdir(restoredLocation, { withFileTypes: true })) {
+    const child = relative ? path.join(relative, entry.name) : entry.name;
+    if (entry.isDirectory()) {
+      await rejectSharedFiles(primaryPackage, restoredPackage, child);
+      continue;
+    }
+    const restoredStat = await lstat(path.join(restoredPackage, child), { bigint: true });
+    const primaryStat = await lstat(path.join(primaryPackage, child), { bigint: true });
+    requireThat(restoredStat.ino === 0n || restoredStat.dev !== primaryStat.dev || restoredStat.ino !== primaryStat.ino,
+      "Restored evidence shares file identity with primary custody: " + child.split(path.sep).join("/"));
+  }
+}
+
 export async function verifyGate(index, primary, restored) {
   try {
     requireThat(keysAre(index, ["schemaVersion", "runs", "final", "secondary"]) && index.schemaVersion === 1 &&
@@ -430,9 +446,12 @@ export async function verifyGate(index, primary, restored) {
       typeof secondary.encryptedArchiveSha256 === "string" && shaPattern.test(secondary.encryptedArchiveSha256) &&
       typeof secondary.restoreVerifiedAt === "string" && new Date(secondary.restoreVerifiedAt).toJSON() === secondary.restoreVerifiedAt,
     "Secondary restore and ciphertext receipt are required");
+    requireThat(Date.parse(secondary.restoreVerifiedAt) <= Date.now(), "Secondary restore time is in the future");
     const primaryRoot = await directoryRoot(primary);
     const restoredRoot = await directoryRoot(restored);
     requireThat(separated(primaryRoot, restoredRoot), "Primary and secondary restore roots must be disjoint");
+    const restoredOnPrimaryVolume = (await lstat(primaryRoot, { bigint: true })).dev ===
+      (await lstat(restoredRoot, { bigint: true })).dev;
     const entries = [...index.runs.map((item) => gateEntry(item, "run")), gateEntry(index.final, "final")];
     rejectOverlap(entries.map((item) => item.runId));
     const verified = [];
@@ -448,9 +467,15 @@ export async function verifyGate(index, primary, restored) {
           requireThat(result.configurationPaths.includes(entry.inventoryPath), "Final resource inventory is missing");
         }
       }
+      await rejectSharedFiles(path.join(primaryRoot, entry.runId, entry.exportId),
+        path.join(restoredRoot, entry.runId, entry.exportId));
       verified.push({ runId: entry.runId, exportId: entry.exportId, manifestSha256: entry.manifestSha256 });
     }
-    return { status: "custody-verified", verified, ownerDeletionApprovalRequired: true };
+    return {
+      status: "custody-verified", verified,
+      secondary: { ...secondary, independence: "operator-attested; not verified by this tool" },
+      restoredOnPrimaryVolume, ownerDeletionApprovalRequired: true,
+    };
   } catch (error) {
     return { status: "blocked", reason: error.message, ownerDeletionApprovalRequired: true };
   }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -51,6 +51,16 @@ async function transferred(packageDirectory, root, plan) {
   await mkdir(path.dirname(destination), { recursive: true });
   await cp(packageDirectory, destination, { recursive: true, force: false, errorOnExist: true });
   return destination;
+}
+
+async function hardLinked(source, destination) {
+  await mkdir(destination, { recursive: true });
+  for (const entry of await readdir(source, { withFileTypes: true })) {
+    const from = path.join(source, entry.name);
+    const to = path.join(destination, entry.name);
+    if (entry.isDirectory()) await hardLinked(from, to);
+    else await link(from, to);
+  }
 }
 
 test("a terminated experiment can have complete evidence with anchored transfer verification", async (context) => {
@@ -196,6 +206,17 @@ test("custody gate independently rehashes both trees and blocks incomplete or mi
   assert.equal(verified.status, "custody-verified");
   assert.equal(verified.ownerDeletionApprovalRequired, true);
   assert.equal(verified.verified.length, 2);
+  assert.deepEqual(verified.secondary, { ...index.secondary, independence: "operator-attested; not verified by this tool" });
+  assert.equal(typeof verified.restoredOnPrimaryVolume, "boolean");
+  const future = { ...index.secondary, restoreVerifiedAt: new Date(Date.now() + 86_400_000).toJSON() };
+  assert.match((await verifyGate({ ...index, secondary: future }, primary, restored)).reason, /future/);
+  const linkedRoot = path.join(path.dirname(restored), "hard-linked-restore");
+  for (const entry of [result, final]) {
+    await hardLinked(entry.packageDirectory, path.join(linkedRoot, entry.runId, entry.exportId));
+  }
+  const linkedGate = await verifyGate(index, primary, linkedRoot);
+  assert.equal(linkedGate.status, "blocked");
+  assert.match(linkedGate.reason, /shares file identity/);
   assert.equal((await verifyGate({ ...index, final: { ...index.final, inventoryPath: "missing.json" } }, primary, restored)).status, "blocked");
   const incompletePlan = {
     ...plan, runId: "partial", unavailable: [{ category: "logs", reason: "Only one component log survived" }],
