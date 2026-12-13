@@ -53,6 +53,12 @@ jobs:
         run: npm run test:private-browser-continuity -- "$RUNNER_TEMP/private-browser-continuity.json"
       - name: Field cgroup observation regression tests
         run: python3 -B tests/cgroup_observation_test.py -v
+      - name: P3.2R local campaign tooling tests
+        run: |
+          node lab/qualification/p32r/observability/build-dashboards.mjs --check
+          python3 -B -m unittest discover -s lab/qualification/p32r/observability -p 'test_*.py' -v
+          python3 -B -m unittest discover -s lab/qualification/p32r/reporting -p 'test_*.py' -v
+          node --test lab/qualification/p32r/custody/custody.test.mjs
       - name: Required PostgreSQL 16 integration tests
         run: npm run lab:db:test -- 16
       - name: Protected customer inquiry browser journey
