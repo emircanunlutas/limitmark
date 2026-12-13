@@ -1,6 +1,7 @@
 import { FORM_CONTENT_TYPE } from "../../../defense/core/semantic-request";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { closeSync, fsyncSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { channel } from "node:diagnostics_channel";
 import type { IncomingMessage, OutgoingHttpHeaders, ServerResponse } from "node:http";
 import { Agent, createServer, request, type ServerOptions } from "node:https";
 import { resolve } from "node:path";
@@ -8,12 +9,17 @@ import { pipeline, type Duplex } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { L1_LIMITS, MUTATION_TARGET, RESPONSE_RELAY_HEADERS } from "../../../defense/core/types";
 import { RECEIPT_HEADER } from "./ingress";
+import { encodeReadAudit, openGatewayAudit } from "./gateway-audit-writer";
+
+const auditState = channel("limitmark.gateway.audit.state");
 
 const LOOPBACK = "127.0.0.1";
 const NO_CACHE = "private, no-store";
+const MAX_CONNECTIONS = 48;
 const MAX_ACTIVE = 12;
 // Four ordinary six-connection browser fan-outs can share twelve active slots.
 const MAX_WAITING = 16;
+const MAX_TOKENS = MAX_CONNECTIONS + MAX_ACTIVE + MAX_WAITING;
 const MAX_WAITING_PER_VISITOR = 12;
 const WAIT_MS = 500;
 const KEEP_ALIVE_MS = 5_000;
@@ -26,7 +32,7 @@ type TLS = Pick<ServerOptions, "cert" | "key" | "ca">;
 type AdmissionRefusal = "shutdown" | "post-busy" | "socket-busy" | "queue-full" | "visitor-wait-limit" | "queue-deadline";
 // Why a waiting read ended without dispatch: its connection closed, or an earlier failed response on it is closing it.
 type Cancellation = "connection-closed" | "earlier-response-failed";
-type AuditEvent = {
+export type AuditEvent = {
   id: string;
   kind: "visitor_denied" | "visitor_authorized" | "gateway_refused" | "gateway_queued" | "gateway_cancelled"
     | "ingress_response" | "upstream_failure" | "delivery_finished" | "delivery_reset";
@@ -65,7 +71,8 @@ export function createStagingGateway(options: {
   ingressTls: TLS;
   credentials: ReadonlyMap<string, Buffer>;
   inquiryOrigin?: string;
-  audit: (event: AuditEvent) => void;
+  audit: (event: AuditEvent) => void | Promise<void>;
+  observe?: (sample: { tokens: number; active: number; waiting: number }) => void;
 }) {
   const { ingressPort, browserTls, ingressTls, credentials, inquiryOrigin, audit } = options;
   if (!Number.isInteger(ingressPort) || ingressPort < 1 || ingressPort > 65535 || !ingressTls.ca) {
@@ -78,12 +85,29 @@ export function createStagingGateway(options: {
     maxCachedSessions: 0,
   });
   let active = 0;
+  let tokens = 0;
   let auditHealthy = true;
-  type Waiting = { visitor: string; start: () => void; cancel: (reason: Cancellation) => void };
+  let pumping = false;
+  const drained = new Set<() => void>();
+  type Waiting = { visitor: string; ready: boolean; start: () => void; cancel: (reason: Cancellation) => void };
+  type Decision = { req: IncomingMessage; res: ServerResponse };
+  type SocketState = { busy: boolean; paused: boolean; pending: Decision[] };
   const waiting = new Map<Duplex, Waiting>();
-  // A response that ends its connection. Node still emits requests pipelined behind it, but never gives their responses a socket.
-  const closing = new WeakSet<Duplex>();
-  // Releases for requests whose response may never get a socket, so they cannot rely on the response's own close event.
+  const sockets = new Map<Duplex, SocketState>();
+  const closing = new WeakMap<Duplex, number>();
+  const responseOrder = new WeakMap<ServerResponse, number>();
+  let requestOrder = 0;
+
+  function closeAfter(res: ServerResponse) {
+    const socket = res.req.socket;
+    const order = responseOrder.get(res)!;
+    closing.set(socket, Math.min(closing.get(socket) ?? order, order));
+  }
+
+  function earlierResponseCloses(res: ServerResponse) {
+    const order = closing.get(res.req.socket);
+    return order !== undefined && order < responseOrder.get(res)!;
+  }
   const watching = new WeakMap<Duplex, Set<() => void>>();
   function watch(socket: Duplex, gone: () => void) {
     let gones = watching.get(socket);
@@ -95,20 +119,34 @@ export function createStagingGateway(options: {
     gones.add(gone);
     return () => gones.delete(gone);
   }
-  function record(event: AuditEvent) {
-    if (!auditHealthy) return false;
-    try {
-      audit(event);
-      return true;
-    } catch {
+
+  function report() {
+    if (!options.observe && !auditState.hasSubscribers) return;
+    const sample = { tokens, active, waiting: waiting.size };
+    options.observe?.(sample);
+    if (auditState.hasSubscribers) auditState.publish(sample);
+  }
+
+  function record(event: AuditEvent, next: (ok: boolean) => void) {
+    if (!auditHealthy) return next(false);
+    function failed() {
+      if (auditHealthy) console.error("Staging authorization audit unavailable");
       auditHealthy = false;
-      console.error("Staging authorization audit unavailable");
-      return false;
+      next(false);
     }
+    let pending: void | Promise<void>;
+    try {
+      pending = audit(event);
+    } catch {
+      return failed();
+    }
+    if (pending) void pending.then(() => next(auditHealthy), failed);
+    else next(true);
   }
 
   function empty(res: ServerResponse, status: number, challenge = false) {
-    closing.add(res.req.socket);
+    closeAfter(res);
+    if (res.destroyed || res.req.socket.destroyed) return;
     res.writeHead(status, {
       "cache-control": NO_CACHE, "content-length": 0, connection: "close",
       ...(challenge && { "www-authenticate": 'Basic realm="LimitMark staging", charset="UTF-8"' }),
@@ -117,78 +155,209 @@ export function createStagingGateway(options: {
     res.end();
   }
 
-  function handle(req: IncomingMessage, res: ServerResponse) {
-    const socket = req.socket;
-    // Nothing can be delivered to a request behind a closing response, so none is decided, audited or forwarded.
-    if (closing.has(socket)) return;
-    if (!res.shouldKeepAlive) closing.add(socket);
-    const id = randomUUID();
-    const visitor = authenticate(req, credentials);
-    if (!visitor) {
-      const logged = record({ id, kind: "visitor_denied", status: 401 });
-      return empty(res, logged ? 401 : 503, logged);
-    }
-    if (!record({ id, kind: "visitor_authorized", visitor })) return empty(res, 503);
-
-    const target = req.url ?? "";
-    const post = inquiryOrigin !== undefined && req.method === "POST" && target === MUTATION_TARGET;
-    const length = req.headersDistinct["content-length"];
-    const invalid = req.headersDistinct.host?.length !== 1 || req.headers.host !== LOOPBACK + ":" + req.socket.localPort
-      || !/^\/(?!\/)[\x21-\x7e]*$/.test(target) || req.headers["transfer-encoding"] !== undefined
-      || req.headers.expect !== undefined || req.headers.upgrade !== undefined
-      || (post ? length?.length !== 1 || !/^[1-9]\d{0,8}$/.test(length[0]) : length !== undefined);
-    const tooLarge = post && Number(length?.[0]) > L1_LIMITS.maxBodyBytes;
-    const wrongType = post && (req.headersDistinct["content-type"]?.length !== 1 || req.headers["content-type"] !== FORM_CONTENT_TYPE
-      || req.headers["content-encoding"] !== undefined);
-    const forbidden = post && (req.headersDistinct.origin?.length !== 1 || req.headers.origin !== inquiryOrigin);
-    const refusal = invalid ? 400 : tooLarge ? 413 : forbidden ? 403 : wrongType ? 415 : !post && req.method !== "GET" ? 405 : 0;
-    if (refusal) return refuse(refusal);
-    if (!server.listening) return refuse(503, "shutdown");
-    const dispatch = () => relay(req, res, id, target, post, length?.[0]);
-    if (active < MAX_ACTIVE && !waiting.has(socket)) return dispatch();
-    if (post) return refuse(503, "post-busy");
-    if (waiting.has(socket)) return refuse(503, "socket-busy");
-    if (waiting.size >= MAX_WAITING) return refuse(503, "queue-full");
-    if ([...waiting.values()].filter(entry => entry.visitor === visitor).length >= MAX_WAITING_PER_VISITOR) {
-      return refuse(503, "visitor-wait-limit");
-    }
-    if (!record({ id, kind: "gateway_queued" })) return empty(res, 503);
-    const deadline = performance.now() + WAIT_MS;
-    const expiry = setTimeout(() => finishWaiting(false), WAIT_MS);
-    const cancel = (reason: Cancellation) => finishWaiting(false, reason);
-    const unwatch = watch(socket, () => cancel("connection-closed"));
-    waiting.set(socket, { visitor, start: () => finishWaiting(true), cancel });
-
-    function refuse(status: number, admissionRefusal?: AdmissionRefusal) {
-      const logged = record({ id, kind: "gateway_refused", status, ...(admissionRefusal && { admissionRefusal }) });
-      empty(res, logged ? status : 503);
-    }
-
-    function finishWaiting(admit: boolean, cancelled?: Cancellation) {
-      waiting.delete(socket);
-      clearTimeout(expiry);
-      unwatch();
-      if (cancelled || res.destroyed || socket.destroyed) {
-        record({ id, kind: "gateway_cancelled", cancellation: cancelled ?? "connection-closed" });
-      } else if (!server.listening) {
-        refuse(503, "shutdown");
-      } else if (!auditHealthy) {
-        empty(res, 503);
-      } else if (!admit || performance.now() >= deadline) {
-        refuse(503, "queue-deadline");
-      } else dispatch();
+  function pumpWaiting() {
+    while (active < MAX_ACTIVE && waiting.size) {
+      const next = waiting.values().next().value!;
+      if (!next.ready) return;
+      next.start();
     }
   }
 
-  function relay(req: IncomingMessage, res: ServerResponse, id: string, target: string, post: boolean, length?: string) {
+  function pumpDecisions() {
+    if (pumping) return;
+    pumping = true;
+    queueMicrotask(() => {
+      pumping = false;
+      for (const [socket, state] of sockets) {
+        if (closing.has(socket)) state.pending.length = 0;
+        if (state.busy || socket.destroyed) continue;
+        if (state.pending.length && tokens < MAX_TOKENS) {
+          const { req, res } = state.pending.shift()!;
+          beginDecision(req, res, state);
+        }
+        if (state.paused && !state.busy && !state.pending.length) {
+          state.paused = false;
+          socket.resume();
+        }
+      }
+    });
+  }
+
+  function handle(req: IncomingMessage, res: ServerResponse) {
+    const socket = req.socket;
+    // The parser may emit multiple requests from its current chunk after pause.
+    // Keep that batch in order and do not read another chunk until it drains.
+    if (closing.has(socket)) return;
+    responseOrder.set(res, ++requestOrder);
+    let state = sockets.get(socket);
+    if (!state) {
+      state = { busy: false, paused: false, pending: [] };
+      sockets.set(socket, state);
+      watch(socket, () => { sockets.delete(socket); state.pending.length = 0; });
+    }
+    // The relay installs its own error handler once a body is being forwarded.
+    req.on("error", () => {});
+    if (!state.busy && !state.pending.length && tokens < MAX_TOKENS) {
+      beginDecision(req, res, state);
+    } else {
+      state.pending.push({ req, res });
+      if (!state.paused) {
+        state.paused = true;
+        socket.pause();
+      }
+    }
+  }
+
+  function beginDecision(req: IncomingMessage, res: ServerResponse, state: SocketState) {
+    const socket = req.socket;
+    state.busy = true;
+    tokens++;
+    report();
+    if (!state.paused) {
+      state.paused = true;
+      socket.pause();
+    }
+    if (!res.shouldKeepAlive) closeAfter(res);
+    const id = randomUUID();
+    let returned = false;
+    function releaseToken() {
+      if (returned) return;
+      returned = true;
+      tokens--;
+      report();
+      if (!tokens) {
+        for (const resolve of drained) resolve();
+        drained.clear();
+      }
+      pumpDecisions();
+    }
+    function decisionMade() {
+      state.busy = false;
+      pumpDecisions();
+    }
+
+    const visitor = authenticate(req, credentials);
+    if (!visitor) {
+      closeAfter(res);
+      record({ id, kind: "visitor_denied", status: 401 }, ok => {
+        empty(res, ok ? 401 : 503, ok);
+        releaseToken();
+      });
+      return decisionMade();
+    }
+    record({ id, kind: "visitor_authorized", visitor }, ok => {
+      if (!ok) {
+        empty(res, 503);
+        releaseToken();
+      } else if (socket.destroyed || res.destroyed || req.aborted) {
+        record({ id, kind: "gateway_cancelled", cancellation: "connection-closed" }, releaseToken);
+      } else if (earlierResponseCloses(res)) {
+        record({ id, kind: "gateway_cancelled", cancellation: "earlier-response-failed" }, releaseToken);
+      } else admit(visitor);
+      decisionMade();
+    });
+
+    function admit(visitor: string) {
+      const target = req.url ?? "";
+      const post = inquiryOrigin !== undefined && req.method === "POST" && target === MUTATION_TARGET;
+      const length = req.headersDistinct["content-length"];
+      const invalid = req.headersDistinct.host?.length !== 1 || req.headers.host !== LOOPBACK + ":" + req.socket.localPort
+        || !/^\/(?!\/)[\x21-\x7e]*$/.test(target) || req.headers["transfer-encoding"] !== undefined
+        || req.headers.expect !== undefined || req.headers.upgrade !== undefined
+        || (post ? length?.length !== 1 || !/^[1-9]\d{0,8}$/.test(length[0]) : length !== undefined);
+      const tooLarge = post && Number(length?.[0]) > L1_LIMITS.maxBodyBytes;
+      const wrongType = post && (req.headersDistinct["content-type"]?.length !== 1 || req.headers["content-type"] !== FORM_CONTENT_TYPE
+        || req.headers["content-encoding"] !== undefined);
+      const forbidden = post && (req.headersDistinct.origin?.length !== 1 || req.headers.origin !== inquiryOrigin);
+      const refusal = invalid ? 400 : tooLarge ? 413 : forbidden ? 403 : wrongType ? 415 : !post && req.method !== "GET" ? 405 : 0;
+      if (refusal) return refuse(refusal);
+      if (!server.listening) return refuse(503, "shutdown");
+      const dispatch = () => relay(req, res, id, target, post, length?.[0], releaseToken);
+      if (active < MAX_ACTIVE && !waiting.size) return dispatch();
+      if (post) return refuse(503, "post-busy");
+      if (waiting.has(socket)) return refuse(503, "socket-busy");
+      if (waiting.size >= MAX_WAITING) return refuse(503, "queue-full");
+      if ([...waiting.values()].filter(entry => entry.visitor === visitor).length >= MAX_WAITING_PER_VISITOR) {
+        return refuse(503, "visitor-wait-limit");
+      }
+      const deadline = performance.now() + WAIT_MS;
+      let finishAfterAck: (() => void) | undefined;
+      let finished = false;
+      const entry: Waiting = {
+        visitor, ready: false, start: () => finishWaiting(true), cancel: reason => finishWaiting(false, reason),
+      };
+      const expiry = setTimeout(() => finishWaiting(false), WAIT_MS);
+      const unwatch = watch(socket, () => entry.cancel("connection-closed"));
+      waiting.set(socket, entry);
+      report();
+      record({ id, kind: "gateway_queued" }, ok => {
+        entry.ready = true;
+        if (!ok) {
+          remove();
+          empty(res, 503);
+          releaseToken();
+        } else finishAfterAck?.();
+        pumpWaiting();
+      });
+
+      function remove() {
+        if (waiting.get(socket) === entry) waiting.delete(socket);
+        clearTimeout(expiry);
+        unwatch();
+        report();
+      }
+
+      function finishWaiting(admit: boolean, cancelled?: Cancellation) {
+        if (finished) return;
+        finished = true;
+        remove();
+        finishAfterAck = () => {
+          if (cancelled || res.destroyed || socket.destroyed) {
+            record({ id, kind: "gateway_cancelled", cancellation: cancelled ?? "connection-closed" }, releaseToken);
+          } else if (!server.listening) {
+            refuse(503, "shutdown");
+          } else if (!auditHealthy) {
+            empty(res, 503);
+            releaseToken();
+          } else if (!admit || performance.now() >= deadline) {
+            refuse(503, "queue-deadline");
+          } else dispatch();
+        };
+        if (entry.ready) finishAfterAck();
+        else {
+          // The relative reply order is already committed if this waiter expired.
+          if (!cancelled) closeAfter(res);
+          pumpWaiting();
+        }
+      }
+    }
+
+    function refuse(status: number, admissionRefusal?: AdmissionRefusal) {
+      closeAfter(res);
+      record({ id, kind: "gateway_refused", status, ...(admissionRefusal && { admissionRefusal }) }, ok => {
+        empty(res, ok ? status : 503);
+        releaseToken();
+      });
+    }
+  }
+
+  function relay(req: IncomingMessage, res: ServerResponse, id: string, target: string, post: boolean,
+    length: string | undefined, releaseToken: () => void) {
     const socket = req.socket;
     active++;
-    // `settled`: the ingress outcome is known. `answered`: it is being relayed. `done`: the delivery outcome is recorded.
-    let settled = false, answered = false, done = false, released = false;
+    report();
+    let settled = false;
+    let streaming = false;
+    let terminal = false;
+    let released = false;
+    let releaseOnGone = false;
+    let expired = false;
+    let upstreamBroken = false;
     let ingressResponse: IncomingMessage | undefined;
     const left = () => res.destroyed || socket.destroyed;
+
     function abortUpstream(error?: Error) {
-      // After a complete response the agent may already have given this socket to another request.
+      // Do not destroy a socket that may already belong to another request.
       if (!upstream.writableFinished || !ingressResponse?.complete || !ingressResponse.readableEnded) upstream.destroy(error);
     }
     function release() {
@@ -199,19 +368,25 @@ export function createStagingGateway(options: {
       unwatch();
       if (post) req.unpipe(upstream);
       abortUpstream();
-      while (active < MAX_ACTIVE && waiting.size) waiting.values().next().value!.start();
+      releaseToken();
+      pumpWaiting();
     }
-    // A visitor who leaves keeps the slot until the ingress outcome is known, so its receipt is still recorded against the visitor.
+    function delivery(kind: "delivery_finished" | "delivery_reset", then = release) {
+      if (terminal) return;
+      terminal = true;
+      clearTimeout(timer);
+      record({ id, kind }, then);
+    }
     function gone() {
-      if (answered && !done && !res.writableFinished) {
-        done = true;
-        record({ id, kind: "delivery_reset" });
-      }
-      if (settled) release();
+      if (releaseOnGone) release();
+      else if (streaming && !res.writableFinished) delivery("delivery_reset");
     }
     function failDelivery(status: number) {
-      // This active response precedes any queued response on the same socket.
+      closeAfter(res);
       waiting.get(socket)?.cancel("earlier-response-failed");
+      if (left()) return release();
+      releaseOnGone = true;
+      res.once("finish", release);
       empty(res, status);
     }
     const upstream = request({
@@ -222,49 +397,47 @@ export function createStagingGateway(options: {
     }, response => {
       ingressResponse = response;
       settled = true;
-      const abandoned = left();
+      response.once("error", () => { upstreamBroken = true; });
       const status = response.statusCode ?? 502;
       const value = response.headers[RECEIPT_HEADER];
       const receipt = typeof value === "string" && RECEIPT.test(value) ? value : undefined;
-      const recorded = record({ id, kind: "ingress_response", status, receipt });
-      if (recorded && abandoned) record({ id, kind: "delivery_reset" });
-      if (!recorded || abandoned) {
-        response.destroy();
-        if (abandoned) release();
-        else failDelivery(503);
-        return;
-      }
-      answered = true;
-      const headers: OutgoingHttpHeaders = {};
-      for (const name of [...RESPONSE_RELAY_HEADERS, "content-length", RECEIPT_HEADER]) {
-        const header = response.headers[name];
-        if (typeof header === "string") headers[name] = header;
-      }
-      headers["cache-control"] = NO_CACHE;
-      delete headers.etag;
-      delete headers["last-modified"];
-      if (!receipt) delete headers[RECEIPT_HEADER];
-      res.once("finish", () => {
-        if (!done) {
-          done = true;
-          record({ id, kind: "delivery_finished" });
+      record({ id, kind: "ingress_response", status, receipt }, ok => {
+        if (!ok) {
+          response.destroy();
+          return failDelivery(503);
         }
-        release();
+        if (left() || expired || upstreamBroken) {
+          response.destroy();
+          return delivery("delivery_reset", () => {
+            if (left() || expired) release();
+            else failDelivery(auditHealthy ? 502 : 503);
+          });
+        }
+        const headers: OutgoingHttpHeaders = {};
+        for (const name of [...RESPONSE_RELAY_HEADERS, "content-length", RECEIPT_HEADER]) {
+          const header = response.headers[name];
+          if (typeof header === "string") headers[name] = header;
+        }
+        headers["cache-control"] = NO_CACHE;
+        delete headers.etag;
+        delete headers["last-modified"];
+        if (!receipt) delete headers[RECEIPT_HEADER];
+        streaming = true;
+        res.once("finish", () => delivery("delivery_finished"));
+        res.writeHead(status, headers);
+        pipeline(response, res, () => {});
       });
-      res.writeHead(status, headers);
-      pipeline(response, res, () => {});
     });
     upstream.once("error", () => {
       if (settled) return;
       settled = true;
-      const abandoned = left();
-      const logged = record({ id, kind: "upstream_failure", status: 502 });
-      if (abandoned) release();
-      else failDelivery(logged ? 502 : 503);
+      closeAfter(res);
+      record({ id, kind: "upstream_failure", status: 502 }, ok => failDelivery(ok ? 502 : 503));
     });
     const timer = setTimeout(() => {
+      expired = true;
       abortUpstream(new Error("Staging ingress deadline"));
-      if (answered) res.destroy();
+      if (ingressResponse) res.destroy();
     }, TIMEOUT_MS);
     res.once("close", gone);
     const unwatch = watch(socket, gone);
@@ -280,9 +453,10 @@ export function createStagingGateway(options: {
   }, handle);
   server.on("checkContinue", handle);
   server.on("checkExpectation", handle);
-  server.maxConnections = 48;
-  server.once("close", () => ingressAgent.destroy());
-  return server;
+  server.maxConnections = MAX_CONNECTIONS;
+  const drainAudit = () => tokens ? new Promise<void>(resolve => { drained.add(resolve); }) : Promise.resolve();
+  server.once("close", () => { void drainAudit().then(() => ingressAgent.destroy()); });
+  return Object.assign(server, { drainAudit });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
@@ -297,17 +471,32 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const credentials = visitorCredentials(readFileSync(visitorsFile, "utf8"));
   const browserTls = { cert: tls("browser.crt"), key: tls("browser.key") };
   const ingressTls = { ca: tls("ingress-ca.crt"), cert: tls("gateway.crt"), key: tls("gateway.key") };
-  const fd = openSync(auditFile, "wx", 0o600);
-  const server = createStagingGateway({
-    ingressPort: Number(ingressPort), browserTls, ingressTls, credentials,
-    audit(event) {
-      writeFileSync(fd, JSON.stringify({ at: new Date().toISOString(), ...event }) + "\n");
-      fsyncSync(fd);
+  const writer = openGatewayAudit(auditFile, encodeReadAudit, {
+    onFailure(reason) {
+      console.error("Gateway audit incomplete: " + (reason === "deadline" ? "acknowledgement deadline, durability unknown" : reason));
+      process.exitCode = 1;
     },
   });
-  server.once("close", () => closeSync(fd));
-  for (const signal of ["SIGINT", "SIGTERM"] as const) {
-    process.once(signal, () => server.close());
+  const server = createStagingGateway({
+    ingressPort: Number(ingressPort), browserTls, ingressTls, credentials, audit: writer.append,
+  });
+  const stop = () => { if (server.listening) server.close(); };
+  async function closeAudit() {
+    try {
+      await server.drainAudit();
+      await writer.close();
+    } finally {
+      process.off("SIGINT", stop);
+      process.off("SIGTERM", stop);
+    }
   }
+  server.once("close", () => { void closeAudit().catch(() => { process.exitCode = 1; }); });
+  server.on("error", () => {
+    console.error("Staging gateway listener failed");
+    process.exitCode = 1;
+    server.close();
+  });
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
   server.listen(Number(port), LOOPBACK, () => console.log("Staging gateway ready"));
 }
