@@ -315,6 +315,8 @@ export function createStagingGateway(options: {
         finishAfterAck = () => {
           if (cancelled || res.destroyed || socket.destroyed) {
             record({ id, kind: "gateway_cancelled", cancellation: cancelled ?? "connection-closed" }, releaseToken);
+          } else if (earlierResponseCloses(res)) {
+            record({ id, kind: "gateway_cancelled", cancellation: "earlier-response-failed" }, releaseToken);
           } else if (!server.listening) {
             refuse(503, "shutdown");
           } else if (!auditHealthy) {
