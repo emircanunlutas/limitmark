@@ -1,0 +1,11 @@
+apiVersion: 1
+datasources:
+  - name: P3.2R Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    uid: p32r-prometheus
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 5s

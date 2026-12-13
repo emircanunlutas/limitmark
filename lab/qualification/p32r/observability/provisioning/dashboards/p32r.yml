@@ -1,0 +1,9 @@
+apiVersion: 1
+providers:
+  - name: P3.2R
+    type: file
+    folder: P3.2R Campaign
+    allowUiUpdates: false
+    disableDeletion: true
+    options:
+      path: /var/lib/grafana/dashboards
