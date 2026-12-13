@@ -1,0 +1,12 @@
+{
+  "seconds": 60,
+  "rate": 10,
+  "maxInFlight": 32,
+  "mode": "reuse",
+  "traffic": [
+    {"visitor": "visitor-1", "route": "/"},
+    {"visitor": "visitor-2", "route": "/gizlilik"},
+    {"visitor": "visitor-3", "route": "/test-yetkilendirmesi"},
+    {"visitor": "visitor-4", "route": "/test-talep-et"}
+  ]
+}

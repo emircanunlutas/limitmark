@@ -1,0 +1,13 @@
+--- tools/reads.mjs
++++ preflight/reads-preflight.mjs
+@@ -12,8 +12,8 @@
+ const visitorSecrets = JSON.parse(readFileSync(secretsPath, "utf8"));
+ const ca = readFileSync(certPath);
+ assert(Number.isInteger(seconds) && seconds >= 1 && seconds <= 5400);
+-// 300 permits the METHOD's >=1.3x reference headroom check above a 200 requests/s sweep point.
+-assert(Number.isInteger(rate) && rate >= 1 && rate <= 300);
++// PREFLIGHT-ONLY COPY: rate cap raised from 300 to 2000 to locate the generator's own limit. Not for campaign use.
++assert(Number.isInteger(rate) && rate >= 1 && rate <= 2000);
+ assert(Number.isInteger(maxInFlight) && maxInFlight >= 1 && maxInFlight <= 64);
+ assert(seconds * rate <= 500_000);
+ assert(["reuse", "fresh"].includes(mode));
