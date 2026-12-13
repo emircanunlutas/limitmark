@@ -47,7 +47,7 @@ async function main() {
   });
   const gateway = createStagingGateway({
     ingressPort, browserTls, credentials, ingressTls: { ...gatewayTls, ca: ingressTls.cert },
-    audit: event => audit.push(event),
+    audit: event => { audit.push(event); },
   });
 
   const requests: { url: string; type: string; rsc: boolean }[] = [];

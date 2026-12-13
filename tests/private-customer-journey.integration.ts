@@ -400,7 +400,7 @@ async function run(state: PgLabState, output: string) {
       browserPort: await unusedPort(), ingressPort, browserTls, gatewayTls: { ...gatewayTls, ca: ingressTls.cert },
       ingressTls: { ...ingressTls, ca: [gatewayTls.cert, otherClient.cert] },
       credentials: visitorCredentials(JSON.stringify({ customer: createHash("sha256").update(password).digest("hex") })),
-      audit: event => audit.push(event), runtimeUrl: runtimeUrl(state), proof: state.proofToken, evidenceDirectory: output,
+      audit: event => { audit.push(event); }, runtimeUrl: runtimeUrl(state), proof: state.proofToken, evidenceDirectory: output,
     });
     const observations: Observation[] = [];
     const browserErrors: string[] = [];

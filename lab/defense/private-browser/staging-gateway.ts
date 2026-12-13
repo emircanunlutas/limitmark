@@ -193,7 +193,8 @@ export function createStagingGateway(options: {
     if (!state) {
       state = { busy: false, paused: false, pending: [] };
       sockets.set(socket, state);
-      watch(socket, () => { sockets.delete(socket); state.pending.length = 0; });
+      const tracked = state;
+      watch(socket, () => { sockets.delete(socket); tracked.pending.length = 0; });
     }
     // The relay installs its own error handler once a body is being forwarded.
     req.on("error", () => {});

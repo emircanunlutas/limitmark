@@ -93,7 +93,7 @@ async function main() {
   const gateway = createStagingGateway({
     ingressPort, browserTls, ingressTls: { ...gatewayTls, ca: ingressTls.cert },
     credentials: new Map([["profile", createHash("sha256").update(password).digest()]]),
-    audit: event => audit.push(event),
+    audit: event => { audit.push(event); },
   });
   let browserTlsConnections = 0;
   gateway.on("secureConnection", () => browserTlsConnections++);
