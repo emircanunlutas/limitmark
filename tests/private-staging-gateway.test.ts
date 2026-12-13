@@ -46,6 +46,7 @@ test("private staging gates the complete origin and records ingress outcomes sep
     }));
     const authorization = "Basic " + Buffer.from("reviewer:" + token).toString("base64");
     const audit: Parameters<Parameters<typeof createStagingGateway>[0]["audit"]>[0][] = [];
+    const delivered = Promise.withResolvers<void>();
     let auditFailure = false;
     // Bind the test server on an OS-assigned port without reserving a second listener.
     const gateway = createStagingGateway({
@@ -53,6 +54,9 @@ test("private staging gates the complete origin and records ingress outcomes sep
       audit(event) {
         if (auditFailure) throw new Error("test audit unavailable");
         audit.push(event);
+        if (event.kind === "delivery_finished" && audit.filter(e => e.kind === "delivery_finished").length === 2) {
+          delivered.resolve();
+        }
       },
     });
     const port = await listen(gateway);
@@ -101,6 +105,7 @@ test("private staging gates the complete origin and records ingress outcomes sep
     assert.equal((await get("/", true, "POST")).status, 405);
     assert.deepEqual(paths, ["/", "/admin"]);
     assert.equal(audit.filter(e => e.kind === "visitor_denied").length, 6);
+    await delivered.promise;
     const refusal = audit.find(e => e.kind === "ingress_response" && e.status === 404);
     assert(refusal);
     assert.equal(refusal.receipt, receipt);
@@ -118,7 +123,13 @@ test("private staging gates the complete origin and records ingress outcomes sep
 
 type Audit = Parameters<Parameters<typeof createStagingGateway>[0]["audit"]>[0];
 
-async function startStaging(handler: RequestListener, onAudit?: (event: Audit) => void) {
+type GatewayObserve = Parameters<typeof createStagingGateway>[0]["observe"];
+
+async function startStaging(
+  handler: RequestListener,
+  onAudit?: (event: Audit) => void | Promise<void>,
+  observe?: GatewayObserve,
+) {
   const servers: ReturnType<typeof createServer>[] = [];
   const browserTls = syntheticTlsCertificate();
   const ingressTls = syntheticTlsCertificate();
@@ -136,26 +147,27 @@ async function startStaging(handler: RequestListener, onAudit?: (event: Audit) =
   const audit: Audit[] = [];
   const gateway = createStagingGateway({
     ingressPort, browserTls, ingressTls: { ...gatewayTls, ca: ingressTls.cert }, credentials,
-    audit: event => { audit.push(event); onAudit?.(event); },
+    observe,
+    audit: event => { audit.push(event); return onAudit?.(event); },
   });
   const port = await listen(gateway);
   const authorization = "Basic " + Buffer.from("reviewer:" + token).toString("base64");
   /** One TLS connection that writes `payload` and collects what comes back until the server closes it or `ms` pass. */
   function exchange(payload: string, ms = 2000) {
     const socket = tls.connect({ host: "127.0.0.1", port, ca: browserTls.cert });
+    let data = "";
     const response = new Promise<string>(resolve => {
-      let data = "";
       socket.setEncoding("utf8").on("data", chunk => { data += chunk; }).on("error", () => {}).on("close", () => { clearTimeout(timer); resolve(data); });
       socket.on("secureConnect", () => socket.write(payload));
       const timer = setTimeout(() => socket.destroy(), ms);
     });
-    return { socket, response };
+    return { socket, response, received: () => data };
   }
   const raw = (payload: string, ms?: number) => exchange(payload, ms).response;
   const get = (path: string, tail = "") => `GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: ${authorization}\r\n${tail}\r\n`;
   const statuses = (data: string) => [...data.matchAll(/HTTP\/1\.1 (\d{3})/g)].map(match => Number(match[1]));
   return {
-    port, audit, raw, exchange, get, statuses, browserTls,
+    port, audit, raw, exchange, get, statuses, browserTls, gateway,
     close: () => Promise.all(servers.map(server => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); }))),
   };
 }
@@ -170,7 +182,7 @@ test("private staging queues bounded reads, removes cancelled work and expires w
       held.set(req.url, res);
       if (held.size === 12) events.emit("saturated");
     } else res.end("ok");
-  }, event => events.emit(event.kind));
+  }, event => { events.emit(event.kind); });
   const end = "Connection: close\r\n";
   try {
     const saturated = once(events, "saturated", { signal: AbortSignal.timeout(5000) });
@@ -224,7 +236,7 @@ test("private staging attributes a wait cancelled by an earlier failed response 
       held.set(req.url, res);
       events.emit("held");
     } else res.end("ok");
-  }, event => events.emit(event.kind));
+  }, event => { events.emit(event.kind); });
   const end = "Connection: close\r\n";
   try {
     const active = Array.from({ length: 11 }, (_, i) => staging.raw(staging.get("/held" + i, end), 8000));
@@ -349,6 +361,315 @@ test("private staging does not let silent peers hold its connections", { timeout
     assert(noHandshake < 6000, "TLS handshake held for " + noHandshake + " ms");
     assert(partialHeaders < 9000, "partial request held for " + partialHeaders + " ms");
   } finally {
+    await staging.close();
+  }
+});
+
+function pauseAudit(match: (event: Audit) => boolean) {
+  const entered = Promise.withResolvers<Audit>();
+  const gate = Promise.withResolvers<void>();
+  let paused = false;
+  let resumed = false;
+  return {
+    entered: entered.promise,
+    record(event: Audit) {
+      if (!resumed && !paused && match(event)) {
+        paused = true;
+        entered.resolve(event);
+      }
+      // Every later record sees the same outstanding FIFO acknowledgement.
+      if (paused && !resumed) return gate.promise;
+    },
+    resume() {
+      resumed = true;
+      gate.resolve();
+    },
+  };
+}
+
+async function waitFor(test: () => boolean, description: string) {
+  const deadline = performance.now() + 5000;
+  while (!test()) {
+    assert(performance.now() < deadline, "Timed out waiting for " + description);
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+}
+
+test("private staging audit wait leaves TLS, timers and an acknowledged response responsive", { timeout: 10_000 }, async () => {
+  const seen: string[] = [];
+  const stream = Promise.withResolvers<import("node:http").ServerResponse>();
+  let pauseAuthorization = false;
+  const pause = pauseAudit(event => pauseAuthorization && event.kind === "visitor_authorized");
+  const staging = await startStaging((req, res) => {
+    seen.push(req.url!);
+    if (req.url === "/stream") {
+      res.writeHead(200, { "content-length": "2" });
+      res.write("a");
+      stream.resolve(res);
+    } else res.end("ok");
+  }, pause.record);
+  let handshakeSocket: tls.TLSSocket | undefined;
+  const end = "Connection: close\r\n";
+  try {
+    const streaming = staging.exchange(staging.get("/stream", end), 8000);
+    const upstream = await stream.promise;
+    await waitFor(() => streaming.received().endsWith("\r\n\r\na"), "the first acknowledged response byte");
+    pauseAuthorization = true;
+    const gated = staging.exchange(staging.get("/gated", end), 8000);
+    await pause.entered;
+
+    handshakeSocket = tls.connect({ host: "127.0.0.1", port: staging.port, ca: staging.browserTls.cert });
+    await once(handshakeSocket, "secureConnect", { signal: AbortSignal.timeout(5000) });
+    await new Promise<void>(resolve => setTimeout(resolve, 10));
+    upstream.end("b");
+    assert((await streaming.response).endsWith("\r\n\r\nab"));
+    assert.equal(gated.received(), "");
+    assert.deepEqual(seen, ["/stream"]);
+
+    pause.resume();
+    assert.deepEqual(staging.statuses(await gated.response), [200]);
+    assert.deepEqual(seen, ["/stream", "/gated"]);
+  } finally {
+    pause.resume();
+    handshakeSocket?.destroy();
+    await staging.close();
+  }
+});
+
+test("private staging serializes authorization decisions on a socket while the first record awaits acknowledgement", { timeout: 10_000 }, async () => {
+  const seen: string[] = [];
+  const pause = pauseAudit(event => event.kind === "visitor_authorized");
+  const staging = await startStaging((req, res) => {
+    seen.push(req.url!);
+    res.end("ok");
+  }, pause.record);
+  try {
+    const result = staging.exchange(staging.get("/first", "Content-Length: 0\r\n") + staging.get("/behind"));
+    const first = await pause.entered;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(staging.audit.map(event => event.id), [first.id]);
+    assert.equal(result.received(), "");
+    assert.deepEqual(seen, []);
+    pause.resume();
+    assert.deepEqual(staging.statuses(await result.response), [400]);
+    assert.deepEqual(staging.audit.map(({ kind, id }) => [kind, id]), [
+      ["visitor_authorized", first.id],
+      ["gateway_refused", first.id],
+    ]);
+    assert.deepEqual(seen, []);
+  } finally {
+    pause.resume();
+    await staging.close();
+  }
+});
+
+test("private staging records one reset if an attributed response is abandoned during its ingress acknowledgement", { timeout: 15_000 }, async t => {
+  for (const reason of ["client close", "relay deadline"]) {
+    await t.test(reason, { timeout: 7000 }, async tt => {
+      const pause = pauseAudit(event => event.kind === "ingress_response");
+      const receipt = "00000000-0000-0000-0000-000000000001.r1";
+      const staging = await startStaging((req, res) => {
+        res.writeHead(200, { "x-limitmark-receipt": receipt });
+        res.end("ok");
+      }, pause.record);
+      try {
+        if (reason === "relay deadline") tt.mock.timers.enable({ apis: ["setTimeout"] });
+        const request = staging.exchange(staging.get("/pending", "Connection: close\r\n"), 30_000);
+        const ingress = await pause.entered;
+        assert.equal(ingress.receipt, receipt);
+        assert.equal(request.received(), "");
+        if (reason === "relay deadline") {
+          tt.mock.timers.tick(12_000);
+          tt.mock.timers.reset();
+        } else {
+          request.socket.destroy();
+          await request.response;
+        }
+        pause.resume();
+        assert.equal(await request.response, "");
+        await waitFor(() => staging.audit.some(event => event.kind === "delivery_reset"), "delivery reset");
+        assert.deepEqual(staging.audit.filter(event => event.id === ingress.id).map(event => event.kind), [
+          "visitor_authorized", "ingress_response", "delivery_reset",
+        ]);
+      } finally {
+        tt.mock.timers.reset();
+        pause.resume();
+        await staging.close();
+      }
+    });
+  }
+});
+
+test("private staging owns no more than 76 pending decision tokens and resumes admission after acknowledgements", { timeout: 20_000 }, async () => {
+  const pause = pauseAudit(event => event.kind === "visitor_denied");
+  const observed: number[] = [];
+  const staging = await startStaging((req, res) => res.end("ok"), pause.record, sample => observed.push(sample.tokens));
+  try {
+    const get = "GET / HTTP/1.1\r\nHost: 127.0.0.1:" + staging.port + "\r\nConnection: close\r\n\r\n";
+    for (let i = 0; i < 76; i++) {
+      const denied = staging.exchange(get, 8000);
+      await waitFor(() => staging.audit.length === i + 1, "the next denied decision to acquire its token");
+      assert.equal(denied.received(), "");
+      denied.socket.destroy();
+      assert.equal(await denied.response, "");
+    }
+    assert.equal(staging.audit.filter(event => event.kind === "visitor_denied").length, 76);
+    assert.equal(Math.max(...observed), 76);
+    const parsed = once(staging.gateway, "request", { signal: AbortSignal.timeout(5000) });
+    const disconnected = staging.exchange(get, 8000);
+    await parsed;
+    disconnected.socket.destroy();
+    assert.equal(await disconnected.response, "");
+    assert.equal(staging.audit.length, 76);
+    const next = staging.exchange(get, 8000);
+    await once(next.socket, "secureConnect", { signal: AbortSignal.timeout(5000) });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(next.received(), "");
+    assert.equal(staging.audit.length, 76);
+    pause.resume();
+
+    assert.deepEqual(staging.statuses(await next.response), [401]);
+    assert.equal(staging.audit.filter(event => event.kind === "visitor_denied").length, 77);
+    assert.equal(Math.max(...observed), 76);
+    assert.deepEqual(staging.statuses(await staging.raw(staging.get("/recovered", "Connection: close\r\n"))), [200]);
+  } finally {
+    pause.resume();
+    await staging.close();
+  }
+});
+
+
+test("private staging fails closed at each decision acknowledgement", { timeout: 20_000 }, async t => {
+  const outcomes: [Audit["kind"], string | undefined, number, boolean][] = [
+    ["visitor_denied", undefined, 503, false],
+    ["visitor_authorized", "/ordinary", 503, false],
+    ["gateway_refused", "/refused", 503, false],
+    ["ingress_response", "/ordinary", 503, true],
+    ["upstream_failure", "/upstream-failure", 503, true],
+    ["delivery_finished", "/ordinary", 200, true],
+  ];
+  for (const [kind, path, status, forwarded] of outcomes) {
+    await t.test(kind, { timeout: 5000 }, async () => {
+      const entered = Promise.withResolvers<Audit>();
+      const acknowledgement = Promise.withResolvers<void>();
+      const seen: string[] = [];
+      const staging = await startStaging((req, res) => {
+        seen.push(req.url!);
+        if (req.url === "/upstream-failure") res.socket!.destroy();
+        else res.end("ok");
+      }, event => {
+        if (event.kind !== kind) return;
+        entered.resolve(event);
+        return acknowledgement.promise;
+      });
+      try {
+        const end = "Connection: close\r\n";
+        const payload = path === undefined ?
+          "GET / HTTP/1.1\r\nHost: 127.0.0.1:" + staging.port + "\r\n" + end + "\r\n" :
+          staging.get(path, (kind === "gateway_refused" ? "Content-Length: 0\r\n" : "") + end);
+        const client = staging.exchange(payload);
+        const event = await entered.promise;
+        if (kind !== "delivery_finished") assert.equal(client.received(), "");
+        acknowledgement.reject(new Error("expected test persistence failure"));
+        assert.deepEqual(staging.statuses(await client.response), [status]);
+        assert.deepEqual(seen, forwarded ? [path] : []);
+        const auditLength = staging.audit.length;
+        assert.deepEqual(staging.statuses(await staging.raw(staging.get("/after-failure", end))), [503]);
+        assert.equal(staging.audit.length, auditLength);
+        assert.equal(staging.audit.filter(row => row.id === event.id && row.kind === kind).length, 1);
+      } finally {
+        acknowledgement.resolve();
+        await staging.close();
+      }
+    });
+  }
+});
+
+test("private staging holds ownership when the connection and relay deadline pass before terminal acknowledgement", { timeout: 10_000 }, async t => {
+  const pause = pauseAudit(event => event.kind === "delivery_finished");
+  let tokens = 0;
+  const staging = await startStaging((req, res) => res.end("ok"), pause.record, sample => { tokens = sample.tokens; });
+  try {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const client = staging.exchange(staging.get("/terminal", "Connection: close\r\n"), 30_000);
+    const terminal = await pause.entered;
+    assert.deepEqual(staging.statuses(await client.response), [200]);
+    assert.equal(tokens, 1);
+    t.mock.timers.tick(12_000);
+    t.mock.timers.reset();
+    assert.equal(tokens, 1);
+    assert.deepEqual(staging.audit.filter(event => event.id === terminal.id).map(event => event.kind), [
+      "visitor_authorized", "ingress_response", "delivery_finished",
+    ]);
+    pause.resume();
+    await waitFor(() => tokens === 0, "terminal acknowledgement to return the token");
+  } finally {
+    t.mock.timers.reset();
+    pause.resume();
+    await staging.close();
+  }
+});
+
+test("private staging keeps a disconnected authorization's token through cancellation acknowledgement", { timeout: 10_000 }, async () => {
+  const authorization = Promise.withResolvers<void>();
+  const cancellation = Promise.withResolvers<void>();
+  const enqueued = new Set<Audit["kind"]>();
+  let tokens = 0;
+  let forwarded = 0;
+  const staging = await startStaging((req, res) => {
+    forwarded++;
+    res.end("ok");
+  }, event => {
+    enqueued.add(event.kind);
+    if (event.kind === "visitor_authorized") return authorization.promise;
+    if (event.kind === "gateway_cancelled") return cancellation.promise;
+  }, sample => { tokens = sample.tokens; });
+  try {
+    const client = staging.exchange(staging.get("/cancel-before-dispatch", "Connection: close\r\n"));
+    await waitFor(() => enqueued.has("visitor_authorized"), "authorization enqueued");
+    client.socket.destroy();
+    assert.equal(await client.response, "");
+    assert.equal(tokens, 1);
+    authorization.resolve();
+    await waitFor(() => enqueued.has("gateway_cancelled"), "cancellation enqueued");
+    assert.equal(tokens, 1);
+    assert.equal(forwarded, 0);
+    cancellation.resolve();
+    await waitFor(() => tokens === 0, "cancellation acknowledgement to return the token");
+    assert.deepEqual(staging.audit.map(event => event.kind), ["visitor_authorized", "gateway_cancelled"]);
+    assert.equal(staging.audit[1].id, staging.audit[0].id);
+  } finally {
+    authorization.resolve();
+    cancellation.resolve();
+    await staging.close();
+  }
+});
+
+test("private staging rechecks an earlier response closing the socket before forwarding an authorized read", { timeout: 10_000 }, async () => {
+  const seen: string[] = [];
+  const pause = pauseAudit(event => event.kind === "upstream_failure");
+  const staging = await startStaging((req, res) => {
+    seen.push(req.url!);
+    if (req.url === "/earlier") res.socket!.destroy();
+    else res.end("ok");
+  }, pause.record);
+  try {
+    const shared = staging.exchange(staging.get("/earlier"), 8000);
+    const failure = await pause.entered;
+    const later = once(staging.gateway, "request", { signal: AbortSignal.timeout(5000) });
+    shared.socket.write(staging.get("/behind"));
+    await later;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(shared.received(), "");
+    assert.deepEqual(staging.audit.map(event => [event.id, event.kind]), [
+      [failure.id, "visitor_authorized"], [failure.id, "upstream_failure"],
+    ]);
+    pause.resume();
+    assert.deepEqual(staging.statuses(await shared.response), [502]);
+    await staging.gateway.drainAudit();
+    assert.deepEqual(seen, ["/earlier"]);
+  } finally {
+    pause.resume();
     await staging.close();
   }
 });

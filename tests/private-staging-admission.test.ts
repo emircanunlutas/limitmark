@@ -44,7 +44,8 @@ async function startStaging(options: {
   handler: (req: IncomingMessage, res: ServerResponse) => void;
   visitors?: string[];
   inquiryOrigin?: string;
-  onAudit?: (event: Audit) => void;
+  onAudit?: (event: Audit) => void | Promise<void>;
+  observe?: Parameters<typeof createStagingGateway>[0]["observe"];
 }) {
   const browserTls = syntheticTlsCertificate();
   const ingressTls = syntheticTlsCertificate();
@@ -78,9 +79,10 @@ async function startStaging(options: {
   const audit: Audit[] = [];
   const gateway = createStagingGateway({
     ingressPort, browserTls, ingressTls: { ...gatewayTls, ca: ingressTls.cert }, credentials, inquiryOrigin: options.inquiryOrigin,
+    observe: options.observe,
     audit: event => {
       audit.push(event);
-      options.onAudit?.(event);
+      return options.onAudit?.(event);
     },
   });
   gateway.listen(0, "127.0.0.1");
@@ -189,17 +191,20 @@ test("private staging admission lets only one read wait per connection and never
   }
 });
 
-test("private staging admission refuses a read whose wait outlived its budget while an audit write blocked the gateway", async () => {
+test("private staging admission refuses a read whose wait outlived its budget during a paused audit acknowledgement", async () => {
   const ingress = holding();
+  const delivery = Promise.withResolvers<void>();
   let blockNextDelivery = false;
+  let writerPaused = false;
   const staging = await startStaging({
     handler: ingress.handler,
     onAudit(event) {
-      // A slow synchronous audit write on the slot's delivery outlasts the waiting read's 500 ms budget before the slot is released.
       if (blockNextDelivery && event.kind === "delivery_finished") {
         blockNextDelivery = false;
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 750);
+        writerPaused = true;
       }
+      // Subsequent records wait behind the paused terminal record, as in the FIFO writer.
+      if (writerPaused) return delivery.promise;
     },
   });
   try {
@@ -208,6 +213,11 @@ test("private staging admission refuses a read whose wait outlived its budget wh
     await until(() => staging.queued().length === 1, "the read waiting");
     blockNextDelivery = true;
     ingress.release(paths[0]);
+    await until(() => writerPaused, "terminal acknowledgement paused");
+    await until(() => staging.audit.some(event => event.admissionRefusal === "queue-deadline"), "wait deadline while the writer is paused");
+    assert(!staging.forwarded.some(entry => entry.url === "/late"));
+    writerPaused = false;
+    delivery.resolve();
     assert.deepEqual(staging.statuses(await waiter), [503]);
     const refusal = staging.audit.find(event => event.kind === "gateway_refused")!;
     assert.equal(refusal.admissionRefusal, "queue-deadline");
@@ -216,6 +226,7 @@ test("private staging admission refuses a read whose wait outlived its budget wh
     ingress.releaseAll();
     await Promise.all(responses);
   } finally {
+    delivery.resolve();
     await staging.close();
   }
 });
@@ -279,6 +290,72 @@ test("private staging presents its certificate on every pooled ingress connectio
     // Every pooled connection completed a full handshake with the gateway certificate; none resumed a cached session.
     for (const entry of staging.forwarded) assert.deepEqual([entry.authorized, entry.resumed, entry.fingerprint], [true, false, staging.gatewayFingerprint]);
   } finally {
+    await staging.close();
+  }
+});
+
+test("private staging admission reserves a pending queue entry and waits for its acknowledgement before forwarding", { timeout: 10_000 }, async () => {
+  const ingress = holding();
+  const terminal = Promise.withResolvers<void>();
+  const queued = Promise.withResolvers<void>();
+  let pauseTerminal = false;
+  let active = 0;
+  const staging = await startStaging({
+    handler: ingress.handler,
+    observe: sample => { active = sample.active; },
+    onAudit(event) {
+      if (pauseTerminal && event.kind === "delivery_finished") return terminal.promise;
+      if (event.kind === "gateway_queued") return queued.promise;
+    },
+  });
+  try {
+    const { paths, responses } = await staging.saturate("pending-ack", ingress);
+    pauseTerminal = true;
+    ingress.release(paths[0]);
+    await until(() => staging.audit.some(event => event.kind === "delivery_finished"), "the prior active request to finish");
+    const read = staging.raw(staging.get("/pending-ack"));
+    await until(() => staging.queued().length === 1, "the pending queue record");
+    pauseTerminal = false;
+    terminal.resolve();
+    await until(() => active === ACTIVE - 1, "the prior slot to release");
+    assert(!staging.forwarded.some(entry => entry.url === "/pending-ack"));
+    queued.resolve();
+    assert.deepEqual(staging.statuses(await read), [200]);
+    ingress.releaseAll();
+    await Promise.all(responses);
+    const wait = staging.queued()[0];
+    await until(() => staging.kinds(wait.id).includes("delivery_finished"), "the dispatched waiter's delivery acknowledgement");
+    assert.deepEqual(staging.kinds(wait.id), ["visitor_authorized", "gateway_queued", "ingress_response", "delivery_finished"]);
+  } finally {
+    terminal.resolve();
+    queued.resolve();
+    await staging.close();
+  }
+});
+
+test("private staging removes a queue entry when its acknowledgement fails", { timeout: 10_000 }, async () => {
+  const ingress = holding();
+  const acknowledgement = Promise.withResolvers<void>();
+  let waiting = 0;
+  const staging = await startStaging({
+    handler: ingress.handler,
+    observe: sample => { waiting = sample.waiting; },
+    onAudit: event => event.kind === "gateway_queued" ? acknowledgement.promise : undefined,
+  });
+  try {
+    const { responses } = await staging.saturate("queue-error", ingress);
+    const read = staging.raw(staging.get("/queue-error"));
+    await until(() => staging.queued().length === 1, "the pending queue record");
+    assert.equal(waiting, 1);
+    acknowledgement.reject(new Error("expected queue persistence failure"));
+    assert.deepEqual(staging.statuses(await read), [503]);
+    assert.equal(waiting, 0);
+    ingress.releaseAll();
+    await Promise.all(responses);
+    assert(!staging.forwarded.some(entry => entry.url === "/queue-error"));
+    assert.deepEqual(staging.kinds(staging.queued()[0].id), ["visitor_authorized", "gateway_queued"]);
+  } finally {
+    acknowledgement.resolve();
     await staging.close();
   }
 });
