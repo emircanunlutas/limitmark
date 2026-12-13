@@ -274,7 +274,7 @@ export function createStagingGateway(options: {
       if (refusal) return refuse(refusal);
       if (!server.listening) return refuse(503, "shutdown");
       const dispatch = () => relay(req, res, id, target, post, length?.[0], releaseToken);
-      if (active < MAX_ACTIVE && !waiting.size) return dispatch();
+      if (active < MAX_ACTIVE && (post ? !waiting.has(socket) : !waiting.size)) return dispatch();
       if (post) return refuse(503, "post-busy");
       if (waiting.has(socket)) return refuse(503, "socket-busy");
       if (waiting.size >= MAX_WAITING) return refuse(503, "queue-full");
@@ -409,7 +409,7 @@ export function createStagingGateway(options: {
           response.destroy();
           return failDelivery(503);
         }
-        if (left() || expired || upstreamBroken) {
+        if (left() || expired || upstreamBroken || response.aborted || response.destroyed) {
           response.destroy();
           return delivery("delivery_reset", () => {
             if (left() || expired) release();
