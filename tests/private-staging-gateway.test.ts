@@ -474,7 +474,9 @@ test("private staging records one reset if an attributed response is abandoned d
       }, pause.record);
       try {
         if (reason === "relay deadline") tt.mock.timers.enable({ apis: ["setTimeout"] });
+        const acceptedSocket = once(staging.gateway, "secureConnection");
         const request = staging.exchange(staging.get("/pending", "Connection: close\r\n"), 30_000);
+        const [serverSocket] = await acceptedSocket as [tls.TLSSocket];
         const ingress = await pause.entered;
         assert.equal(ingress.receipt, receipt);
         assert.equal(request.received(), "");
@@ -482,8 +484,9 @@ test("private staging records one reset if an attributed response is abandoned d
           tt.mock.timers.tick(12_000);
           tt.mock.timers.reset();
         } else {
+          const serverClosed = new Promise<void>(resolve => serverSocket.once("close", resolve));
           request.socket.destroy();
-          await request.response;
+          await serverClosed;
         }
         pause.resume();
         assert.equal(await request.response, "");
