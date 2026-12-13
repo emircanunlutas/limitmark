@@ -400,7 +400,10 @@ export function createStagingGateway(options: {
     }, response => {
       ingressResponse = response;
       settled = true;
-      response.once("error", () => { upstreamBroken = true; });
+      response.once("error", () => {
+        upstreamBroken = true;
+        if (!streaming) closeAfter(res);
+      });
       const status = response.statusCode ?? 502;
       const value = response.headers[RECEIPT_HEADER];
       const receipt = typeof value === "string" && RECEIPT.test(value) ? value : undefined;
@@ -410,6 +413,7 @@ export function createStagingGateway(options: {
           return failDelivery(503);
         }
         if (left() || expired || upstreamBroken || response.aborted || response.destroyed) {
+          if (!left() && !expired) closeAfter(res);
           response.destroy();
           return delivery("delivery_reset", () => {
             if (left() || expired) release();
