@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -17,8 +18,8 @@ def closeout(outcome="normal", reason="scheduled-closeout", exit_code=0):
 def request_rows():
     return [
         {"kind": "start", "seconds": 1, "rate": 2, "mode": "reuse", "overload": False},
-        {"kind": "request", "sequence": 0, "status": 200, "ttfbMs": 0, "fullMs": 3},
-        {"kind": "request", "sequence": 1, "status": 200, "ttfbMs": 2, "fullMs": 4},
+        {"kind": "request", "sequence": 0, "status": 200, "ttfbMs": 0, "fullMs": 3, "receipt": "chain-a.r1"},
+        {"kind": "request", "sequence": 1, "status": 200, "ttfbMs": 2, "fullMs": 4, "receipt": "chain-a.r2"},
         {"kind": "end", "planned": 2, "issued": 2, "observed": 2, "skipped": 0, "refused": 0,
          "unexpected": 0, "errors": 0, "stopReason": "schedule-complete"},
     ]
@@ -157,11 +158,74 @@ class ReportingTest(unittest.TestCase):
         self.lines("reads.jsonl", request_rows())
         self.write("closeout.json", closeout())
         self.sources["reconciliation"] = "join.json"
-        self.write("join.json", {"admitted": 2, "clientReceipts": 2, "segments": [{"markedViolation": False}],
-                                 "clientVsJournalStatus": ["fixture"]})
+        self.write("join.json", {"admitted": 2, "clientReceipts": 2, "clientVsJournalStatus": ["fixture"],
+                                 "segments": [{"runId": "chain-a", "complete": True, "markedViolation": False}]})
         result = self.evaluate()
         self.assertEqual((result["validation"], result["termination"]), ("invalid", "normal"))
         self.assertEqual(result["audit"]["clientVsJournalStatus"], 1)
+
+    def test_receipt_join_must_describe_the_declared_client_evidence(self):
+        self.write("closeout.json", closeout())
+        self.sources["reconciliation"] = "join.json"
+        segment = {"runId": "chain-a", "complete": True, "markedViolation": False}
+        join = {"admitted": 2, "clientReceipts": 2, "clientVsJournalStatus": [], "segments": [segment]}
+        self.lines("reads.jsonl", request_rows())
+        self.write("join.json", join)
+        self.assertEqual((self.evaluate()["validation"], self.evaluate()["anomalies"]), ("valid", []))
+        for name, rows, changed, expected in (
+            ("foreign chain run", [row | {"receipt": row["receipt"].replace("chain-a", "chain-b")}
+                                   if "receipt" in row else row for row in request_rows()], join, "invalid"),
+            ("count mismatch", request_rows(), join | {"clientReceipts": 3}, "invalid"),
+            ("unsealed segment", request_rows(), join | {"segments": [segment | {"complete": False}]}, "incomplete"),
+        ):
+            with self.subTest(name):
+                self.lines("reads.jsonl", rows)
+                self.write("join.json", changed)
+                self.assertEqual(self.evaluate()["validation"], expected)
+        rows = request_rows()
+        del rows[1]["receipt"]
+        self.lines("reads.jsonl", rows)
+        self.write("join.json", join | {"clientReceipts": 1})
+        result = self.evaluate()
+        self.assertIn("successful read without receipt", [entry["reason"] for entry in result["anomalies"]])
+
+    def test_campaign_classes_require_every_independent_source(self):
+        self.lines("reads.jsonl", request_rows())
+        self.write("closeout.json", closeout())
+        self.run["class"] = "cloud-vm"
+        result = self.evaluate()
+        self.assertEqual(result["validation"], "incomplete")
+        reasons = {entry["reason"] for entry in result["anomalies"]}
+        self.assertTrue({f"required {kind} evidence not declared" for kind in
+                         ("watchdog", "sampler", "reconciliation", "chainStatus", "custody")} <= reasons)
+
+    def test_anchored_export_must_contain_the_bytes_reported(self):
+        self.lines("reads.jsonl", request_rows())
+        self.write("closeout.json", closeout())
+        files = []
+        for name in ("reads.jsonl", "closeout.json"):
+            raw = (self.root / name).read_bytes()
+            files.append({"path": "measurements/" + name, "category": "measurements", "bytes": len(raw),
+                          "sha256": hashlib.sha256(raw).hexdigest()})
+        (self.root / "package").mkdir()
+        manifest = (json.dumps({"runId": "run-a", "exportId": "e1", "files": files}) + "\n").encode()
+        (self.root / "package" / "manifest.json").write_bytes(manifest)
+        self.sources["custody"] = "verify.json"
+        self.write("verify.json", {"runId": "run-a", "exportId": "e1", "status": "complete", "integrity": "verified",
+                                   "anchored": True, "manifestSha256": hashlib.sha256(manifest).hexdigest()})
+        unbound = self.evaluate()
+        self.assertEqual(unbound["validation"], "incomplete")
+        self.run["package"] = "package"
+        bound = self.evaluate()
+        self.assertEqual((bound["validation"], bound["anomalies"]), ("valid", []))
+        self.assertEqual(bound["inputs"][0]["sha256"], hashlib.sha256((self.root / "closeout.json").read_bytes()).hexdigest())
+        rows = request_rows()
+        rows[1]["fullMs"] = 0.3
+        self.lines("reads.jsonl", rows)
+        self.assertEqual(self.evaluate()["validation"], "invalid")
+        self.lines("reads.jsonl", request_rows())
+        self.write("verify.json", json.loads((self.root / "verify.json").read_text()) | {"exportId": "e2"})
+        self.assertEqual(self.evaluate()["validation"], "invalid")
 
     def test_evidence_pointer_cannot_escape_private_root(self):
         self.sources["closeout"] = "../escape.json"

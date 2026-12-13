@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import math
 from pathlib import Path, PureWindowsPath
@@ -134,6 +135,7 @@ def read_window(path):
     generator = {"peakCpuCores": None, "peakEventLoopP99Ms": None}
     durations = defaultdict(list)
     finished, errors, unexpected, issue = 0, 0, 0, 0
+    receipts, without_receipt = [], 0
     for row in jsonl(path):
         kind = row.get("kind")
         require(end is None, "row after end")
@@ -176,6 +178,12 @@ def read_window(path):
                 require(status is not None, "terminal request has no status or error")
             issue += status == 200 and not error
             finished += 1
+            receipt = row.get("receipt")
+            require(receipt is None or isinstance(receipt, str) and bool(receipt), "invalid request receipt")
+            if receipt:
+                receipts.append(receipt)
+            elif status == 200 and not error:
+                without_receipt += 1
             if status == 200 and not error:
                 for key in ("ttfbMs", "fullMs"):
                     if key in row:
@@ -193,7 +201,13 @@ def read_window(path):
     require(stop != "schedule-complete" or planned == finished + skipped, "schedule slots missing despite normal end")
     return {**expected, "successful": issue, "statusCounts": dict(outcomes), "skipReasons": dict(skips),
             "latencyMs": {key: stats(durations[key]) for key in ("ttfbMs", "fullMs")},
-            "generator": generator, "stopReason": stop, "overload": start.get("overload"), "mode": start["mode"]}
+            "generator": generator, "stopReason": stop, "overload": start.get("overload"), "mode": start["mode"],
+            "receipts": receipt_summary(receipts), "successfulWithoutReceipt": without_receipt}
+
+
+def receipt_summary(receipts):
+    # Chain receipts are "<chain run ID>.r<n>". The join binds client evidence to these runs and counts.
+    return {"count": len(receipts), "chainRuns": sorted({receipt.rsplit(".", 1)[0] for receipt in receipts})}
 
 
 def browser(path):
@@ -203,6 +217,7 @@ def browser(path):
     require(timestamp(data["endedAt"]) >= timestamp(data["startedAt"]), "browser timestamps out of order")
     require(type(data.get("count")) is int and data["count"] in (2, 4, 8), "invalid browser context count")
     journeys, statuses, failures = set(), Counter(), Counter()
+    receipts = []
     trip_durations = []
     for row in array(data["journeys"]):
         visitor, phase = row["visitor"], row["pass"]
@@ -218,7 +233,11 @@ def browser(path):
         status = response["status"]
         require(type(status) is int and 100 <= status <= 599, "invalid browser response status")
         statuses[str(status)] += 1
-        if not response.get("receipt"):
+        receipt = response.get("receipt")
+        require(receipt is None or isinstance(receipt, str), "invalid browser receipt")
+        if receipt:
+            receipts.append(receipt)
+        else:
             failures["response-without-receipt"] += 1
     failures.update("page-or-console-error" if row.get("error") in ("pageerror", "console-error")
                     else "request-failed" for row in array(data["failures"]))
@@ -229,7 +248,8 @@ def browser(path):
         raise Missing("browser did not write every expected journey")
     require(not trip_durations or sum(statuses.values()) > 0, "completed journey has no responses")
     return {"plannedJourneys": len(expected_journeys), "successfulJourneys": len(trip_durations),
-            "statusCounts": dict(statuses), "failures": dict(failures), "journeyLatencyMs": stats(trip_durations)}
+            "statusCounts": dict(statuses), "failures": dict(failures), "journeyLatencyMs": stats(trip_durations),
+            "receipts": receipt_summary(receipts)}
 
 
 def primary_latency(row):
@@ -248,8 +268,13 @@ def reconciliation(path):
     keys = ("directoriesWithNoSummary", "clientVsJournalStatus")
     results = {key: len(array(data[key])) for key in keys if key in data}
     require("clientVsJournalStatus" in results, "missing client/journal comparison")
-    results["segments"] = len(array(data["segments"]))
-    results["markedFinalityViolations"] = sum(row["markedViolation"] is True for row in data["segments"])
+    segments = [object_(row) for row in array(data["segments"])]
+    require(segments and all(isinstance(row.get("runId"), str) and row["runId"] and type(row.get("complete")) is bool
+                             for row in segments), "invalid chain segment summary")
+    results["segments"] = len(segments)
+    results["unsealedSegments"] = sum(row["complete"] is not True for row in segments)
+    results["segmentRunIds"] = sorted({row["runId"] for row in segments})
+    results["markedFinalityViolations"] = sum(row["markedViolation"] is True for row in segments)
     for key in ("admitted", "clientReceipts"):
         require(count(data.get(key)), "invalid reconciliation count")
         results[key] = data[key]
@@ -378,7 +403,12 @@ def custody(path, run_id):
         require(data.get("runId") == run_id and re.fullmatch(r"[a-f0-9]{64}", data["manifestSha256"]),
                 "verified custody result has no run or hash")
     return {"status": status, "integrity": integrity, "anchored": anchored,
-            "manifestSha256": data.get("manifestSha256")}
+            "manifestSha256": data.get("manifestSha256"), "exportId": data.get("exportId")}
+
+
+def file_digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest(), path.stat().st_size
 
 
 READERS = {"read": read_window, "browser": browser}
@@ -387,6 +417,9 @@ SOURCES = {
     "chainStatus": chain_status, "sampler": resource_trends, "context": contextual_metrics, "custody": custody,
 }
 ID = r"[a-z0-9][a-z0-9-]{0,63}"
+# Campaign environments must declare every independent evidence class. A local smoke may omit them.
+REQUIRED_SOURCES = {"cloud-vm": ("watchdog", "sampler", "reconciliation", "chainStatus", "custody"),
+                    "bare-metal": ("watchdog", "sampler", "reconciliation", "chainStatus", "custody")}
 
 
 def experiment(root, plan):
@@ -397,6 +430,7 @@ def experiment(root, plan):
     require(set(source_specs) <= SOURCES.keys() and "closeout" in source_specs, "unknown source or missing closeout")
     clients = array(plan["clients"])
     require(clients or "watchdog" in source_specs, "run needs client or watchdog evidence")
+    require(set(plan) <= {"runId", "class", "sources", "clients", "package"}, "unknown run plan field")
     issue_rows, inputs, results, client_results = [], [], {}, []
     abnormal, incomplete, invalid = False, False, False
 
@@ -410,9 +444,10 @@ def experiment(root, plan):
 
     def ingest(kind, relative, reader, *arguments):
         path = source_path(root, relative)
-        entry = {"kind": kind, "source": relative, "state": "present"}
+        entry = {"kind": kind, "source": relative, "state": "present", "sha256": None, "bytes": None}
         inputs.append(entry)
         try:
+            entry["sha256"], entry["bytes"] = file_digest(path)
             return reader(path, *arguments)
         except (FileNotFoundError, Missing) as error:
             entry["state"] = "incomplete"
@@ -424,6 +459,11 @@ def experiment(root, plan):
                   relative, invalidating=True)
         return None
 
+    for kind in REQUIRED_SOURCES.get(plan["class"], ()):
+        if kind not in source_specs:
+            issue("instrumentation", f"required {kind} evidence not declared", "plan", unfinished=True)
+    if plan["class"] in REQUIRED_SOURCES and not clients:
+        issue("instrumentation", "required client evidence not declared", "plan", unfinished=True)
     for kind, relative in source_specs.items():
         args = (root,) if kind == "context" else (run_id,) if kind == "custody" else ()
         results[kind] = ingest(kind, relative, SOURCES[kind], *args)
@@ -438,6 +478,8 @@ def experiment(root, plan):
                                else "local-client-side", "source": relative, "measurement": data})
         if data is None:
             continue
+        if scope == "application" and kind == "read" and data["successfulWithoutReceipt"]:
+            issue("unattributed", "successful read without receipt", relative)
         if kind == "read":
             stop = data["stopReason"]
             if stop != "schedule-complete":
@@ -486,8 +528,21 @@ def experiment(root, plan):
             issue("product", "chain reports a finality anomaly", source_specs["chainStatus"], invalidating=True)
     recon = results.get("reconciliation")
     if recon:
+        joined = source_specs["reconciliation"]
         if recon.get("directoriesWithNoSummary"):
-            issue("instrumentation", "segments lack summary", source_specs["reconciliation"], unfinished=True)
+            issue("instrumentation", "segments lack summary", joined, unfinished=True)
+        if recon["unsealedSegments"]:
+            issue("instrumentation", "chain segment is not sealed", joined, unfinished=True)
+        observed = [entry["measurement"] for entry in client_results
+                    if entry["scope"] == "application" and entry["measurement"] is not None]
+        if len(observed) == sum(entry["scope"] == "application" for entry in client_results):
+            if sum(item["receipts"]["count"] for item in observed) != recon["clientReceipts"]:
+                issue("instrumentation", "receipt join does not match the declared client evidence", joined,
+                      invalidating=True)
+            if not {run for item in observed for run in item["receipts"]["chainRuns"]} <= set(recon["segmentRunIds"]):
+                issue("instrumentation", "client receipts belong to another chain run", joined, invalidating=True)
+        if recon.get("deliveredWithoutClientObservation"):
+            issue("unattributed", "gateway delivered responses the client did not observe", joined)
         if any(recon.get(key) for key in ("markedFinalityViolations", "clientVsJournalStatus", "gatewayWithoutChain",
                                          "chainWithoutGateway", "clientWithoutGateway", "clientVsGatewayStatus")):
             issue("unattributed", "audit join or finality mismatch", source_specs["reconciliation"], invalidating=True)
@@ -501,6 +556,8 @@ def experiment(root, plan):
         issue("instrumentation", "custody verifier rejected export", source_specs["custody"], invalidating=True)
     elif export and not (export["status"] == "complete" and export["integrity"] == "verified" and export["anchored"]):
         issue("instrumentation", "export lacks anchored complete verification", source_specs["custody"], unfinished=True)
+    elif export:
+        bind_inputs_to_export(root, plan, export, inputs, issue, source_specs["custody"])
     termination = "abnormal" if abnormal else (
         "normal" if finalized is not None and ("watchdog" not in results or guard is not None) else "unknown")
     validation = "incomplete" if incomplete else "invalid" if invalid else "valid"
@@ -508,6 +565,29 @@ def experiment(root, plan):
             "termination": termination, "anomalies": issue_rows, "inputs": inputs, "clients": client_results,
             "closeout": finalized, "watchdog": guard, "resources": results.get("sampler"),
             "audit": recon, "chain": chain, "database": db_result, "export": export, "context": results.get("context")}
+
+
+def bind_inputs_to_export(root, plan, export, inputs, issue, receipt):
+    # An anchored export only supports this report if the bytes read here are the bytes it preserved.
+    if "package" not in plan:
+        issue("instrumentation", "anchored export is not bound to the report inputs", receipt, unfinished=True)
+        return
+    package = source_path(root, plan["package"])
+    try:
+        manifest_bytes = (package / "manifest.json").read_bytes()
+        manifest = object_(json.loads(manifest_bytes))
+        require(hashlib.sha256(manifest_bytes).hexdigest() == export["manifestSha256"]
+                and manifest.get("runId") == plan["runId"] and manifest.get("exportId") == export["exportId"],
+                "export manifest does not match the anchored custody result")
+        preserved = {(object_(item)["sha256"], item["bytes"]) for item in array(manifest["files"])}
+    except (Broken, OSError, ValueError, KeyError) as error:
+        issue("instrumentation", str(error) if isinstance(error, Broken) else "export manifest unreadable",
+              plan["package"], invalidating=True)
+        return
+    for entry in inputs:
+        if entry["kind"] not in ("custody", "context") and entry["sha256"] is not None and \
+                (entry["sha256"], entry["bytes"]) not in preserved:
+            issue("instrumentation", "report input is not in the anchored export", entry["source"], invalidating=True)
 
 
 def report(root, plan, mode):
