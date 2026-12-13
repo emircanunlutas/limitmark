@@ -86,7 +86,8 @@ const PINNED_COMPUTED_ACCESS: Readonly<Record<string, readonly string[]>> = {
 
 /** F2: the ONLY unprovable module references in the whole repository (kind per occurrence), each reviewed by reading the site. None is in the
  * security-sensitive tooling and none can reach a guarded module: they are a CommonJS entry-point test, an object-literal property, an esbuild
- * `onResolve` helper that only calls `.resolve()`, and an `import()` of an in-memory bundle by `data:` URL. Any other file, any other kind, or
+ * `onResolve` helper that only calls `.resolve()`, an `import()` of an in-memory bundle by `data:` URL, and one standalone lab CLI whose site is
+ * pinned separately (see P32R_BROWSER_CLI). Any other file, any other kind, or
  * one more occurrence than listed fails the scan (and so does a listed one that disappeared: keep this table exact). */
 const REVIEWED_UNPROVABLE_REFERENCES: Readonly<Record<string, readonly ReferenceKind[]>> = {
   // `if (require.main === module)`: the CommonJS entry-point idiom; `require` is read, never called
@@ -485,6 +486,36 @@ test("F2: the real repository scan proves every module reference, apart from EXA
     Object.fromEntries(Object.entries(REVIEWED_UNPROVABLE_REFERENCES).map(([file, kinds]) => [file, [...kinds].sort()])),
     "the unprovable references differ from the reviewed table (a new one, or a stale entry)");
   for (const file of TOOLING) assert.equal(unprovableReferences(references).some((entry) => entry.file === file), false, `${file}: security-sensitive tooling has no unprovable reference`);
+});
+
+/** The P3.2R browser CLI is the one reviewed `createRequire` that LOADS a module, so the reviewed table's per-occurrence count is not enough:
+ * the scan records the call as unprovable and never sees what the returned function is called with. Pin the site itself: one un-aliased
+ * `createRequire` from node:module, called once with the checkout's package.json, its result called at once with the literal
+ * "@playwright/test" and never bound to a name. Also pin that no repository file references the CLI, so it cannot become a dependency. */
+const P32R_BROWSER_CLI = "lab/qualification/p32r/tools/browser.mjs";
+test("F2: the P3.2R browser CLI's reviewed createRequire loads exactly @playwright/test, and nothing in the repository references the CLI", async () => {
+  const sourceFile = ts.createSourceFile(P32R_BROWSER_CLI, await read(P32R_BROWSER_CLI), ts.ScriptTarget.Latest, true, scriptKindFor(P32R_BROWSER_CLI));
+  const identifiers: ts.Identifier[] = [];
+  const visit = (node: ts.Node): void => { if (ts.isIdentifier(node) && node.text === "createRequire") identifiers.push(node); ts.forEachChild(node, visit); };
+  visit(sourceFile);
+  assert.equal(identifiers.length, 2, "createRequire appears exactly twice: its import and its one call");
+  const [imported, called] = identifiers;
+  assert.ok(ts.isImportSpecifier(imported.parent) && imported.parent.propertyName === undefined, "createRequire is a plain, un-aliased named import");
+  const declaration = imported.parent.parent.parent.parent;
+  assert.ok(ts.isImportDeclaration(declaration) && ts.isStringLiteral(declaration.moduleSpecifier) && declaration.moduleSpecifier.text === "node:module");
+  const inner = called.parent;
+  assert.ok(ts.isCallExpression(inner) && inner.expression === called && inner.arguments.length === 1);
+  assert.equal(inner.arguments[0].getText(sourceFile), `resolve(checkout, "package.json")`);
+  const outer = inner.parent;
+  assert.ok(ts.isCallExpression(outer) && outer.expression === inner, "the returned require is called at once, never bound to a name");
+  assert.equal(outer.arguments.length, 1);
+  assert.ok(ts.isStringLiteral(outer.arguments[0]) && outer.arguments[0].text === "@playwright/test", "the only module loaded is @playwright/test");
+  const references = await repository();
+  const files = new Set(references.keys());
+  assert.ok(files.has(P32R_BROWSER_CLI), "the scan visits the CLI");
+  const importers = [...references].filter(([file, list]) => list.some((entry) =>
+    entry.specifier !== null && resolveRepositorySpecifier(file, entry.specifier, files) === P32R_BROWSER_CLI)).map(([file]) => file);
+  assert.deepEqual(importers, [], "no repository file references the standalone browser CLI");
 });
 
 test("F2: the repository scan excludes ONLY the exact, justified generated/dependency directories; build, dist, out and dot-directories elsewhere ARE scanned", async () => {
