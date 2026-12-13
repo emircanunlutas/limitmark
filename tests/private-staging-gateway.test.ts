@@ -324,14 +324,23 @@ test("private staging releases and records a queued response that was answered b
 });
 
 test("private staging records an abandoned request's ingress failure and releases it", async () => {
+  const pending = new Map<string, () => void>();
   const staging = await startStaging((req, res) => {
     if (!req.url!.startsWith("/fail")) res.end("ok");
-    else setTimeout(() => res.socket!.destroy(), 60);
+    else pending.set(req.url!, () => res.socket!.destroy());
   });
   try {
-    for (let i = 0; i < 14; i++) await staging.raw(staging.get("/fail" + i, "Connection: close\r\n"), 20);
-    for (let wait = 0; wait < 60 && staging.audit.filter(e => e.kind === "upstream_failure").length < 14; wait++) {
-      await new Promise(resolve => setTimeout(resolve, 50));
+    for (let i = 0; i < 14; i++) {
+      const path = "/fail" + i;
+      const accepted = once(staging.gateway, "secureConnection");
+      const client = staging.exchange(staging.get(path, "Connection: close\r\n"));
+      const [socket] = await accepted as [tls.TLSSocket];
+      await waitFor(() => pending.has(path), "ingress to receive the request");
+      const closed = new Promise<void>(resolve => socket.once("close", resolve));
+      client.socket.destroy();
+      await closed;
+      pending.get(path)!();
+      await waitFor(() => staging.audit.filter(event => event.kind === "upstream_failure").length === i + 1, "attributed ingress failure");
     }
     const failures = staging.audit.filter(e => e.kind === "upstream_failure");
     assert.equal(failures.length, 14);
@@ -628,9 +637,13 @@ test("private staging keeps a disconnected authorization's token through cancell
     if (event.kind === "gateway_cancelled") return cancellation.promise;
   }, sample => { tokens = sample.tokens; });
   try {
+    const accepted = once(staging.gateway, "secureConnection");
     const client = staging.exchange(staging.get("/cancel-before-dispatch", "Connection: close\r\n"));
+    const [socket] = await accepted as [tls.TLSSocket];
     await waitFor(() => enqueued.has("visitor_authorized"), "authorization enqueued");
+    const closed = new Promise<void>(resolve => socket.once("close", resolve));
     client.socket.destroy();
+    await closed;
     assert.equal(await client.response, "");
     assert.equal(tokens, 1);
     authorization.resolve();
