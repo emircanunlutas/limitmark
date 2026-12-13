@@ -68,8 +68,11 @@ def main():
         call("/api/datasources", viewer, "POST", {"name": "Local acceptance write"}, expect=403)
         call("/api/datasources/proxy/uid/p32r-prometheus/api/v1/admin/tsdb/snapshot",
              viewer, "POST", expect=403)
+        call("/api/snapshots", viewer, "POST", {"dashboard": {"title": "Local acceptance snapshot"}}, expect=403)
+        if not populated:
+            raise RuntimeError("no dashboard query returned data")
         print(f"Viewer accepted, {len(uids)} dashboards, {count} PromQL queries evaluated ({populated} populated).")
-        print("Anonymous access, viewer writes and viewer snapshot denied.")
+        print("Anonymous access, viewer writes, viewer Prometheus snapshot and viewer Grafana snapshot denied.")
     finally:
         call(f"/api/admin/users/{user_id}", admin, "DELETE")
 

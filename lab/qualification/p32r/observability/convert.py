@@ -384,6 +384,7 @@ def gateway_window(m, path, routes):
     delivered = Counter()
     latencies = defaultdict(list)
     pending = {}
+    gateway_receipts = set()
     first = None
     last = None
     for row in records(path):
@@ -398,10 +399,22 @@ def gateway_window(m, path, routes):
             raise ValueError("gateway clock moved backwards")
         last = now
         events[kind] += 1
+        # The gateway opens a fresh audit and gives each request a new UUID. Every later event belongs to an
+        # open authorized request and occurs at most once, so duplicated, orphaned or replayed lines are corrupt.
         if kind == "visitor_authorized":
             if ident in pending:
                 raise ValueError("repeated gateway authorization")
-            pending[ident] = {}
+            pending[ident] = {"kinds": set()}
+        elif kind != "visitor_denied":
+            if ident not in pending:
+                raise ValueError("gateway event for an unknown or closed request")
+            if kind in pending[ident]["kinds"]:
+                raise ValueError("repeated gateway event")
+            pending[ident]["kinds"].add(kind)
+        if kind == "ingress_response" and (receipt := row.get("receipt")) is not None:
+            if receipt in gateway_receipts:
+                raise ValueError("duplicate gateway receipt")
+            gateway_receipts.add(receipt)
         if kind in {"gateway_refused", "gateway_cancelled", "upstream_failure", "ingress_response"}:
             state = pending.get(ident, {})
             route = routes.get(row.get("receipt"), "unknown")

@@ -59,6 +59,31 @@ class ConverterTests(unittest.TestCase):
                       self.exposition())
         self.assertNotIn("receipt-a", self.exposition())
 
+    def test_duplicated_orphaned_or_replayed_gateway_lines_fail_the_source(self):
+        epoch = "2026-12-01T00:00:"
+
+        def request(ident, receipt, second):
+            return [{"at": f"{epoch}{second:02d}.000Z", "id": ident, "kind": kind, **fields} for kind, fields in (
+                ("visitor_authorized", {}), ("ingress_response", {"receipt": receipt, "status": 200}),
+                ("delivery_finished", {}))]
+        good = request("one", "r1", 1)
+        cases = {
+            "duplicate": good + [good[-1]],
+            "orphan": [{"at": epoch + "00.000Z", "id": "lost", "kind": "delivery_finished"}] + good,
+            "repeated-kind": good[:2] + [good[1]] + good[2:],
+            "replayed-receipt": good + request("two", "r1", 2),
+        }
+        for name, rows in cases.items():
+            with self.subTest(name):
+                self.metrics = Metrics("fixture", "historical", "closeout")
+                path = self.lines(name + ".jsonl", rows)
+                self.assertFalse(collect(self.metrics, "gateway", lambda out: gateway_window(out, path, {"r1": "home"})))
+                self.assertIn('source="gateway",stage="closeout"} 0', self.exposition())
+                self.assertNotIn("p32r_gateway_delivered", self.exposition())
+        self.metrics = Metrics("fixture", "historical", "closeout")
+        path = self.lines("good.jsonl", good + request("two", "r2", 2))
+        self.assertTrue(collect(self.metrics, "gateway", lambda out: gateway_window(out, path, {"r1": "home"})))
+
     def test_unclosed_window_never_claims_known_zeros(self):
         path = self.lines("reads.jsonl", [
             {"kind": "start", "atMs": 1000},
