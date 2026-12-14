@@ -91,7 +91,9 @@ for _ in {1..60}; do
     sleep .25
 done
 docker logs "$prefix-edge" 2>&1 | grep -F '"ready":true' > "$run/evidence/edge-ready.txt"
-docker run -d --name "$prefix-gate" "${runtime[@]}" --memory 2g --memory-swap 2g --network host --ulimit fsize=1073741824:1073741824 \
+# Before tsx installs the gateway handlers, Node as PID 1 can ignore TERM.
+# Let Docker init forward TERM and propagate the child status, including 143.
+docker run -d --init --name "$prefix-gate" "${runtime[@]}" --memory 2g --memory-swap 2g --network host --ulimit fsize=1073741824:1073741824 \
     -v "$run/gateway-tls:/tls:ro" -v "$run/evidence/gateway:/out" "$image" \
     node --import tsx lab/defense/private-browser/staging-gateway.ts 18643 18642 /tls /tls/visitors.json /out/gateway.jsonl >/dev/null
 for _ in {1..50}; do
