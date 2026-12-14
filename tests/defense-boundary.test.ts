@@ -373,5 +373,5 @@ test("the boundary has no fail-open construction: it needs a fixed loopback app 
   for (const appPort of [0, -1, 65_536, 1.5, Number.NaN]) assert.throws(() => createBoundary({ ...base, appPort }), /fixed 127\.0\.0\.1 port/);
   assert.throws(() => importPublicKey("not a key"));
   const boundary = createBoundary({ ...base, appPort: 9 });
-  assert.deepEqual(Object.keys(boundary).sort(), ["close", "listen", "stats"], "no pass-through, health or admin surface");
+  assert.deepEqual(Object.keys(boundary).sort(), ["close", "drainPrivate", "listen", "stats"], "no pass-through, health or admin surface");
 });

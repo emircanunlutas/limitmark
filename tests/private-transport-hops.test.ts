@@ -1,10 +1,15 @@
 // CR3 acceptance: pin how each private hop uses its transports. Reads may share a bounded keep-alive pool; POSTs, legacy and public
 // compositions stay one-shot; saturation refuses before signing or queueing; close() owns both pooled and one-shot upstream work.
 import assert from "node:assert/strict";
-import { X509Certificate } from "node:crypto";
+import { createHash, X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { readdirSync, readFileSync } from "node:fs";
 import http from "node:http";
+import https from "node:https";
+import { BOUNDARY_FINALITY_KINDS, PLANE_FINALITY_KINDS, ProducerFinality, segmentNonce } from "../defense/core/finality";
+import { responseClosed, serveOwnedResponse } from "../defense/transport/request-owner";
+import { createStagingGateway, type AuditEvent } from "../lab/defense/private-browser/staging-gateway";
+import { createAppRelay } from "../lab/defense/private-browser/app-relay";
 import net, { type AddressInfo } from "node:net";
 import path from "node:path";
 import { test } from "node:test";
@@ -146,6 +151,8 @@ test("Plane: close tears down an in-flight one-shot POST instead of leaving it t
     post(port).catch(() => undefined);
     while (up.seen.length === 0) await pause(10);
     await front.close(100);
+    assert.equal(front.stats().inFlight, 0);
+    assert.equal(front.stats().aborted, 1);
     assert.equal(await closedWithin(up.seen[0].socket, 1_000), true, "front.close() owns the one-shot upstream POST");
   } finally { up.close(); }
 });
@@ -221,6 +228,8 @@ test("Boundary: the default profile stays one-shot and close tears down an in-fl
     while (app.seen.length < 2) await pause(10);
     assert.deepEqual(app.seen.map(s => [s.method, s.connection]), [["GET", "close"], ["POST", "close"]]);
     await boundary.close();
+    assert.equal(boundary.stats().forwardFailed, 1);
+    assert.equal(boundary.stats().aborted, 1);
     assert.equal(await closedWithin(app.seen[1].socket, 1_000), true, "boundary.close() owns the one-shot app forward");
   } finally { await front.close(100); await boundary.close(); app.close(); }
 });
@@ -306,4 +315,156 @@ test("only the fixed private chain enables the Plane read pool", () => {
     .filter(file => /\bprivateReadPool\s*:\s*true\b/.test(code(file))).map(file => path.relative(root, file).replace(/\\/g, "/"));
   assert.deepEqual(setters, ["lab/defense/private-browser/chain.ts"]);
   assert.match(code(path.join(root, "lab/defense/private-browser/chain.ts")), /PlaneProcess\.start\(sink, \{[^}]*\bprivateReadPool: true\b/);
+});
+
+for (const partial of [false, true]) test(`abandoned private GET releases every hop (${partial ? "partial via relay" : "before headers"})`,
+  { timeout: 12_000 }, async () => {
+    const held = Promise.withResolvers<void>();
+    const lost = Promise.withResolvers<void>();
+    const calls: string[] = [];
+    const app = http.createServer((req, res) => {
+      calls.push(req.url!);
+      assert.equal(req.headers.authorization, undefined);
+      assert.equal(req.headers.cookie, undefined);
+      if (req.url === "/") {
+        res.once("close", () => lost.resolve());
+        if (partial) res.write("private partial");
+        held.resolve();
+      } else res.end("independent");
+    }).listen(0, "127.0.0.1");
+    await once(app, "listening");
+    const appPort = (app.address() as AddressInfo).port;
+    const connections = new Set<net.Socket>();
+    const relay = partial ? createAppRelay(() => net.connect(appPort, "127.0.0.1"), connections) : null;
+    if (relay) await once(relay.listen(0, "127.0.0.1"), "listening");
+    const { root, material, issue } = keys();
+    const planeFinal = new ProducerFinality(PLANE_FINALITY_KINDS);
+    const boundaryFinal = new ProducerFinality(BOUNDARY_FINALITY_KINDS);
+    const first = segmentNonce(1, Buffer.alloc(10));
+    const plane: { kind: string; egressError?: string }[] = [];
+    const origin: { kind: string; forwardError?: string }[] = [];
+    const boundary = createBoundary({
+      appPort: relay ? (relay.address() as AddressInfo).port : appPort,
+      keyP: importPublicKey(material.publicP), kidP: root.kidP, boundaryId: root.boundaryId,
+      keyB: importPrivateKey(material.privateB), kidB: root.kidB, appId: root.appId, readOnlyAssets: [],
+      limits: { replayCapacity: 4096, bodyDeadlineMs: 2000, forwardTimeoutMs: 5000, baLifetimeMs: 1500 },
+      emit(event) {
+        boundaryFinal.observe(event);
+        if (event.nonce === first) origin.push(event);
+        return 1;
+      },
+    });
+    const front = createFront({
+      upstream: { host: "127.0.0.1", port: await boundary.listen() }, layer: new SemanticGate(new ShapeGate()),
+      hop: issue, privateReadPool: true, egressTimeoutMs: 6000,
+      emit(event) {
+        planeFinal.observe(event);
+        if (event.nonce === first) plane.push(event);
+        return plane.length + 1;
+      },
+    });
+    const ingressTls = syntheticTlsCertificate(), client = syntheticTlsCertificate(), browserTls = syntheticTlsCertificate();
+    const ingressPort = await freePort();
+    const receipt = "00000000-0000-0000-0000-000000000001.r";
+    const completed: string[] = [];
+    let reservations = 0;
+    const ingress = createPrivateBrowserIngress({
+      port: ingressPort, planePort: await front.listen(), assets: new Set(), tls: { ...ingressTls, ca: client.cert },
+      ledger: {
+        reserve: () => ({ nonce: ++reservations === 1 ? first : segmentNonce(2, Buffer.alloc(10)), receipt: receipt + reservations }),
+        completed: (id, outcome) => completed.push((id === first ? "first" : "second") + ":" + outcome.result),
+      },
+    });
+    const ack = Promise.withResolvers<void>();
+    const reset = Promise.withResolvers<void>();
+    const audit: AuditEvent[] = [];
+    let sample = { tokens: 0, waiting: 0, active: 0 };
+    const gateway = createStagingGateway({
+      ingressPort, browserTls, ingressTls: { ...client, ca: ingressTls.cert },
+      credentials: new Map(["a", "b"].map(name => [name, createHash("sha256").update(name.repeat(43)).digest()])),
+      observe: state => { sample = state; },
+      audit(event) {
+        audit.push(event);
+        if (event.kind === "delivery_reset") { reset.resolve(); return ack.promise; }
+      },
+    });
+    await ingress.listen();
+    await once(gateway.listen(0, "127.0.0.1"), "listening");
+    const read = (name: string, path: string) => https.get({
+      host: "127.0.0.1", port: (gateway.address() as AddressInfo).port, ca: browserTls.cert, path, agent: false,
+      auth: name + ":" + name.repeat(43), headers: { cookie: name },
+    });
+    try {
+      const abandoned = read("a", "/").on("error", () => {});
+      abandoned.on("information", () => assert.fail("internal reservation escaped"));
+      await held.promise;
+      abandoned.destroy();
+      await Promise.race([Promise.all([reset.promise, lost.promise]), pause(2000).then(() => { throw new Error("GET was not cancelled"); })]);
+      assert.equal(ingress.inFlight(), 0);
+      assert.equal(front.stats().inFlight, 0);
+      assert.equal(connections.size, 0);
+      assert.deepEqual(sample, { tokens: 1, active: 1, waiting: 0 });
+      assert.deepEqual(audit.map(event => event.kind), ["visitor_authorized", "delivery_reset"]);
+      assert.equal(audit[1].receipt, receipt + 1);
+      assert.equal(audit[1].id, audit[0].id);
+      assert.equal(audit[1].status, undefined);
+      assert.deepEqual(plane.slice(-2).map(event => event.kind), ["EGRESS_FAILED", "INGRESS_ABORTED"]);
+      assert.equal(plane.at(-2)?.egressError, "cancelled");
+      assert.deepEqual(origin.slice(-2).map(event => event.kind), ["BOUNDARY_FORWARD_FAILED", "BOUNDARY_ABORTED"]);
+      assert.equal(origin.at(-2)?.forwardError, "cancelled");
+      for (const producer of [planeFinal, boundaryFinal]) {
+        const proof = producer.fence({ segment: 1, id: 1 });
+        assert.deepEqual([proof.open, proof.violations], [0, 0]);
+      }
+      const [reply] = await once(read("b", "/gizlilik"), "response") as [http.IncomingMessage];
+      assert.equal(reply.headers["x-limitmark-receipt"], receipt + 2);
+      assert.equal(reply.statusCode, 200);
+      let data = "";
+      for await (const chunk of reply) data += chunk;
+      assert.equal(data, "independent");
+      assert.deepEqual(completed, ["first:reset", "second:response"]);
+      assert.deepEqual(calls, ["/", "/gizlilik"]);
+      assert.equal(audit.find(event => event.visitor === "b")?.id, audit.find(event => event.receipt === receipt + 2)?.id);
+      assert.equal(audit.filter(event => event.kind === "delivery_finished").length, 1);
+      await new Promise<void>(resolve => gateway.close(() => resolve()));
+      let drained = false;
+      const draining = gateway.drainAudit().then(() => { drained = true; });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(drained, false);
+      ack.resolve();
+      await draining;
+      assert.deepEqual(sample, { tokens: 0, active: 0, waiting: 0 });
+    } finally {
+      ack.resolve();
+      gateway.closeAllConnections();
+      gateway.close();
+      await gateway.drainAudit();
+      await ingress.close();
+      await front.close(100);
+      await boundary.close();
+      for (const socket of connections) socket.destroy();
+      relay?.close();
+      app.closeAllConnections();
+      app.close();
+    }
+  });
+
+test("a closed caller cannot put APP_ABORTED ahead of a transaction or strand a pipelined owner", async () => {
+  const socket = new net.Socket();
+  const res = new http.ServerResponse(new http.IncomingMessage(socket));
+  const release = Promise.withResolvers<void>();
+  const events: string[] = [];
+  const work = serveOwnedResponse(res, async () => {
+    await release.promise;
+    events.push("mutated");
+  }, () => assert.fail(), finished => events.push(finished ? "completed" : "aborted"));
+  const queued = responseClosed(new http.ServerResponse(new http.IncomingMessage(socket)));
+  socket.destroy();
+  await queued;
+  assert.deepEqual(events, []);
+  release.resolve();
+  await work;
+  assert.deepEqual(events, ["mutated", "aborted"]);
+  await serveOwnedResponse(res, async () => assert.fail("dispatched after close"), () => assert.fail(), () => events.push("closed"));
+  assert.deepEqual(events, ["mutated", "aborted", "closed"]);
 });
