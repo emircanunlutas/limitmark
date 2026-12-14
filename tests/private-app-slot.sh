@@ -121,6 +121,13 @@ assert len(sockets)>=2 and inet and sockets.isdisjoint(inet)
 print("No application FD matches a supervisor TCP socket")' < "$output/supervisor-tcp.txt" >> "$output/isolation.txt"
 fi
 
+# Exercise the exact entry from the running slot image with a fresh IPC
+# handshake in a separate process. This inspects the loader after bootstrap
+# without preloading test code in the serving process or opening a debugger.
+if [[ "$mode" == read ]]; then
+    docker exec "$app" node --import tsx --test tests/private-next-bootstrap.test.ts > "$output/loader.tap"
+fi
+
 # The verifier shares only the entry loopback namespace and client credentials.
 docker run --rm "${runtime[@]}" --network "container:$edge" -v "$run-client:/client:ro" \
     "$image" python3 -c '
