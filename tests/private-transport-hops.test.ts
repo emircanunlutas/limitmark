@@ -150,7 +150,9 @@ test("Plane: close tears down an in-flight one-shot POST instead of leaving it t
   try {
     post(port).catch(() => undefined);
     while (up.seen.length === 0) await pause(10);
+    const closing = Date.now();
     await front.close(100);
+    assert.ok(Date.now() - closing < 2000);
     assert.equal(front.stats().inFlight, 0);
     assert.equal(front.stats().aborted, 1);
     assert.equal(await closedWithin(up.seen[0].socket, 1_000), true, "front.close() owns the one-shot upstream POST");
@@ -227,7 +229,9 @@ test("Boundary: the default profile stays one-shot and close tears down an in-fl
     post(port).catch(() => undefined);
     while (app.seen.length < 2) await pause(10);
     assert.deepEqual(app.seen.map(s => [s.method, s.connection]), [["GET", "close"], ["POST", "close"]]);
+    const closing = Date.now();
     await boundary.close();
+    assert.ok(Date.now() - closing < 3000);
     assert.equal(boundary.stats().forwardFailed, 1);
     assert.equal(boundary.stats().aborted, 1);
     assert.equal(await closedWithin(app.seen[1].socket, 1_000), true, "boundary.close() owns the one-shot app forward");
