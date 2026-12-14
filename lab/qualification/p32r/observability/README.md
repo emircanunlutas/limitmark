@@ -53,3 +53,7 @@ Use `--historical` when importing prior evidence. The scrape timestamp is the im
 - Preserve the stopped Prometheus data directory with its WAL, or coordinate an owner-controlled snapshot. Keep its web admin API disabled during ordinary operation. Verify a restored copy with the pinned image before custody gates and hash the dashboard definitions separately.
 
 [Grafana provisioning](https://grafana.com/docs/grafana/latest/administration/provisioning/) · [Grafana security configuration](https://grafana.com/docs/grafana/latest/setup-grafana/configure-security/) · [Prometheus configuration](https://prometheus.io/docs/prometheus/latest/configuration/configuration/)
+
+## Live freshness regression check
+
+Run the dashboard generator with --check. Run node test-freshness.mjs and redirect its output to freshness.json outside the checkout. Use promtool test rules on that file with the pinned Prometheus version. The cases evaluate the generated panel queries and verify both suppression and the current-input indicator. A recent scrape cannot make an old source current.
