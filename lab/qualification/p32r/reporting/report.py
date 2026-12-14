@@ -128,6 +128,15 @@ def closeout(path):
     return {key: data[key] for key in ("outcome", "exitCode", "reason", "stopRequestedAt", "finishedAt")}
 
 
+def component_state(path):
+    # `docker inspect -f '{{json .State}}'` of a stopped container, as stack.sh preserves it at closeout.
+    data = source_json(path)
+    require(type(data.get("Running")) is bool and type(data.get("OOMKilled")) is bool and count(data.get("ExitCode")),
+            "invalid component state")
+    return {"running": data["Running"], "exitCode": data["ExitCode"], "oomKilled": data["OOMKilled"],
+            "finishedAt": data.get("FinishedAt")}
+
+
 def read_window(path):
     start = end = None
     sequences = set()
@@ -415,11 +424,12 @@ READERS = {"read": read_window, "browser": browser}
 SOURCES = {
     "watchdog": marker, "closeout": closeout, "reconciliation": reconciliation, "database": db_comparison,
     "chainStatus": chain_status, "sampler": resource_trends, "context": contextual_metrics, "custody": custody,
+    "gatewayState": component_state,
 }
 ID = r"[a-z0-9][a-z0-9-]{0,63}"
 # Campaign environments must declare every independent evidence class. A local smoke may omit them.
-REQUIRED_SOURCES = {"cloud-vm": ("watchdog", "sampler", "reconciliation", "chainStatus", "custody"),
-                    "bare-metal": ("watchdog", "sampler", "reconciliation", "chainStatus", "custody")}
+CAMPAIGN_SOURCES = ("watchdog", "sampler", "reconciliation", "chainStatus", "custody", "gatewayState")
+REQUIRED_SOURCES = {"cloud-vm": CAMPAIGN_SOURCES, "bare-metal": CAMPAIGN_SOURCES}
 
 
 def experiment(root, plan):
@@ -516,6 +526,18 @@ def experiment(root, plan):
             issue(domain, guard["reason"], source_specs["watchdog"], invalidating=disqualifies, stopped=True)
     if finalized is not None and finalized["outcome"] == "abnormal":
         issue("unattributed", finalized["reason"], source_specs["closeout"], stopped=True)
+    gateway = results.get("gatewayState")
+    if gateway is not None:
+        # The gateway exits 0 only after draining every evidence token and the audit writer. Any other exit
+        # (audit latch, deadline with durability unknown, SIGKILL after the stop timeout, OOM) leaves the
+        # audit evidence of the run unproven, whatever the runner's own closeout says.
+        if gateway["running"]:
+            issue("instrumentation", "gateway still running at closeout", source_specs["gatewayState"],
+                  unfinished=True)
+        elif gateway["exitCode"] != 0 or gateway["oomKilled"]:
+            issue("unattributed", "gateway exited abnormally (exit code %d%s)" % (
+                gateway["exitCode"], ", OOM killed" if gateway["oomKilled"] else ""),
+                source_specs["gatewayState"], unfinished=True, stopped=True)
 
     chain = results.get("chainStatus")
     if chain:
@@ -563,7 +585,7 @@ def experiment(root, plan):
     validation = "incomplete" if incomplete else "invalid" if invalid else "valid"
     return {"runId": run_id, "class": plan["class"], "validation": validation,
             "termination": termination, "anomalies": issue_rows, "inputs": inputs, "clients": client_results,
-            "closeout": finalized, "watchdog": guard, "resources": results.get("sampler"),
+            "closeout": finalized, "watchdog": guard, "gateway": gateway, "resources": results.get("sampler"),
             "audit": recon, "chain": chain, "database": db_result, "export": export, "context": results.get("context")}
 
 

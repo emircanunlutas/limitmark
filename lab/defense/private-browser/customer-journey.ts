@@ -48,6 +48,7 @@ export async function startCustomerJourney(options: {
     let inquiries: InquiryReconciliation | null = null;
     try {
       if (gateway?.listening) await new Promise<void>(resolve => gateway!.close(() => resolve()));
+      await gateway?.drainAudit();
       await ingress?.close();
       const fins = await chain?.finish(5_000);
       drained = !!(fins?.app?.drained && fins.boundary?.drained && fins.plane?.drained);

@@ -1,8 +1,9 @@
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { assertEvidenceSafe } from "../../evidence/redact";
 import { startCustomerJourney } from "./customer-journey";
 import { visitorCredentials } from "./staging-gateway";
+import { encodeInquiryAudit, openGatewayAudit } from "./gateway-audit-writer";
 
 const WINDOW_MS = 5 * 60_000;
 const WATCH_INTERVAL_MS = 100;
@@ -18,19 +19,19 @@ async function main() {
   const tls = (name: string) => readFileSync(join(tlsDirectory, name));
   const credentials = visitorCredentials(readFileSync(visitorsFile, "utf8"));
   mkdirSync(evidenceDirectory, { mode: 0o700 });
-  const fd = openSync(join(evidenceDirectory, "gateway.jsonl"), "wx", 0o600);
+  const writer = openGatewayAudit(join(evidenceDirectory, "gateway.jsonl"), encodeInquiryAudit, {
+    onFailure(reason) {
+      console.error("Gateway audit incomplete: " + (reason === "deadline" ? "acknowledgement deadline, durability unknown" : reason));
+      process.exitCode = 1;
+    },
+  });
   try {
     const profile = await startCustomerJourney({
       browserPort: Number(browserPort), ingressPort: Number(ingressPort), runtimeUrl, proof, credentials, evidenceDirectory,
       browserTls: { cert: tls("browser.crt"), key: tls("browser.key") },
       gatewayTls: { cert: tls("gateway.crt"), key: tls("gateway.key"), ca: tls("ingress-ca.crt") },
       ingressTls: { cert: tls("server.crt"), key: tls("server.key"), ca: tls("client-ca.crt") },
-      audit({ id, receipt, ...event }) {
-        const row = { ...event, gateRef: "gate." + id, receipt: receipt ?? null, at: new Date().toISOString() };
-        assertEvidenceSafe(row);
-        writeFileSync(fd, JSON.stringify(row) + "\n");
-        fsyncSync(fd);
-      },
+      audit: writer.append,
     });
     let stop!: (reason: string) => void;
     const stopped = new Promise<string>(resolve => { stop = resolve; });
@@ -47,13 +48,17 @@ async function main() {
     } finally {
       clearTimeout(timer);
       clearInterval(watch);
-      process.off("SIGINT", onSignal);
-      process.off("SIGTERM", onSignal);
-      result = await profile.close();
+      try {
+        result = await profile.close();
+        await writer.close();
+      } finally {
+        process.off("SIGINT", onSignal);
+        process.off("SIGTERM", onSignal);
+      }
     }
     const summary = {
       schema: "private-customer-journey-v2", runId: profile.runId, reason,
-      complete: result.complete && reason !== "service-exited",
+      complete: result.complete && reason !== "service-exited" && !writer.status.failure,
       drained: result.drained, mutations: result.mutations, requests: result.requests,
       ingress: result.ingress, anomalyTotal: result.verdict.anomalyTotal, journal: result.journal,
       inquiries: result.inquiries,
@@ -62,7 +67,7 @@ async function main() {
     writeFileSync(join(evidenceDirectory, "journey.json"), JSON.stringify(summary, null, 2) + "\n", { mode: 0o600, flag: "wx" });
     if (!summary.complete) process.exitCode = 1;
   } finally {
-    closeSync(fd);
+    await writer.close();
   }
 }
 

@@ -197,7 +197,31 @@ class ReportingTest(unittest.TestCase):
         self.assertEqual(result["validation"], "incomplete")
         reasons = {entry["reason"] for entry in result["anomalies"]}
         self.assertTrue({f"required {kind} evidence not declared" for kind in
-                         ("watchdog", "sampler", "reconciliation", "chainStatus", "custody")} <= reasons)
+                         ("watchdog", "sampler", "reconciliation", "chainStatus", "custody", "gatewayState")} <= reasons)
+
+    def test_unexpected_gateway_exit_marks_the_run_incomplete(self):
+        self.lines("reads.jsonl", request_rows())
+        self.write("closeout.json", closeout())
+        self.sources["gatewayState"] = "gate.state.json"
+        state = {"Status": "exited", "Running": False, "Paused": False, "Restarting": False, "OOMKilled": False,
+                 "Dead": False, "Pid": 0, "ExitCode": 0, "Error": "", "FinishedAt": "2026-01-01T00:01:01Z"}
+        self.write("gate.state.json", state)
+        clean = self.evaluate()
+        self.assertEqual((clean["validation"], clean["termination"], clean["anomalies"]), ("valid", "normal", []))
+        self.assertEqual(clean["gateway"]["exitCode"], 0)
+        # Audit latch or acknowledgement deadline (exit 1), SIGKILL after the stop timeout (137), or OOM.
+        for change in ({"ExitCode": 1}, {"ExitCode": 137}, {"ExitCode": 137, "OOMKilled": True}):
+            self.write("gate.state.json", state | change)
+            result = self.evaluate()
+            self.assertEqual((result["validation"], result["termination"]), ("incomplete", "abnormal"), change)
+            self.assertTrue(any(entry["reason"].startswith("gateway exited abnormally") and
+                                entry["source"] == "gate.state.json" for entry in result["anomalies"]))
+        self.write("gate.state.json", state | {"Running": True, "Status": "running"})
+        self.assertEqual(self.evaluate()["validation"], "incomplete")
+        self.write("gate.state.json", state | {"ExitCode": "0"})
+        self.assertEqual(self.evaluate()["validation"], "invalid")
+        (self.root / "gate.state.json").unlink()
+        self.assertEqual(self.evaluate()["validation"], "incomplete")
 
     def test_anchored_export_must_contain_the_bytes_reported(self):
         self.lines("reads.jsonl", request_rows())
