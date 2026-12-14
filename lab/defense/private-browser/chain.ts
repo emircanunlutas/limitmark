@@ -101,6 +101,16 @@ export async function startDefenseChain(
     ...started,
     get exited() { return started.app.hasExited || started.boundary.hasExited || started.plane.hasExited; },
     async finish(timeoutMs, fence) {
+      // After finite ingress shutdown, drain senders before their receivers.
+      // A FIN timeout never earns a second, potentially misattributed reply.
+      if (mode === "finite" && !fence) {
+        const deadline = performance.now() + timeoutMs;
+        const remaining = () => Math.max(1, deadline - performance.now());
+        const plane = await started.plane.finish(remaining());
+        const boundary = await started.boundary.finish(remaining());
+        const app = await started.app.finish(remaining());
+        return { plane, boundary, app };
+      }
       const [planeFin, boundaryFin, appFin] = await Promise.all([
         started.plane.finish(timeoutMs, fence), started.boundary.finish(timeoutMs, fence), started.app.finish(timeoutMs, fence),
       ]);

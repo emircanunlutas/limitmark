@@ -289,7 +289,7 @@ function consistent(): MutableInput {
     stats: {
       arrived: count("boundary", "BOUNDARY_ARRIVED"), admitted: count("boundary", "BOUNDARY_ADMITTED"), rejected: count("boundary", "BOUNDARY_REJECTED"), rejectedByReason: reasons,
       appProofsIssued: count("boundary", "APP_PROOF_ISSUED"), relayed: count("boundary", "BOUNDARY_FORWARDED"), forwardResponded: count("boundary", "BOUNDARY_FORWARD_RESPONDED"), forwardFailed: 0,
-      forwardFailedByKind: { refused: 0, reset: 0, timeout: 0, error: 0 }, responded: count("boundary", "BOUNDARY_RESPONDED"), aborted: 0, parserRejected: 0, protocolRefused: 0,
+      forwardFailedByKind: { refused: 0, reset: 0, timeout: 0, error: 0, busy: 0, cancelled: 0 }, responded: count("boundary", "BOUNDARY_RESPONDED"), aborted: 0, parserRejected: 0, protocolRefused: 0,
       replay: replay(count("boundary", "BOUNDARY_ADMITTED"), count("boundary", "BOUNDARY_ADMITTED")), contentReadsStarted: 0, contentBytesRead: 0, clockStepMs: 0, clockStep: false,
     },
   };

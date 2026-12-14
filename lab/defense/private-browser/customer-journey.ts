@@ -67,7 +67,7 @@ export async function startCustomerJourney(options: {
       inquiries = reconcileInquiries(baseline, await readQuiescentInquiryIds(options.runtimeUrl), mutated);
     }
     const verdict = collector.finalize();
-    const complete = drained && verdict.anomalyTotal === 0 && !journal?.overflow && collector.size > 0 && inquiries?.status === "reconciled";
+    const complete = drained && gateway?.auditHealthy() === true && !journalFailed && !!journal && verdict.anomalyTotal === 0 && !journal.overflow && collector.size > 0 && inquiries?.status === "reconciled";
     return { complete, drained, mutations, requests: collector.size, ingress: ingress?.counts(), verdict, journal, inquiries };
   }
 

@@ -10,7 +10,7 @@
  * handshake or connection-state exhaustion.
  */
 import http from "node:http";
-import { receiveRelayBody } from "../transport/relay-body";
+import { relayRequest, RequestOwners, responseClosed } from "../transport/request-owner";
 import { PrivateReadPool } from "../transport/private-read-pool";
 import type { AddressInfo } from "node:net";
 import type { KeyObject } from "node:crypto";
@@ -52,6 +52,7 @@ export type BoundaryOptions = {
 export type Boundary = {
   listen(): Promise<number>;
   close(): Promise<void>;
+  drainPrivate(): Promise<void>;
   stats(): BoundaryStats;
 };
 
@@ -62,14 +63,6 @@ const PARSER_CODES: ReadonlySet<string> = new Set([
   "HPE_INVALID_CHUNK_SIZE", "HPE_INVALID_STATUS", "HPE_STRICT",
 ]);
 const MAX_RESPONSE_BYTES = 1_048_576;
-
-function forwardErrorKind(error: unknown): EgressErrorKind {
-  const code = (error as { code?: string } | null)?.code;
-  if (code === "ECONNREFUSED") return "refused";
-  if (code === "ECONNRESET" || code === "EPIPE" || (error instanceof Error && /socket hang up/.test(error.message))) return "reset";
-  if (code === "ETIMEDOUT") return "timeout";
-  return "error";
-}
 
 export function createBoundary(options: BoundaryOptions): Boundary {
   if (!Number.isInteger(options.appPort) || options.appPort < 1 || options.appPort > 65_535) throw new Error("the app must be a fixed 127.0.0.1 port");
@@ -86,6 +79,7 @@ export function createBoundary(options: BoundaryOptions): Boundary {
   };
   const baIssuer: BaIssuerConfig = { kid: options.kidB, privateKey: options.keyB, appId: options.appId, lifetimeMs: options.limits.baLifetimeMs, now: wall };
   const upstream = Object.freeze({ host: "127.0.0.1" as const, port: options.appPort });
+  const owners = new RequestOwners();
   const oneShot = new http.Agent({ keepAlive: false });
   const pool = readOnlyTargets !== null ? new PrivateReadPool() : undefined;
   const sockets = new Set<import("node:net").Socket>();
@@ -97,7 +91,7 @@ export function createBoundary(options: BoundaryOptions): Boundary {
 
   // requireHostHeader is off so a missing Host is a measured refusal (the proof binds Host) rather than an unattributed parser answer.
   const server = http.createServer({ maxHeaderSize: 16_384, requestTimeout: 15_000, headersTimeout: 10_000, keepAliveTimeout: 5_000, requireHostHeader: false }, (req, res) => {
-    void handle(req, res).catch(() => { if (!res.writableEnded) res.destroy(); });
+    owners.track(handle(req, res).catch(() => { if (!res.writableEnded) res.destroy(); }));
   });
   server.maxConnections = 512;
   server.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
@@ -124,8 +118,7 @@ export function createBoundary(options: BoundaryOptions): Boundary {
       if (res.writableFinished) { counters.responded++; options.emit({ nonce, kind: "BOUNDARY_RESPONDED", status: res.statusCode }); }
       else { counters.aborted++; options.emit({ nonce, kind: "BOUNDARY_ABORTED" }); }
     };
-    if (res.destroyed) terminal();
-    else res.once("close", terminal);
+    owners.track(responseClosed(res).then(terminal));
   }
 
   /** Refusal reasons and verified proof identities are recorded internally. */
@@ -137,9 +130,9 @@ export function createBoundary(options: BoundaryOptions): Boundary {
     options.emit({ nonce: refused.nonce, kind: "BOUNDARY_ARRIVED" });
     options.emit({ nonce: refused.nonce, kind: "BOUNDARY_REJECTED", reason: refused.reason as ObReason, ...verified });
     track(res, refused.nonce);
-    if (res.writableEnded || res.destroyed) return;
+    if (res.writableEnded || res.destroyed || res.req.socket.destroyed) return;
     // Cache exhaustion is only reachable AFTER a proof verified, so a distinct status tells an unauthenticated sender nothing.
-    res.writeHead(refused.reason === "ob.replay_cache_full" ? 503 : 403, { "content-length": 0, connection: "close", "x-ba0-outcome": "refused" });
+    res.writeHead(refused.reason === "ob.replay_cache_full" || refused.reason === "ob.read_pool_full" ? 503 : 403, { "content-length": 0, connection: "close", "x-ba0-outcome": "refused" });
     res.end();
     const socket = res.socket;
     if (socket) setTimeout(() => { if (!socket.destroyed) socket.destroy(); }, 1_000).unref();
@@ -158,6 +151,13 @@ export function createBoundary(options: BoundaryOptions): Boundary {
       refuse(res, { ok: false, reason: "ob.read_scope_denied", nonce }, { hop, pbTag });
       return;
     }
+    // Only a verified, in-scope read may report exhaustion. Bind its refusal to
+    // the verified PB and never issue a BA or count an admission for this case.
+    if (method === "GET" && pool && !pool.available()) {
+      const { nonce, hop, pbTag } = outcome;
+      refuse(res, { ok: false, reason: "ob.read_pool_full", nonce }, { hop, pbTag });
+      return;
+    }
     if (options.admit?.(outcome.nonce) === false) { refuseFenced(res); return; }
 
     const nonce = outcome.nonce;
@@ -166,14 +166,16 @@ export function createBoundary(options: BoundaryOptions): Boundary {
     options.emit({ nonce, kind: "BOUNDARY_ARRIVED" });
     options.emit({ nonce, kind: "BOUNDARY_ADMITTED", hop: outcome.hop, pbTag: outcome.pbTag });
     // The terminal event is emitted only after everything the request did, so a client that vanishes cannot put it ahead of the forward events.
-    const closed = new Promise<void>((resolve) => res.once("close", () => resolve()));
+    const closed = responseClosed(res);
 
+    if (method === "GET" && pool && (res.destroyed || req.socket.destroyed)) {
+      counters.aborted++;
+      options.emit({ nonce, kind: "BOUNDARY_ABORTED" });
+      return;
+    }
     let headers: Record<string, string> | null = null;
     let baTag = "";
-    // Refuse before signing. No asynchronous gap between checking and dispatch.
-    if (method === "GET" && pool && !pool.available()) {
-      sendStatus(res, 503, "refused");
-    } else try {
+    try {
       const issued = issueBa(baIssuer, outcome.pb);
       baTag = issued.tag;
       counters.appProofsIssued++;
@@ -182,7 +184,7 @@ export function createBoundary(options: BoundaryOptions): Boundary {
     } catch {
       sendStatus(res, 503, "refused");
     }
-    if (headers !== null) await forward(res, nonce, outcome.hop, outcome.pbTag, baTag, outcome.request.method, outcome.request.target, headers, outcome.body);
+    if (headers !== null) await forward(res, closed, nonce, outcome.hop, outcome.pbTag, baTag, outcome.request.method, outcome.request.target, headers, outcome.body);
     await closed;
     if (res.writableFinished) { counters.responded++; options.emit({ nonce, kind: "BOUNDARY_RESPONDED", status: res.statusCode }); }
     else { counters.aborted++; options.emit({ nonce, kind: "BOUNDARY_ABORTED" }); }
@@ -190,52 +192,40 @@ export function createBoundary(options: BoundaryOptions): Boundary {
 
   /** A request of a fenced segment: the uniform refusal answer, no event and no forward. Synchronous with the admission check. */
   function refuseFenced(res: http.ServerResponse): void {
-    if (res.writableEnded || res.destroyed) return;
+    if (res.writableEnded || res.destroyed || res.req.socket.destroyed) return;
     res.writeHead(403, { "content-length": 0, connection: "close", "x-ba0-outcome": "refused" });
     res.end();
   }
 
   function sendStatus(res: http.ServerResponse, status: number, label: string): void {
-    if (res.writableEnded || res.destroyed) return;
+    if (res.writableEnded || res.destroyed || res.req.socket.destroyed) return;
     res.writeHead(status, { "content-length": 0, "x-ba0-outcome": label, "cache-control": "no-store" });
     res.end();
   }
 
-  function forward(res: http.ServerResponse, nonce: string, hop: number, pbTag: string, baTag: string, method: string, path: string, headers: Record<string, string>, body: Buffer): Promise<void> {
-    return new Promise<void>((resolve) => {
-      let settled = false;
-      const fail = (kind: EgressErrorKind) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        counters.forwardFailed++;
-        forwardFailedByKind[kind]++;
-        options.emit({ nonce, kind: "BOUNDARY_FORWARD_FAILED", forwardError: kind });
-        sendStatus(res, kind === "timeout" ? 504 : 502, "forward_failed");
-        resolve();
-      };
-      const agent = method === "GET" && pool ? pool : oneShot;
-      const upstreamRequest = http.request({ host: upstream.host, port: upstream.port, method, path, headers, agent }, (upstreamResponse) => {
-        receiveRelayBody(upstreamResponse, MAX_RESPONSE_BYTES, payload => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          const status = upstreamResponse.statusCode ?? 502;
-          counters.forwardResponded++;
-          options.emit({ nonce, kind: "BOUNDARY_FORWARD_RESPONDED", status });
-          const relayed: Record<string, string | number> = {};
-          for (const [name, value] of Object.entries(upstreamResponse.headers)) if (RELAY_RESPONSE_HEADERS.has(name) && typeof value === "string") relayed[name] = value;
-          relayed["content-length"] = payload.length;
-          if (!res.destroyed) { res.writeHead(status, relayed); payload.end(res); }
-          resolve();
-        }, fail);
-      });
-      const timer = setTimeout(() => { upstreamRequest.destroy(); fail("timeout"); }, options.limits.forwardTimeoutMs);
-      upstreamRequest.on("error", (error) => fail(forwardErrorKind(error)));
+  async function forward(res: http.ServerResponse, closed: Promise<void>, nonce: string, hop: number, pbTag: string, baTag: string, method: string, path: string, headers: Record<string, string>, body: Buffer): Promise<void> {
+    const reads = method === "GET" ? pool : undefined;
+    const result = await relayRequest({
+      host: upstream.host, port: upstream.port, method, path, headers, agent: reads ?? oneShot,
+    }, body, MAX_RESPONSE_BYTES, options.limits.forwardTimeoutMs, reads ? closed : undefined, () => {
       counters.relayed++;
       options.emit({ nonce, kind: "BOUNDARY_FORWARDED", hop, pbTag, baTag });
-      upstreamRequest.end(body.length === 0 ? undefined : body);
     });
+    if (!result.ok) {
+      counters.forwardFailed++;
+      forwardFailedByKind[result.kind]++;
+      options.emit({ nonce, kind: "BOUNDARY_FORWARD_FAILED", forwardError: result.kind });
+      if (result.kind !== "cancelled") sendStatus(res, result.kind === "timeout" ? 504 : 502, "forward_failed");
+      return;
+    }
+    const { response, payload } = result;
+    const status = response.statusCode ?? 502;
+    counters.forwardResponded++;
+    options.emit({ nonce, kind: "BOUNDARY_FORWARD_RESPONDED", status });
+    const relayed: Record<string, string | number> = {};
+    for (const [name, value] of Object.entries(response.headers)) if (RELAY_RESPONSE_HEADERS.has(name) && typeof value === "string") relayed[name] = value;
+    relayed["content-length"] = payload.length;
+    if (!res.destroyed && !res.req.socket.destroyed) { res.writeHead(status, relayed); payload.end(res); }
   }
 
   return {
@@ -243,8 +233,14 @@ export function createBoundary(options: BoundaryOptions): Boundary {
       server.once("error", reject);
       server.listen(0, "127.0.0.1", () => { server.off("error", reject); resolve((server.address() as AddressInfo).port); });
     }),
+    drainPrivate: () => pool ? owners.drain() : Promise.resolve(),
     close: () => new Promise<void>((resolve) => {
-      server.close(() => { pool?.destroy(); oneShot.destroy(); resolve(); });
+      server.close(() => {
+        clearTimeout(timeout);
+        pool?.destroy();
+        oneShot.destroy();
+        void owners.drain().then(resolve);
+      });
       const timeout = setTimeout(() => { for (const socket of sockets) socket.destroy(); }, 1_000);
       timeout.unref();
       server.closeIdleConnections();

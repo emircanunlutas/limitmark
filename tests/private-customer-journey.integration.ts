@@ -394,12 +394,16 @@ async function run(state: PgLabState, output: string) {
     const otherClient = syntheticTlsCertificate("other-staging-client");
     const ingressTls = syntheticTlsCertificate();
     const password = randomBytes(32).toString("base64url");
+    const secondPassword = randomBytes(32).toString("base64url");
     const audit: AuditEvent[] = [];
     const ingressPort = await unusedPort();
     const profile = await startCustomerJourney({
       browserPort: await unusedPort(), ingressPort, browserTls, gatewayTls: { ...gatewayTls, ca: ingressTls.cert },
       ingressTls: { ...ingressTls, ca: [gatewayTls.cert, otherClient.cert] },
-      credentials: visitorCredentials(JSON.stringify({ customer: createHash("sha256").update(password).digest("hex") })),
+      credentials: visitorCredentials(JSON.stringify({
+        customer: createHash("sha256").update(password).digest("hex"),
+        independent: createHash("sha256").update(secondPassword).digest("hex"),
+      })),
       audit: event => { audit.push(event); }, runtimeUrl: runtimeUrl(state), proof: state.proofToken, evidenceDirectory: output,
     });
     const observations: Observation[] = [];
@@ -428,6 +432,25 @@ async function run(state: PgLabState, output: string) {
         await page.waitForURL(profile.origin + "/test-talep-et");
         await page.locator("form.request-form").waitFor();
         await page.waitForFunction(() => document.documentElement.style.getPropertyValue("--header-offset"));
+
+        // A different browser identity renders its own form through the same
+        // pools. Never write either submission identity to evidence or errors.
+        const other = await browser.newContext({ httpCredentials: {
+          username: "independent", password: secondPassword, origin: profile.origin,
+        } });
+        try {
+          const independent = await other.newPage();
+          independent.on("response", response => {
+            observations.push({ label: "independent-read", status: response.status(), receipt: response.headers()[RECEIPT_HEADER] });
+          });
+          await independent.goto(profile.origin + "/test-talep-et");
+          const selector = 'input[name="' + submissionTokenField + '"]';
+          const original = await page.locator(selector).inputValue();
+          const separate = await independent.locator(selector).inputValue();
+          assert(original.length === 43 && separate.length === 43 && original !== separate, "form identities must be independent");
+          assert.equal(await independent.locator("#name").inputValue(), "");
+          assert(observations.some(row => row.label === "independent-read" && row.receipt));
+        } finally { await other.close(); }
 
         const submit = page.getByRole("button", { name: "Talebi Gönder" });
         await submit.click();
@@ -537,7 +560,9 @@ async function run(state: PgLabState, output: string) {
       assert.equal(row.harness.at(-1)?.status, observation.status);
       const gate = audit.find(event => event.kind === "ingress_response" && event.receipt === observation.receipt);
       assert(gate && gate.status === observation.status);
-      assert(audit.some(event => event.id === gate.id && event.kind === "visitor_authorized" && event.visitor === "customer"));
+      const visitor = observation.label === "independent-read" ? "independent" : "customer";
+      if (visitor === "independent") assert.equal(observation.status, 200);
+      assert(audit.some(event => event.id === gate.id && event.kind === "visitor_authorized" && event.visitor === visitor));
       assert(audit.some(event => event.id === gate.id && event.kind === "delivery_finished"));
       if (observation.label === "customer-submit") {
         assert(row.plane.some(event => event.kind === "L2_DECIDED" && event.lane === "credited" && event.outcome === "admitted"));

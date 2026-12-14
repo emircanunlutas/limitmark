@@ -22,7 +22,7 @@ test("private staging gates the complete origin and records ingress outcomes sep
     const ingress = createServer({ ...ingressTls, ca: gatewayTls.cert, requestCert: true, rejectUnauthorized: true }, (req, res) => {
       paths.push(req.url!);
       ingressSockets.add(req.socket.remotePort);
-      assert.deepEqual(req.headers, { host: "127.0.0.1:" + ingressPort, connection: "keep-alive" });
+      assert.deepEqual(req.headers, { host: "127.0.0.1:" + ingressPort, "x-limitmark-early-receipt": "1", connection: "keep-alive" });
       res.writeHead(req.url === "/admin" ? 404 : 200, {
         "content-type": "text/plain", "cache-control": "public, max-age=3600", etag: '"private"',
         "x-limitmark-receipt": receipt,
@@ -66,7 +66,7 @@ test("private staging gates the complete origin and records ingress outcomes sep
         const req = request({
           ca: browserTls.cert, hostname: "127.0.0.1", port, path, method, agent: pool,
           headers: authorized ? { authorization: authorized === true ? authorization : authorized,
-            "x-forwarded-for": "ignored", "if-none-match": '"private"' } : {},
+            "x-forwarded-for": "ignored", "x-limitmark-early-receipt": "spoof", "if-none-match": '"private"' } : {},
         }, res => {
           let body = "";
           res.setEncoding("utf8").on("data", chunk => { body += chunk; });
@@ -321,6 +321,23 @@ test("private staging releases and records a queued response that was answered b
   } finally {
     await staging.close();
   }
+});
+
+test("a final receipt cannot replace the reservation or deliver another read", async () => {
+  const receipt = "00000000-0000-0000-0000-000000000001.r1";
+  const staging = await startStaging((_req, res) => {
+    res.writeEarlyHints({ link: "</>; rel=canonical", "x-limitmark-receipt": receipt });
+    res.writeHead(200, { "x-limitmark-receipt": receipt + "2" });
+    res.end("unassociated bytes");
+  });
+  try {
+    const data = await staging.raw(staging.get("/", "Connection: close\r\n"));
+    assert.deepEqual(staging.statuses(data), [502]);
+    assert(!data.includes("unassociated") && !data.includes(receipt));
+    await staging.gateway.drainAudit();
+    assert.deepEqual(staging.audit.map(event => event.kind), ["visitor_authorized", "upstream_failure"]);
+    assert.equal(staging.audit.at(-1)?.receipt, receipt);
+  } finally { await staging.close(); }
 });
 
 test("private staging records an abandoned request's ingress failure and releases it", async () => {

@@ -411,11 +411,12 @@ def gateway_window(m, path, routes):
             if kind in pending[ident]["kinds"]:
                 raise ValueError("repeated gateway event")
             pending[ident]["kinds"].add(kind)
-        if kind == "ingress_response" and (receipt := row.get("receipt")) is not None:
+        if kind in {"ingress_response", "delivery_reset", "upstream_failure"} and (receipt := row.get("receipt")) is not None:
             if receipt in gateway_receipts:
                 raise ValueError("duplicate gateway receipt")
             gateway_receipts.add(receipt)
-        if kind in {"gateway_refused", "gateway_cancelled", "upstream_failure", "ingress_response"}:
+        if kind in {"gateway_refused", "gateway_cancelled", "upstream_failure", "ingress_response"} or (
+                kind == "delivery_reset" and row.get("receipt")):
             state = pending.get(ident, {})
             route = routes.get(row.get("receipt"), "unknown")
             status = http_status(row.get("status"))

@@ -42,6 +42,7 @@ function main(): void {
         // The fence is applied and reported at the instant the message is handled; the drain then delivers every earlier event first.
         const fence = parseFence(raw.fence);
         const report = fence === null ? null : finality.fence(fence);
+        if (raw.fence === undefined) await boundary.drainPrivate();
         const drained = await channel.drain(3_000);
         send({ type: "fin_result", drained, channel: channel.stats(), stats: boundary.stats(), ...(report !== null && { finality: report }) });
       } else if (raw.type === "stop") {

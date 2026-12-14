@@ -192,6 +192,32 @@ test("a valid Plane proof cannot authorize a write beyond the Boundary's local r
     assert.equal(s.origin.appStats().stateMutations, 0);
     assert.deepEqual(validateLifecycle(view, true), []);
     assert.deepEqual(validateOriginLineage(view, true), []);
+    const busy: LifecycleView = {
+      ...view, harness: [{ kind: "SENT" }, { kind: "CLIENT_COMPLETED", result: "response", status: 503 }],
+      plane: view.plane.map(event => event.status ? { ...event, status: 503 } : event),
+      boundary: view.boundary!.map(event => event.kind === "BOUNDARY_REJECTED" ? { ...event, reason: "ob.read_pool_full" }
+        : event.status ? { ...event, status: 503 } : event),
+    };
+    assert.deepEqual(validateLifecycle(busy, true), []);
+    assert.deepEqual(validateOriginLineage(busy, true), []);
+    for (const patch of [{ pbTag: "wrong" }, { hop: -1 }, { seq: 0 }, { baTag: "unexpected" },
+      { reason: "ob.signature_invalid" }, { kind: "BOUNDARY_ADMITTED", reason: undefined }] as const) {
+      const broken = { ...busy, boundary: busy.boundary!.map(event => event.kind === "BOUNDARY_REJECTED" ? { ...event, ...patch } : event) };
+      assert.ok(validateLifecycle(broken, true).some(anomaly => anomaly.detail === "ORIGIN_RECEIVED"));
+    }
+    const exhausted: LifecycleView = {
+      ...busy, boundary: [],
+      plane: busy.plane.map(event => event.kind === "EGRESS_RESPONDED"
+        ? { ...event, kind: "EGRESS_FAILED", status: undefined, egressError: "busy" } : event),
+    };
+    assert.deepEqual(validateLifecycle(exhausted, true), []);
+    assert.ok(validateLifecycle({ ...exhausted, boundary: busy.boundary }, true).some(event => event.code === "impossible_order"));
+    assert.ok(validateLifecycle({ ...exhausted, plane: exhausted.plane.filter(event => event.kind !== "PROOF_ISSUED") }, true)
+      .some(event => event.detail.includes("without PB")));
+    const cancelled: LifecycleView = {
+      ...exhausted, plane: exhausted.plane.map(event => event.kind === "EGRESS_FAILED" ? { ...event, egressError: "cancelled" } : event),
+    };
+    assert.ok(validateLifecycle(cancelled, true).some(event => event.detail.includes("without INGRESS_ABORTED")));
     const misbound = { ...view, boundary: view.boundary?.map(event => event.kind === "BOUNDARY_REJECTED" ? { ...event, hop: 1 } : event) };
     assert.ok(validateLifecycle(misbound, true).some(anomaly => anomaly.detail === "ORIGIN_RECEIVED"));
     assert.ok(validateOriginLineage(misbound, true).some(anomaly => anomaly.code === "boundary_rejected_plane_egress"));
@@ -360,5 +386,5 @@ test("the boundary has no fail-open construction: it needs a fixed loopback app 
   for (const appPort of [0, -1, 65_536, 1.5, Number.NaN]) assert.throws(() => createBoundary({ ...base, appPort }), /fixed 127\.0\.0\.1 port/);
   assert.throws(() => importPublicKey("not a key"));
   const boundary = createBoundary({ ...base, appPort: 9 });
-  assert.deepEqual(Object.keys(boundary).sort(), ["close", "listen", "stats"], "no pass-through, health or admin surface");
+  assert.deepEqual(Object.keys(boundary).sort(), ["close", "drainPrivate", "listen", "stats"], "no pass-through, health or admin surface");
 });

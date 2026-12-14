@@ -13,6 +13,7 @@ import { newNonce } from "../client";
 import type { Collector, RequestMeta } from "../collector";
 
 export const RECEIPT_HEADER = "x-limitmark-receipt";
+export const EARLY_RECEIPT_HEADER = "x-limitmark-early-receipt";
 const LOOPBACK = "127.0.0.1";
 const MAX_IN_FLIGHT = 16;
 const RESPONSE_DEADLINE_MS = 8_000;
@@ -220,6 +221,15 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
     completions.add(onSocketClose);
     function onSocketClose() {
       if (!res.writableFinished) complete({ result: "reset" });
+    }
+    // Advertise a reservation only to an opted-in mTLS caller, after the
+    // Plane has opened its evidence stream. This is never a final response.
+    if (!post && req.headers[EARLY_RECEIPT_HEADER] === "1") {
+      upstream.once("information", info => {
+        if (info.statusCode === 102 && !completed && !answer && !res.destroyed && !socket.destroyed) {
+          res.writeEarlyHints({ link: "</>; rel=canonical", [RECEIPT_HEADER]: receipt });
+        }
+      });
     }
     upstream.once("error", () => fail("error"));
     if (post) {

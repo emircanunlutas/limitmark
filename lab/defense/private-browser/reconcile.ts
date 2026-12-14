@@ -82,6 +82,10 @@ const rowSchema = z.object({
   seq: countSchema.optional(),
   hop: countSchema.nullable().optional(),
   pb: z.string().nullable().optional(),
+  ba: z.string().nullable().optional(),
+  skip: z.string().optional(),
+  fstage: z.string().nullable().optional(),
+  egress: z.string().nullable().optional(),
 });
 
 const PLANE_NOT_PROXIED = ["L1_REJECTED", "L1_SHED", "L1_ERROR", "EGRESS_FAILED", "INGRESS_ABORTED"] as const;
@@ -168,18 +172,36 @@ export function reconcilePrivateBrowser(summaryInput: unknown, journal: Buffer, 
         && sameKinds(kinds("a"), APP_COMPLETED_READ) && find("a", "APP_COMPLETED")?.status === status && kinds("o").length === 0) {
       return { rid, scenario: sent.scn, status, decision: "application-response" };
     }
-    if (passed && status === 403 && sameKinds(planeKinds, PLANE_SCOPE_REFUSAL, true) && sameKinds(boundaryKinds, BOUNDARY_SCOPE_REFUSAL, true)
+    const skip = find("p", "L2_ENROLL_SKIPPED");
+    const expectedPlane = (egress: string, skipReason: string) => {
+      const expected: string[] = [...PLANE_SCOPE_REFUSAL];
+      expected[7] = egress;
+      if (skip?.skip === (lane === "degraded" ? "degraded" : skipReason)) expected.splice(8, 0, "L2_ENROLL_SKIPPED");
+      let last = -1;
+      return sameKinds(planeKinds, expected, true) && rows.filter(row => row.src === "p").every(row => {
+        if (row.seq === undefined || row.seq <= last || row.fstage != null) return false;
+        last = row.seq;
+        return true;
+      });
+    };
+    if (status === 503 && client.outcome === "egress_failed" && (lane === "admitted" || lane === "degraded")
+        && expectedPlane("EGRESS_FAILED", "upstream_failed") && find("p", "EGRESS_FAILED")?.egress === "busy"
+        && find("p", "PROOF_ISSUED")?.pb && rows.every(row => (row.src === "p" || row.src === "h") && row.ba == null)) {
+      return { rid, scenario: sent.scn, status, decision: "plane-read-pool-full" };
+    }
+    if (passed && (status === 403 || status === 503) && expectedPlane("EGRESS_RESPONDED", "status_not_200") && sameKinds(boundaryKinds, BOUNDARY_SCOPE_REFUSAL, true)
         && kinds("a").length === 0 && kinds("o").length === 0) {
       const arrived = find("b", "BOUNDARY_ARRIVED");
       const refused = find("b", "BOUNDARY_REJECTED");
       const response = find("b", "BOUNDARY_RESPONDED");
       const attempted = find("p", "EGRESS_ATTEMPTED");
       const proof = find("p", "PROOF_ISSUED");
-      if (refused?.reason === "ob.read_scope_denied" && attempted?.seq !== undefined && refused.hop === attempted.seq
+      if (refused?.reason === (status === 403 ? "ob.read_scope_denied" : "ob.read_pool_full")
+          && !rows.some(row => row.ba != null) && attempted?.seq !== undefined && refused.hop === attempted.seq
           && proof?.pb && refused.pb === proof.pb && response?.status === status
           && arrived?.seq !== undefined && refused.seq !== undefined && response.seq !== undefined
           && arrived.seq < refused.seq && refused.seq < response.seq) {
-        return { rid, scenario: sent.scn, status, decision: "boundary-read-scope-refusal", reason: refused.reason };
+        return { rid, scenario: sent.scn, status, decision: status === 403 ? "boundary-read-scope-refusal" : "boundary-read-pool-full", reason: refused.reason };
       }
     }
     const rejected = find("p", "L1_REJECTED");

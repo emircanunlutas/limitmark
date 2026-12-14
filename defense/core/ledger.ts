@@ -34,7 +34,7 @@ export const PLANE_EVENT_KINDS = [
 ] as const;
 export type PlaneEventKind = (typeof PLANE_EVENT_KINDS)[number];
 
-export const EGRESS_ERROR_KINDS = ["refused", "reset", "timeout", "error"] as const;
+export const EGRESS_ERROR_KINDS = ["refused", "reset", "timeout", "error", "busy", "cancelled"] as const;
 export type EgressErrorKind = (typeof EGRESS_ERROR_KINDS)[number];
 
 export type TerminalOutcome = "rejected" | "shed" | "error" | "proxied" | "egress_failed" | "client_aborted";
@@ -321,7 +321,7 @@ export function planeStatusFor(view: LifecycleView): number | null {
     if (decided && (decided.outcome === "shed" || decided.outcome === "error")) return 503;
   }
   const failed = view.plane.find((event) => event.kind === "EGRESS_FAILED");
-  if (failed) return failed.egressError === "timeout" ? 504 : 502;
+  if (failed) return failed.egressError === "timeout" ? 504 : failed.egressError === "busy" ? 503 : 502;
   const responded = view.plane.find((event) => event.kind === "EGRESS_RESPONDED");
   return responded?.status ?? null;
 }
@@ -353,20 +353,21 @@ const OUTCOME_HEADER_VALUE: Readonly<Record<TerminalOutcome, string>> = {
   rejected: "rejected", shed: "shed", error: "error", proxied: "proxied", egress_failed: "egress_failed", client_aborted: "client_aborted",
 };
 
-/** A read-scope refusal must identify the verified Plane proof and terminate before App activity. */
-export function boundaryReadScopeRefused(view: LifecycleView): boolean {
+/** A local read policy or resource refusal must identify the verified Plane proof and terminate before App activity. */
+export function boundaryReadRefused(view: LifecycleView): boolean {
   const { boundary, app, origin, plane } = view;
   if (boundary?.length !== 3 || app?.length !== 0 || origin.length !== 0) return false;
   const [arrived, refused, terminal] = boundary;
-  if (arrived.kind !== "BOUNDARY_ARRIVED" || refused.kind !== "BOUNDARY_REJECTED" || refused.reason !== "ob.read_scope_denied"
+  const status = refused.reason === "ob.read_scope_denied" ? 403 : refused.reason === "ob.read_pool_full" ? 503 : null;
+  if (!status || arrived.kind !== "BOUNDARY_ARRIVED" || refused.kind !== "BOUNDARY_REJECTED" || boundary.some(event => event.baTag !== undefined)
       || !(arrived.seq < refused.seq && refused.seq < terminal.seq)) return false;
   const attempted = plane.find(event => event.kind === "EGRESS_ATTEMPTED");
   const issued = plane.find(event => event.kind === "PROOF_ISSUED");
   if (attempted === undefined || issued?.pbTag === undefined || refused.hop !== attempted.seq || refused.pbTag !== issued.pbTag) return false;
   const response = plane.find(event => event.kind === "EGRESS_RESPONDED");
   return response === undefined
-    ? terminal.kind === "BOUNDARY_ABORTED" || (terminal.kind === "BOUNDARY_RESPONDED" && terminal.status === 403)
-    : terminal.kind === "BOUNDARY_RESPONDED" && terminal.status === 403 && response.status === 403;
+    ? terminal.kind === "BOUNDARY_ABORTED" || (terminal.kind === "BOUNDARY_RESPONDED" && terminal.status === status)
+    : terminal.kind === "BOUNDARY_RESPONDED" && terminal.status === status && response.status === status;
 }
 
 /**
@@ -470,10 +471,26 @@ export function validateLifecycle(view: LifecycleView, final: boolean): Anomaly[
     const responded = view.plane.find((event) => event.kind === "EGRESS_RESPONDED");
     if (responded) {
       if (received.length === 0) {
-        if (!boundaryRefusedBeforeApp(view, attempted, responded) && !boundaryReadScopeRefused(view)) add("missing_transition", "ORIGIN_RECEIVED");
+        if (!boundaryRefusedBeforeApp(view, attempted, responded) && !boundaryReadRefused(view)) add("missing_transition", "ORIGIN_RECEIVED");
       }
       else if (finished.length === 0) add("missing_transition", "ORIGIN_COMPLETED");
       else if (finished[0].kind === "ORIGIN_COMPLETED" && finished[0].status !== responded.status) add("origin_status_mismatch", `${finished[0].status}>${responded.status}`);
+    }
+    const failed = view.plane.find(event => event.kind === "EGRESS_FAILED");
+    if (failed?.egressError === "busy" || failed?.egressError === "cancelled") {
+      if (failed.failStage || !view.plane.find(event => event.kind === "PROOF_ISSUED")?.pbTag) {
+        add("missing_transition", "private read failure without PB");
+      }
+      if (failed.egressError === "busy" && (view.boundary?.length || view.app?.length || view.origin.length)) {
+        add("impossible_order", "busy Plane dispatched a read");
+      }
+      if (failed.egressError === "cancelled" && !view.plane.some(event => event.kind === "INGRESS_ABORTED")) {
+        add("missing_transition", "cancelled read without INGRESS_ABORTED");
+      }
+    }
+    if (view.boundary?.some(event => event.kind === "BOUNDARY_FORWARD_FAILED" && event.forwardError === "cancelled")
+        && !view.boundary.some(event => event.kind === "BOUNDARY_ABORTED")) {
+      add("missing_transition", "cancelled forward without BOUNDARY_ABORTED");
     }
     const planeStatus = planeStatusFor(view);
     const responseEvent = view.plane.find((event) => event.kind === "INGRESS_RESPONDED");

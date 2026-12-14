@@ -25,6 +25,11 @@ async function main() {
       process.exitCode = 1;
     },
   });
+  let stop!: (reason: string) => void;
+  const stopped = new Promise<string>(resolve => { stop = resolve; });
+  const onSignal = () => stop("operator");
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
   try {
     const profile = await startCustomerJourney({
       browserPort: Number(browserPort), ingressPort: Number(ingressPort), runtimeUrl, proof, credentials, evidenceDirectory,
@@ -33,11 +38,6 @@ async function main() {
       ingressTls: { cert: tls("server.crt"), key: tls("server.key"), ca: tls("client-ca.crt") },
       audit: writer.append,
     });
-    let stop!: (reason: string) => void;
-    const stopped = new Promise<string>(resolve => { stop = resolve; });
-    const onSignal = () => stop("operator");
-    process.on("SIGINT", onSignal);
-    process.on("SIGTERM", onSignal);
     const timer = setTimeout(() => stop("window-ended"), WINDOW_MS);
     const watch = setInterval(() => { if (profile.chain.exited) stop("service-exited"); }, WATCH_INTERVAL_MS);
     console.log("Protected customer journey listening on " + profile.origin + " (run " + profile.runId + ")");
@@ -48,13 +48,8 @@ async function main() {
     } finally {
       clearTimeout(timer);
       clearInterval(watch);
-      try {
-        result = await profile.close();
-        await writer.close();
-      } finally {
-        process.off("SIGINT", onSignal);
-        process.off("SIGTERM", onSignal);
-      }
+      result = await profile.close();
+      await writer.close();
     }
     const summary = {
       schema: "private-customer-journey-v2", runId: profile.runId, reason,
@@ -68,6 +63,8 @@ async function main() {
     if (!summary.complete) process.exitCode = 1;
   } finally {
     await writer.close();
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
   }
 }
 

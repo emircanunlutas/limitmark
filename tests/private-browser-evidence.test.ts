@@ -45,30 +45,54 @@ const journal = encode(fixture);
 const summary = sealed(journal);
 const observations = [{ receipt: runId + ".r1", status: 200 }, { receipt: runId + ".r2", status: 404 }];
 
-test("classifies a scoped Boundary refusal only with matching proof and no downstream activity", () => {
+for (const [status, reason, decision] of [[403, "ob.read_scope_denied", "boundary-read-scope-refusal"],
+  [503, "ob.read_pool_full", "boundary-read-pool-full"]] as const) test(`classifies ${reason} only with matching proof and no downstream activity`, () => {
   const tag = "c".repeat(16);
   const rows = fixture.filter(row => row.rid !== "r1" || row.src === "p" || row.src === "h").map(row => {
     if (row.rid !== "r1") return row;
     if (row.k === "PROOF_ISSUED") return { ...row, pb: tag };
-    return row.status === 200 ? { ...row, status: 403 } : row;
+    return row.status === 200 ? { ...row, status } : row;
   }).concat([
     { src: "b", rid: "r1", seq: 1, k: "BOUNDARY_ARRIVED" },
-    { src: "b", rid: "r1", seq: 2, k: "BOUNDARY_REJECTED", hop: 6, pb: tag, reason: "ob.read_scope_denied" },
-    { src: "b", rid: "r1", seq: 3, k: "BOUNDARY_RESPONDED", status: 403 },
+    { src: "b", rid: "r1", seq: 2, k: "BOUNDARY_REJECTED", hop: 6, pb: tag, reason },
+    { src: "b", rid: "r1", seq: 3, k: "BOUNDARY_RESPONDED", status },
   ]);
   const decisionFor = (input: Row[]) => {
     const bytes = encode(input);
-    return reconcilePrivateBrowser(sealed(bytes), bytes, [{ receipt: observations[0].receipt, status: 403 }]).matches[0].decision;
+    return reconcilePrivateBrowser(sealed(bytes), bytes, [{ receipt: observations[0].receipt, status }]).matches[0].decision;
   };
-  assert.equal(decisionFor(rows), "boundary-read-scope-refusal");
+  assert.equal(decisionFor(rows), decision);
   for (const changed of [
     rows.filter(row => row.k !== "PROOF_ISSUED"),
+    rows.map(row => row.k === "BOUNDARY_REJECTED" ? { ...row, ba: tag } : row),
+    rows.map(row => row.k === "BOUNDARY_RESPONDED" ? { ...row, seq: 1 } : row),
+    rows.map(row => row.k === "BOUNDARY_RESPONDED" ? { ...row, status: 502 } : row),
     rows.map(row => row.k === "BOUNDARY_REJECTED" ? { ...row, hop: 7 } : row),
     rows.map(row => row.k === "BOUNDARY_REJECTED" ? { ...row, reason: "ob.proof_malformed" } : row),
     rows.map(row => row.k === "BOUNDARY_REJECTED" ? { ...row, pb: "d".repeat(16) } : row),
     rows.concat({ src: "a", rid: "r1", seq: 1, k: "APP_ADMITTED" }),
     rows.concat({ src: "b", rid: "r1", seq: 4, k: "APP_PROOF_ISSUED" }),
   ]) assert.equal(decisionFor(changed), "other-plane-response");
+});
+
+test("a Plane pool refusal is post-proof, pre-dispatch and cannot mask signing failure", () => {
+  const rows: Row[] = fixture.filter(row => row.rid !== "r1" || row.src === "p" || row.src === "h").map(row => {
+    if (row.rid !== "r1") return row;
+    if (row.k === "PROOF_ISSUED") return { ...row, pb: "c".repeat(16) };
+    if (row.k === "EGRESS_RESPONDED") return { ...row, k: "EGRESS_FAILED", egress: "busy", status: null };
+    return row.status === 200 ? { ...row, status: 503, outcome: "egress_failed" } : row;
+  });
+  const classify = (input: Row[]) => {
+    const bytes = encode(input);
+    return reconcilePrivateBrowser(sealed(bytes), bytes, [{ receipt: observations[0].receipt, status: 503 }]).matches[0].decision;
+  };
+  assert.equal(classify(rows), "plane-read-pool-full");
+  for (const broken of [
+    rows.filter(row => row.k !== "PROOF_ISSUED"),
+    rows.map(row => row.k === "EGRESS_FAILED" ? { ...row, fstage: "sign" } : row),
+    rows.map(row => row.k === "EGRESS_FAILED" ? { ...row, egress: "error" } : row),
+    rows.concat({ src: "b", rid: "r1", seq: 1, k: "BOUNDARY_ARRIVED" }),
+  ]) assert.equal(classify(broken), "other-plane-response");
 });
 
 test("joins independent client receipts across out-of-order defensive streams", () => {
