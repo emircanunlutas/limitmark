@@ -3,9 +3,30 @@ import { readFileSync, writeFileSync } from "node:fs";
 const datasource = { type: "prometheus", uid: "p32r-prometheus" };
 const run = 'run=~"$run",data_mode=~"$data_mode"';
 const query = (name, labels) => "p32r_" + name + "{" + run + (labels ? "," + labels : "") + "}";
-const newer = (source, sourceLabels = "") =>
-  "(time() - " + query("source_timestamp_seconds", 'source="' + source + '"' + sourceLabels) + " < 30)";
-const fresh = (expr, source) => "(" + expr + ") and on(run,data_mode,instance,stage) " + newer(source);
+// Evaluate age on every query. A stopped writer can leave an indefinitely
+// scrapeable textfile with a successful parse bit and old timestamps.
+const identity = "on(run,data_mode,instance,job,stage)";
+const live = (source) => {
+  const labels = 'stage="sample",data_mode="live",job="p32r-exporter"';
+  const stamp = query("source_timestamp_seconds", labels + ',source="' + source + '"');
+  const converted = query("converter_timestamp_seconds", labels);
+  const parsed = query("source_ok", labels + ',source="' + (source === "sampler" ? "live-sample" : source) + '"');
+  const check = [
+    "(" + parsed + " == 1)",
+    "(time() - " + stamp + " < 15)",
+    "(" + stamp + " <= " + identity + " " + converted + ")",
+    "(time() - " + converted + " >= 0)",
+    "(time() - " + converted + " < 15)",
+    "(time() - timestamp(" + converted + ") >= 0)",
+    "(time() - timestamp(" + converted + ") < 10)",
+  ].join(" and " + identity + " ");
+  return "(" + check + ' and on(instance,job) (up{job="p32r-exporter"} == 1)' +
+    ' and on(instance,job) (node_textfile_scrape_error{job="p32r-exporter"} == 0))';
+};
+const fresh = (expr, source) => "(" + expr + ") and " + identity + " " + live(source);
+const health = (source) => live(source) + " or " + identity +
+  ' (0 * ' + query("converter_timestamp_seconds", 'stage="sample",data_mode="live",job="p32r-exporter"') + ')';
+
 const sample = (name, labels) => fresh(query(name, labels), "sampler");
 const rate = (name, labels) => fresh("rate(" + query(name, labels) + "[30s])", "sampler");
 const age = (name) => "time() - " + query(name);
@@ -75,7 +96,7 @@ const inventory = {
         ['process_resident_memory_bytes{job=~"p32r-ops|p32r-exporter"}', "{{job}} {{role}} RSS"],
         [query("converter_peak_rss_bytes"), "{{stage}} converter peak RSS"],
       ]],
-      ["Observed fsync-probe p99", "s", query("fsync_probe_p99_seconds"), "{{role}}", "Optional commissioning measurement. Gateway fsync timing has no export in the baseline."],
+      ["Observed fsync-probe p99", "s", fresh(query("fsync_probe_p99_seconds"), "commissioning"), "{{role}}", "Optional commissioning measurement. Gateway fsync timing has no export in the baseline."],
     ],
   },
   integrity: {
@@ -83,19 +104,20 @@ const inventory = {
     panels: [
       ["Evidence and converter age", "s", [[age("source_timestamp_seconds"), "{{source}} {{stage}}"], [age("converter_timestamp_seconds"), "{{stage}} converter"]], "", "Historical imports show the age of the original evidence. Negative age can reveal clock skew."],
       ["Source parse and scrape state", "short", [
-        [query("source_ok"), "{{source}} {{window}} valid"],
+        [query("source_ok"), "{{source}} {{window}} parsed"],
         ['up{job=~"p32r-exporter|p32r-ops"}', "{{job}} {{role}} up"],
         ['node_textfile_scrape_error{job="p32r-exporter"}', "{{role}} textfile error"],
-      ], "", "Missing metrics remain gaps. A parse failure or scrape error is visible where an explicit signal exists."],
+      ], "", "Parse success does not establish freshness. Check Current live inputs. Missing series are unavailable."],
+      ["Current live inputs", "short", [[health("sampler"), "Sampler {{run}} {{instance}}"], [health("chain"), "Chain {{run}} {{instance}}"]], "", "Only 1 means fresh at evaluation. Zero or no series means unavailable. Read the age panel for clock skew and historical imports."],
       ["Generator accountability and normal closeout", "short", [[query("generator_schedule_accounted"), "{{window}} accounted"], [query("generator_normal_closeout"), "{{window}} completed"]]],
       ["Audit volume and evidence chain", "bytes", [[sample("gateway_audit_bytes"), "Gateway audit"], [fresh(query("chain_bytes"), "chain"), "Chain bytes"]]],
       ["Chain segment progression and anomalies", "short", [[fresh(query("chain_segments"), "chain"), "Store segments"], [fresh(query("chain_events"), "chain"), "{{event}}"], [fresh(query("chain_stream_events"), "chain"), "{{stream}} {{event}}"]]],
       ["Finality violation latch", "short", query("finality_violation"), "Violation marker present"],
       ["Receipt coverage and status disagreements", "short", query("reconciliation"), "{{finding}}", "Counts from the existing bidirectional receipt verifier, including directories lacking summaries."],
       ["Independent database comparison", "short", query("database_reconciliation"), "{{finding}}", "Emitted only when an independent comparison record exists."],
-      ["Clock offset and lease remaining", "s", [[query("clock_absolute_offset_seconds"), "Observed clock offset"], [query("lease_remaining_seconds"), "Recorded lease remaining"]]],
-      ["Host migration check", "short", query("host_changed"), "{{role}} changed"],
-      ["Observed and estimated spend", "currencyUSD", [[query("observed_spend_usd"), "Observed"], [query("estimated_spend_usd"), "Estimated"]]],
+      ["Clock offset and lease remaining", "s", [[fresh(query("clock_absolute_offset_seconds"), "commissioning"), "Observed clock offset"], [fresh(query("lease_remaining_seconds"), "commissioning"), "Recorded lease remaining"]]],
+      ["Host migration check", "short", fresh(query("host_changed"), "commissioning"), "{{role}} changed"],
+      ["Observed and estimated spend", "currencyUSD", [[fresh(query("observed_spend_usd"), "commissioning"), "Observed"], [fresh(query("estimated_spend_usd"), "commissioning"), "Estimated"]]],
     ],
   },
 };
