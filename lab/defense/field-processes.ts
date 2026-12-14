@@ -22,7 +22,7 @@ import type { CollectorSink } from "./collector";
 
 const BOUNDARY_FIELD_ENTRY = path.join(REPOSITORY_ROOT, "defense", "boundary", "main-field.ts");
 const APP_FIELD_ENTRY = path.join(REPOSITORY_ROOT, "defense", "origin", "app-main-field.ts");
-const NEXT_APP_ENTRY = path.join(REPOSITORY_ROOT, "lab", "defense", "next-app-bootstrap.mjs");
+const NEXT_APP_ENTRY = path.join(REPOSITORY_ROOT, "lab", "defense", "next-app-bootstrap.cjs");
 const BOUNDARY_ENTRY = path.join(REPOSITORY_ROOT, "defense", "boundary", "main.ts");
 
 type Hooks<Frame, Fin, Tick> = { frame: (frame: Frame) => number; fin: (fin: Fin) => void; exited: (detail: string) => void; tick: (tick: Tick) => void };

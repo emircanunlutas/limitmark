@@ -11,7 +11,7 @@ test("guarded Next loads its entry graph without retaining TypeScript hooks", ()
     const load = createRequire(import.meta.url);
     const original = load.extensions[".ts"];
     process.send = () => { throw new Error("unexpected IPC before init"); };
-    await import("./next-app-bootstrap.mjs");
+    await import("./next-app-bootstrap.cjs");
     assert.equal(process.listenerCount("message"), 1);
     assert.equal(load.extensions[".ts"], original);
   `], {
