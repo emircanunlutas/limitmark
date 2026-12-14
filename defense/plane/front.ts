@@ -398,7 +398,7 @@ export function createFront(options: FrontOptions): Front {
         if (options.hop === undefined) await forward(req, res, layerHeaders, body, nonce, hop, remote, undefined, observation);
         else await forwardApproved(req, res, closed, layerRequest, body, nonce, hop, options.hop, remote, observation);
       }
-      if (!res.writableEnded && !res.destroyed) res.end();
+      if (!res.writableEnded && !res.destroyed && !req.socket.destroyed) res.end();
       if (!res.destroyed) await closed;
       // Exactly one enrollment disposition per observed render, decided before the request's terminal event.
       try { observation?.finalize(); } catch { /* an observer fault never changes a response */ }
@@ -439,7 +439,7 @@ export function createFront(options: FrontOptions): Front {
   }
 
   function respondRefusal(res: http.ServerResponse, status: number, label: string, closeConnection: boolean, remote: boolean): void {
-    if (res.destroyed) return;
+    if (res.destroyed || res.req.socket.destroyed) return;
     res.writeHead(status, {
       "content-type": "application/json", "content-length": REFUSAL_BODY.length, "cache-control": "no-store",
       // The internal decision label is for the harness only; a remote client is never told which defense answered.

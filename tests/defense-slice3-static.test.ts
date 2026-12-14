@@ -105,7 +105,7 @@ const TRANSPORT_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
 
 /** CR4 extends the reviewed surface to the complete-body barrier and socket ownership. */
 const OWNERSHIP_SHA256: Readonly<Record<string, string>> = {
-  "defense/boundary/boundary.ts": "83c91efb971599c72f4a72c7dd3d05084fa30d91fb83106f4f4b8efeba1d0746",
+  "defense/boundary/boundary.ts": "94f4db7879a34252f9386cab130f0e1e0a346c0ddf14468b31a3fcef691115d0",
   "defense/core/lineage.ts": "9df031d139f794d44f5db237751b39c300ad6d5212e9a6e144f66f62ff92013e",
   "defense/boundary/main.ts": "51065a9e89f322a519a8f94e2d851dd81cebe9519fcf41fa3007c30d88e7f7c7",
   "defense/transport/private-read-pool.ts": "a96a39fceb601bc4ca75cafccb9492375aeaf60dc632d158dc8d0f201fdee7ac",

@@ -398,8 +398,9 @@ for (const partial of [false, true]) test(`abandoned private GET releases every 
       const abandoned = read("a", "/").on("error", () => {});
       abandoned.on("information", () => assert.fail("internal reservation escaped"));
       await held.promise;
+      const relayClosed = [...connections].map(socket => new Promise<void>(resolve => socket.once("close", resolve)));
       abandoned.destroy();
-      await Promise.race([Promise.all([reset.promise, lost.promise]), pause(2000).then(() => { throw new Error("GET was not cancelled"); })]);
+      await Promise.race([Promise.all([reset.promise, lost.promise, ...relayClosed]), pause(2000).then(() => { throw new Error("GET was not cancelled"); })]);
       assert.equal(ingress.inFlight(), 0);
       assert.equal(front.stats().inFlight, 0);
       assert.equal(connections.size, 0);

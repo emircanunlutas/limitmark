@@ -130,7 +130,7 @@ export function createBoundary(options: BoundaryOptions): Boundary {
     options.emit({ nonce: refused.nonce, kind: "BOUNDARY_ARRIVED" });
     options.emit({ nonce: refused.nonce, kind: "BOUNDARY_REJECTED", reason: refused.reason as ObReason, ...verified });
     track(res, refused.nonce);
-    if (res.writableEnded || res.destroyed) return;
+    if (res.writableEnded || res.destroyed || res.req.socket.destroyed) return;
     // Cache exhaustion is only reachable AFTER a proof verified, so a distinct status tells an unauthenticated sender nothing.
     res.writeHead(refused.reason === "ob.replay_cache_full" || refused.reason === "ob.read_pool_full" ? 503 : 403, { "content-length": 0, connection: "close", "x-ba0-outcome": "refused" });
     res.end();
@@ -192,13 +192,13 @@ export function createBoundary(options: BoundaryOptions): Boundary {
 
   /** A request of a fenced segment: the uniform refusal answer, no event and no forward. Synchronous with the admission check. */
   function refuseFenced(res: http.ServerResponse): void {
-    if (res.writableEnded || res.destroyed) return;
+    if (res.writableEnded || res.destroyed || res.req.socket.destroyed) return;
     res.writeHead(403, { "content-length": 0, connection: "close", "x-ba0-outcome": "refused" });
     res.end();
   }
 
   function sendStatus(res: http.ServerResponse, status: number, label: string): void {
-    if (res.writableEnded || res.destroyed) return;
+    if (res.writableEnded || res.destroyed || res.req.socket.destroyed) return;
     res.writeHead(status, { "content-length": 0, "x-ba0-outcome": label, "cache-control": "no-store" });
     res.end();
   }
