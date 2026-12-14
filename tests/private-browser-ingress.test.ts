@@ -24,9 +24,11 @@ async function freePort(): Promise<number> {
 }
 
 /** A fake Plane that records what crosses the ingress and answers with every relayable header plus some that must not pass. */
-async function withIngress(run: (context: { port: number; collector: Collector; seen: http.IncomingHttpHeaders[]; counts: ReturnType<typeof createPrivateBrowserIngress>["counts"]; inFlight: () => number }) => Promise<void>) {
+async function withIngress(run: (context: { port: number; collector: Collector; seen: http.IncomingHttpHeaders[]; peers: Set<net.Socket>; counts: ReturnType<typeof createPrivateBrowserIngress>["counts"]; inFlight: () => number }) => Promise<void>) {
   const seen: http.IncomingHttpHeaders[] = [];
+  const peers = new Set<net.Socket>();
   const plane = http.createServer((req, res) => {
+    peers.add(req.socket);
     seen.push(req.headers);
     const headers: http.OutgoingHttpHeaders = { [OUTCOME_HEADER]: "proxied", "set-cookie": "session=1", server: "upstream", "x-powered-by": "upstream" };
     for (const name of RESPONSE_RELAY_HEADERS) headers[name] = name === "content-type" ? "text/plain" : `value-of-${name}`;
@@ -42,7 +44,7 @@ async function withIngress(run: (context: { port: number; collector: Collector; 
   });
   await ingress.listen();
   try {
-    await run({ port, collector, seen, counts: ingress.counts, inFlight: ingress.inFlight });
+    await run({ port, collector, seen, peers, counts: ingress.counts, inFlight: ingress.inFlight });
   } finally {
     await ingress.close();
     plane.close();
@@ -273,5 +275,17 @@ test("pipelined reads on a keep-alive connection are all admitted and answered",
     assert.equal(answered.match(/HTTP\/1\.1 200 /g)?.length, 3);
     assert.equal(await settled({ inFlight }), 0);
     assert.deepEqual(counts(), { tlsErrors: 0, httpRefusals: 0, busyRefusals: 0, evidenceRefusals: 0, admitted: 3 });
+  });
+});
+
+test("distinct TLS connections reuse one Plane socket with fresh tags and receipts", async () => {
+  await withIngress(async ({ port, seen, peers }) => {
+    for (const i of [1, 2, 3]) {
+      const reply = await exchange(port, `GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`);
+      assert.equal(reply.status, 200);
+      assert.equal(reply.headers[RECEIPT_HEADER], runId + ".r" + i);
+    }
+    assert.equal(peers.size, 1);
+    assert.equal(new Set(seen.map(headers => headers[NONCE_HEADER])).size, 3);
   });
 });
