@@ -46,6 +46,8 @@ export type PlaneL2Init = PlaneInit & {
   authorizationPage?: true;
   /** Continuous private composition only. The evaluator stays in use for all other operations. */
   localOpenReads?: true;
+  /** Fixed private chain only. Reuse HTTP transports for signed GETs. */
+  privateReadPool?: true;
   /** Finite private inquiry only. The loopback HTTPS ingress authenticates its POST dispatch. */
   privateInquiryKey?: string;
 };

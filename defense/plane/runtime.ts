@@ -79,6 +79,9 @@ export function startPlane(deps: PlaneRuntimeDeps = {}): PlaneRuntimeHandle {
         const assets = raw.assets ?? [];
         const openAssets = validateStaticAssets(assets);
         if (raw.authorizationPage !== undefined && raw.authorizationPage !== true) throw new Error("invalid authorization page opt-in");
+        if (raw.privateReadPool !== undefined && (raw.privateReadPool !== true || raw.ingress !== undefined)) {
+          throw new Error("Private read pool requires loopback");
+        }
         if (raw.localOpenReads !== undefined && (raw.localOpenReads !== true || raw.ingress !== undefined)) {
           throw new Error("invalid continuous private read mode");
         }
@@ -100,7 +103,7 @@ export function startPlane(deps: PlaneRuntimeDeps = {}): PlaneRuntimeHandle {
         });
         front = createFront({
           upstream: { host: "127.0.0.1", port: raw.upstreamPort }, emit: (event) => { finality.observe(event); return ch.emit(event); }, admit: (nonce) => finality.admit(nonce), layer: l1, hop, l2: stage, verdictOverride: deps.verdictOverride,
-          composer: raw.composer, bodyDeadlineMs: raw.bodyDeadlineMs, egressTimeoutMs: raw.egressTimeoutMs, maxResponseBytes: MAX_RESPONSE_BYTES, ingress: raw.ingress, privateInquiryKey: raw.privateInquiryKey,
+          composer: raw.composer, bodyDeadlineMs: raw.bodyDeadlineMs, egressTimeoutMs: raw.egressTimeoutMs, maxResponseBytes: MAX_RESPONSE_BYTES, ingress: raw.ingress, privateInquiryKey: raw.privateInquiryKey, privateReadPool: raw.privateReadPool,
         });
         const ready = await front.listen();
         const tickMs = raw.telemetry?.tickMs;

@@ -98,13 +98,19 @@ const PRIVATE_INQUIRY_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
   "defense/boundary/protocol.ts": "071605abbe29fc3bcca80447d49aeb1df2d6f9826211470b2248ee35e7fc3416",
 };
 
+/** CR3 private GET transport and complete-body relay. Admission, proofs, replay and finality remain pinned. */
+const TRANSPORT_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
+  "defense/boundary/boundary.ts": "20bf38182d253b0def6734239f9904e14d9000c7de0f9a67cdeb1a71e46bb7f0",
+};
+
 test("Slice-1/2 files retain exact baseline pins outside the explicitly pinned amendments", () => {
   for (const [file, expected] of Object.entries(BASELINE_SHA256)) {
-    const pinned = PRIVATE_INQUIRY_AMENDMENT_SHA256[file] ?? READ_SCOPE_AMENDMENT_SHA256[file] ?? FINALITY_FENCE_AMENDMENT_SHA256[file] ?? CLOCK_SECURITY_AMENDMENT_SHA256[file] ?? expected;
+    const pinned = TRANSPORT_AMENDMENT_SHA256[file] ?? PRIVATE_INQUIRY_AMENDMENT_SHA256[file] ?? READ_SCOPE_AMENDMENT_SHA256[file] ?? FINALITY_FENCE_AMENDMENT_SHA256[file] ?? CLOCK_SECURITY_AMENDMENT_SHA256[file] ?? expected;
     assert.equal(createHash("sha256").update(read(file)).digest("hex"), pinned, `${file} changed`);
   }
   for (const file of Object.keys(FINALITY_FENCE_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256, `${file} amends a baseline pin`);
   for (const file of Object.keys(READ_SCOPE_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256, `${file} amends a baseline pin`);
+  for (const file of Object.keys(TRANSPORT_AMENDMENT_SHA256)) assert.ok(file in PRIVATE_INQUIRY_AMENDMENT_SHA256);
   for (const file of Object.keys(PRIVATE_INQUIRY_AMENDMENT_SHA256)) assert.ok(file in READ_SCOPE_AMENDMENT_SHA256, `${file} amends a private browser pin`);
 });
 

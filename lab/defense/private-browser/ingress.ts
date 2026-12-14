@@ -1,6 +1,8 @@
 import { FORM_CONTENT_TYPE } from "../../../defense/core/semantic-request";
 import { once } from "node:events";
 import http from "node:http";
+import { receiveRelayBody } from "../../../defense/transport/relay-body";
+import { PrivateReadPool } from "../../../defense/transport/private-read-pool";
 import https, { type ServerOptions } from "node:https";
 import type { TLSSocket } from "node:tls";
 import type { Duplex } from "node:stream";
@@ -59,6 +61,7 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
   const sockets = new Set<Duplex>();
   const pages = new Set(READ_ONLY_PAGE_TARGETS);
   const counts: IngressCounts = { tlsErrors: 0, httpRefusals: 0, busyRefusals: 0, evidenceRefusals: 0, admitted: 0 };
+  const reads = new PrivateReadPool();
   let inFlight = 0;
   let closing = false;
   // The first response on a connection that ends it. Node still parses a request pipelined behind such a response and emits it, but
@@ -137,7 +140,7 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
     if (forbidden) return refuse(res, 403);
     if (wrongType) return refuse(res, 415);
     if (!post && req.method !== "GET") return refuse(res, 405);
-    if (closing || inFlight >= MAX_IN_FLIGHT || behind) {
+    if (closing || inFlight >= MAX_IN_FLIGHT || behind || (!post && !reads.available())) {
       counts.busyRefusals++;
       return empty(res, 503);
     }
@@ -157,45 +160,36 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
 
     // The HTTPS front owns the measurement tag. Caller headers, including any
     // caller-selected identity or forwarding metadata, never cross this hop.
+    let released = false;
     const upstream = http.request({
-      host: LOOPBACK, port: planePort, method: req.method, path: target, agent: false,
+      host: LOOPBACK, port: planePort, method: req.method, path: target, agent: post ? false : reads,
       headers: { host: authority, [NONCE_HEADER]: nonce, ...(post && {
         authorization: "Bearer " + inquiry.planeKey, origin: inquiry.origin,
         "content-type": FORM_CONTENT_TYPE, "content-length": length![0],
       }) },
     }, response => {
-      const chunks: Buffer[] = [];
-      let bytes = 0;
-      response.on("data", (chunk: Buffer) => {
-        if (answer) return;
-        bytes += chunk.length;
-        if (bytes > MAX_RELAYED_ASSET_BYTES) {
-          fail("error");
-          return;
-        }
-        chunks.push(chunk);
-      });
-      response.once("error", () => fail("error"));
-      response.once("end", () => {
+      receiveRelayBody(response, MAX_RELAYED_ASSET_BYTES, body => {
+        // From this point a pooled socket may already have another owner.
+        released = !post;
         if (completed || answer || res.destroyed) return;
         const status = response.statusCode ?? 502;
         const outcome = response.headers[OUTCOME_HEADER];
         answer = { result: "response", status, outcomeHeader: typeof outcome === "string" ? outcome : undefined };
-        const headers: http.OutgoingHttpHeaders = { [RECEIPT_HEADER]: receipt, "content-length": bytes };
+        const headers: http.OutgoingHttpHeaders = { [RECEIPT_HEADER]: receipt, "content-length": body.length };
         // Exactly the Plane's closed relay set: this hop neither adds nor removes a response policy the chain delivers.
         for (const name of RESPONSE_RELAY_HEADERS) {
           const value = response.headers[name];
           if (typeof value === "string") headers[name] = value;
         }
         res.writeHead(status, headers);
-        res.end(Buffer.concat(chunks, bytes));
-      });
+        body.end(res);
+      }, () => fail("error"));
     });
 
     function fail(result: "error" | "timeout") {
       if (completed || answer || res.destroyed) return;
       answer = { result, status: 502 };
-      upstream.destroy();
+      if (!released) upstream.destroy();
       res.setHeader(RECEIPT_HEADER, receipt);
       empty(res, 502);
     }
@@ -239,7 +233,7 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
       completions.delete(onSocketClose);
       clearTimeout(deadline);
       if (post) req.unpipe(upstream);
-      upstream.destroy();
+      if (!released) upstream.destroy();
       ledger.completed(nonce, { ...observed, latencyMs: performance.now() - started });
       inFlight--;
     }
@@ -259,6 +253,7 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
         await new Promise<void>(resolve => server.close(() => resolve()));
       } finally {
         clearTimeout(cutoff);
+        reads.destroy();
       }
     },
     counts: () => ({ ...counts }),

@@ -28,13 +28,15 @@ class Upstream extends EventEmitter {
 function fixture(t: TestContext) {
   let handle!: (req: http.IncomingMessage, res: http.ServerResponse) => void;
   const upstreams: Upstream[] = [];
+  const replies: ((response: EventEmitter) => void)[] = [];
   const outcomes: Array<[string, string, number | undefined]> = [];
   let reservations = 0;
   t.mock.method(https, "createServer", (_options: unknown, handler: typeof handle) => {
     handle = handler;
     return new EventEmitter();
   });
-  t.mock.method(http, "request", () => {
+  t.mock.method(http, "request", (_options: unknown, reply: (response: EventEmitter) => void) => {
+    replies.push(reply);
     const upstream = new Upstream();
     upstreams.push(upstream);
     return upstream;
@@ -55,7 +57,7 @@ function fixture(t: TestContext) {
     return response;
   }
 
-  return { ingress, read, upstreams, outcomes, reservations: () => reservations };
+  return { ingress, read, replies, upstreams, outcomes, reservations: () => reservations };
 }
 
 test("overlapping socket and response terminal events complete each interrupted reservation exactly once", t => {
@@ -108,4 +110,19 @@ test("admitted work shares one close listener on a keep-alive socket", t => {
   assert.equal(ingress.inFlight(), 0);
   assert.equal(outcomes.length, count);
   assert.ok(upstreams.every(upstream => upstream.destructions === 1));
+});
+
+test("a delayed TLS reset cannot cancel a released GET transport", t => {
+  const { read, replies, upstreams, outcomes } = fixture(t);
+  const first = read(new EventEmitter());
+  const response = Object.assign(new EventEmitter(), { complete: true, statusCode: 200, headers: {} });
+  replies[0](response);
+  response.emit("data", Buffer.from("first"));
+  response.emit("end");
+  const second = read(new EventEmitter());
+  first.emit("close");
+  assert.deepEqual(upstreams.map(request => request.destructions), [0, 0]);
+  second.emit("close");
+  assert.deepEqual(upstreams.map(request => request.destructions), [0, 1]);
+  assert.deepEqual(outcomes, [["1", "reset", undefined], ["2", "reset", undefined]]);
 });

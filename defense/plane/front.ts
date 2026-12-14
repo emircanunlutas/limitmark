@@ -14,6 +14,8 @@
  * was already sealed, before any event and any layer. It never admits, routes or labels anything.
  */
 import http from "node:http";
+import { receiveRelayBody } from "../transport/relay-body";
+import { PrivateReadPool } from "../transport/private-read-pool";
 import type { AddressInfo, Socket } from "node:net";
 import { randomBytes } from "node:crypto";
 import { LayerComposer, type ComposerOptions, type ComposerStats } from "../core/composer";
@@ -59,6 +61,7 @@ export type FrontOptions = {
    */
   ingress?: { ip: string; port: number };
   privateInquiryKey?: string;
+  privateReadPool?: true;
   /** Connection cap of the listener (default 512). */
   maxConnections?: number;
   /**
@@ -201,7 +204,8 @@ export function createFront(options: FrontOptions): Front {
   const bodyDeadlineMs = options.bodyDeadlineMs ?? 5_000;
   const egressTimeoutMs = options.egressTimeoutMs ?? 5_000;
   const maxResponseBytes = options.maxResponseBytes ?? 1_048_576;
-  const agent = new http.Agent({ keepAlive: false });
+  const oneShot = new http.Agent({ keepAlive: false });
+  const pool = options.privateReadPool && !options.ingress ? new PrivateReadPool() : undefined;
   const stats: FrontStats = { accepted: 0, inFlight: 0, inFlightHighWater: 0, parserRejected: 0, proxied: 0, completed: 0, aborted: 0, strippedHeaders: 0 };
   const sockets = new Set<Socket>();
   const hopStats: HopStats = { issued: 0, signFailures: 0, droppedUnbound: 0 };
@@ -493,24 +497,21 @@ export function createFront(options: FrontOptions): Front {
         respondRefusal(res, kind === "timeout" ? 504 : 502, "egress_failed", false, remote);
         resolve();
       };
+      const agent = prebuilt?.method === "GET" && pool ? pool : oneShot;
+      if (pool && agent === pool && !pool.available()) {
+        options.emit({ nonce, kind: "EGRESS_FAILED", egressError: "error" });
+        respondRefusal(res, 502, "egress_failed", false, remote);
+        resolve();
+        return;
+      }
       const upstreamRequest = http.request({ host: upstream.host, port: upstream.port, method: prebuilt?.method ?? req.method, path: prebuilt?.path ?? req.url, headers: outbound, agent }, (upstreamResponse) => {
-        const chunks: Buffer[] = [];
-        let total = 0;
-        upstreamResponse.on("data", (chunk: Buffer) => {
-          total += chunk.length;
-          if (total > maxResponseBytes) { upstreamRequest.destroy(); fail("error"); return; }
-          chunks.push(chunk);
-        });
-        upstreamResponse.on("error", () => fail("reset"));
-        upstreamResponse.on("aborted", () => fail("reset"));
-        upstreamResponse.on("end", () => {
+        receiveRelayBody(upstreamResponse, maxResponseBytes, payload => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
           const status = upstreamResponse.statusCode ?? 502;
           options.emit({ nonce, kind: "EGRESS_RESPONDED", status });
-          const payload = Buffer.concat(chunks);
-          try { observation?.onUpstream({ status, rawHeaders: upstreamResponse.rawHeaders, payload }); } catch { /* an observer fault never changes a response */ }
+          try { observation?.onUpstream({ status, rawHeaders: upstreamResponse.rawHeaders, payload: payload.contiguous() }); } catch { /* an observer fault never changes a response */ }
           const responseHeaders: Record<string, string | number> = {};
           for (const [name, value] of Object.entries(upstreamResponse.headers)) {
             if (RESPONSE_RELAY_HEADERS.has(name) && typeof value === "string") responseHeaders[name] = value;
@@ -520,10 +521,10 @@ export function createFront(options: FrontOptions): Front {
           if (!res.destroyed) {
             // Enrollment happens only once the response was completely flushed to the client: `finish` never fires for an aborted response.
             if (observation) res.once("finish", () => { try { observation.onDelivered(); } catch { /* an observer fault never changes a response */ } });
-            res.writeHead(status, responseHeaders); res.end(payload);
+            res.writeHead(status, responseHeaders); payload.end(res);
           }
           resolve();
-        });
+        }, fail);
       });
       const timer = setTimeout(() => { upstreamRequest.destroy(); fail("timeout"); }, egressTimeoutMs);
       upstreamRequest.on("error", (error) => fail(egressErrorKind(error)));
@@ -544,7 +545,7 @@ export function createFront(options: FrontOptions): Front {
       return !server.listening;
     },
     close: (deadlineMs = 2_000) => new Promise<void>((resolve) => {
-      server.close(() => { agent.destroy(); resolve(); });
+      server.close(() => { pool?.destroy(); oneShot.destroy(); resolve(); });
       const timeout = setTimeout(() => { for (const socket of sockets) socket.destroy(); }, deadlineMs);
       timeout.unref();
       server.closeIdleConnections();
