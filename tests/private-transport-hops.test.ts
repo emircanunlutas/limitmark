@@ -466,10 +466,10 @@ test("a closed caller cannot put APP_ABORTED ahead of a transaction or strand a 
   const queued = responseClosed(new http.ServerResponse(new http.IncomingMessage(socket)));
   socket.destroy();
   await queued;
-  assert.deepEqual(events, []);
+  assert.equal(events.length, 0);
   release.resolve();
   await work;
-  assert.deepEqual(events, ["mutated", "aborted"]);
+  assert.deepEqual([...events], ["mutated", "aborted"]);
   await serveOwnedResponse(res, async () => assert.fail("dispatched after close"), () => assert.fail(), () => events.push("closed"));
   assert.deepEqual(events, ["mutated", "aborted", "closed"]);
 });

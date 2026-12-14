@@ -59,6 +59,17 @@ class ConverterTests(unittest.TestCase):
                       self.exposition())
         self.assertNotIn("receipt-a", self.exposition())
 
+    def test_cancelled_dispatch_has_a_receipt_and_queue_outcome_without_delivery(self):
+        path = self.lines("cancelled.jsonl", [
+            {"at": f"2026-12-01T00:00:00.{ms:03d}Z", "id": "one", "kind": kind, **fields}
+            for ms, kind, fields in [(0, "visitor_authorized", {}), (1, "gateway_queued", {}),
+                                     (8, "delivery_reset", {"receipt": "receipt-a"})]
+        ])
+        gateway_window(self.metrics, path, {"receipt-a": "home"})
+        self.assertIn('outcome="delivery_reset",route="home"', self.exposition())
+        self.assertNotIn("p32r_gateway_delivered", self.exposition())
+        self.assertNotIn("receipt-a", self.exposition())
+
     def test_duplicated_orphaned_or_replayed_gateway_lines_fail_the_source(self):
         epoch = "2026-12-01T00:00:"
 

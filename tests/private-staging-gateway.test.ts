@@ -323,6 +323,23 @@ test("private staging releases and records a queued response that was answered b
   }
 });
 
+test("a final receipt cannot replace the reservation or deliver another read", async () => {
+  const receipt = "00000000-0000-0000-0000-000000000001.r1";
+  const staging = await startStaging((_req, res) => {
+    res.writeEarlyHints({ link: "</>; rel=canonical", "x-limitmark-receipt": receipt });
+    res.writeHead(200, { "x-limitmark-receipt": receipt + "2" });
+    res.end("unassociated bytes");
+  });
+  try {
+    const data = await staging.raw(staging.get("/", "Connection: close\r\n"));
+    assert.deepEqual(staging.statuses(data), [502]);
+    assert(!data.includes("unassociated") && !data.includes(receipt));
+    await staging.gateway.drainAudit();
+    assert.deepEqual(staging.audit.map(event => event.kind), ["visitor_authorized", "upstream_failure"]);
+    assert.equal(staging.audit.at(-1)?.receipt, receipt);
+  } finally { await staging.close(); }
+});
+
 test("private staging records an abandoned request's ingress failure and releases it", async () => {
   const pending = new Map<string, () => void>();
   const staging = await startStaging((req, res) => {

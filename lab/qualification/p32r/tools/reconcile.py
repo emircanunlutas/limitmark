@@ -44,7 +44,7 @@ def clients(paths, verified):
             if (receipt := row.get("receipt")):
                 if receipt in receipts:
                     raise ValueError("Duplicate client receipt")
-                receipts[receipt] = row["status"] if kind == "ingress_response" else None
+                receipts[receipt] = row["status"]
                 if receipt not in verified:
                     raise ValueError("Client receipt has no matching chain admission")
             status = row.get("status")

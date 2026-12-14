@@ -205,6 +205,19 @@ test("a valid Plane proof cannot authorize a write beyond the Boundary's local r
       const broken = { ...busy, boundary: busy.boundary!.map(event => event.kind === "BOUNDARY_REJECTED" ? { ...event, ...patch } : event) };
       assert.ok(validateLifecycle(broken, true).some(anomaly => anomaly.detail === "ORIGIN_RECEIVED"));
     }
+    const exhausted: LifecycleView = {
+      ...busy, boundary: [],
+      plane: busy.plane.map(event => event.kind === "EGRESS_RESPONDED"
+        ? { ...event, kind: "EGRESS_FAILED", status: undefined, egressError: "busy" } : event),
+    };
+    assert.deepEqual(validateLifecycle(exhausted, true), []);
+    assert.ok(validateLifecycle({ ...exhausted, boundary: busy.boundary }, true).some(event => event.code === "impossible_order"));
+    assert.ok(validateLifecycle({ ...exhausted, plane: exhausted.plane.filter(event => event.kind !== "PROOF_ISSUED") }, true)
+      .some(event => event.detail.includes("without PB")));
+    const cancelled: LifecycleView = {
+      ...exhausted, plane: exhausted.plane.map(event => event.kind === "EGRESS_FAILED" ? { ...event, egressError: "cancelled" } : event),
+    };
+    assert.ok(validateLifecycle(cancelled, true).some(event => event.detail.includes("without INGRESS_ABORTED")));
     const misbound = { ...view, boundary: view.boundary?.map(event => event.kind === "BOUNDARY_REJECTED" ? { ...event, hop: 1 } : event) };
     assert.ok(validateLifecycle(misbound, true).some(anomaly => anomaly.detail === "ORIGIN_RECEIVED"));
     assert.ok(validateOriginLineage(misbound, true).some(anomaly => anomaly.code === "boundary_rejected_plane_egress"));

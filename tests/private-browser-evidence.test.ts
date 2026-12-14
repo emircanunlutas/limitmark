@@ -75,6 +75,26 @@ for (const [status, reason, decision] of [[403, "ob.read_scope_denied", "boundar
   ]) assert.equal(decisionFor(changed), "other-plane-response");
 });
 
+test("a Plane pool refusal is post-proof, pre-dispatch and cannot mask signing failure", () => {
+  const rows: Row[] = fixture.filter(row => row.rid !== "r1" || row.src === "p" || row.src === "h").map(row => {
+    if (row.rid !== "r1") return row;
+    if (row.k === "PROOF_ISSUED") return { ...row, pb: "c".repeat(16) };
+    if (row.k === "EGRESS_RESPONDED") return { ...row, k: "EGRESS_FAILED", egress: "busy", status: null };
+    return row.status === 200 ? { ...row, status: 503, outcome: "egress_failed" } : row;
+  });
+  const classify = (input: Row[]) => {
+    const bytes = encode(input);
+    return reconcilePrivateBrowser(sealed(bytes), bytes, [{ receipt: observations[0].receipt, status: 503 }]).matches[0].decision;
+  };
+  assert.equal(classify(rows), "plane-read-pool-full");
+  for (const broken of [
+    rows.filter(row => row.k !== "PROOF_ISSUED"),
+    rows.map(row => row.k === "EGRESS_FAILED" ? { ...row, fstage: "sign" } : row),
+    rows.map(row => row.k === "EGRESS_FAILED" ? { ...row, egress: "error" } : row),
+    rows.concat({ src: "b", rid: "r1", seq: 1, k: "BOUNDARY_ARRIVED" }),
+  ]) assert.equal(classify(broken), "other-plane-response");
+});
+
 test("joins independent client receipts across out-of-order defensive streams", () => {
   assert.deepEqual(reconcilePrivateBrowser(summary, journal, observations).matches, [
     { rid: "r1", scenario: "document", status: 200, decision: "application-response" },

@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import http from "node:http";
 import https from "node:https";
 import test, { type TestContext } from "node:test";
+import { PrivateReadPool } from "../defense/transport/private-read-pool";
 import { createPrivateBrowserIngress, type IngressLedger } from "../lab/defense/private-browser/ingress";
 
 class Response extends EventEmitter {
@@ -110,6 +111,15 @@ test("admitted work shares one close listener on a keep-alive socket", t => {
   assert.equal(ingress.inFlight(), 0);
   assert.equal(outcomes.length, count);
   assert.ok(upstreams.every(upstream => upstream.destructions === 1));
+});
+
+test("a retiring pooled connection can refuse a read before ingress reserves evidence", t => {
+  const { ingress, read, reservations, upstreams } = fixture(t);
+  t.mock.method(PrivateReadPool.prototype, "available", () => false);
+  assert.equal(read(new EventEmitter()).status, 503);
+  assert.equal(reservations(), 0);
+  assert.equal(ingress.counts().busyRefusals, 1);
+  assert.equal(upstreams.length, 0);
 });
 
 test("a delayed TLS reset cannot cancel a released GET transport", t => {

@@ -84,6 +84,7 @@ const rowSchema = z.object({
   pb: z.string().nullable().optional(),
   ba: z.string().nullable().optional(),
   skip: z.string().optional(),
+  fstage: z.string().nullable().optional(),
   egress: z.string().nullable().optional(),
 });
 
@@ -176,11 +177,16 @@ export function reconcilePrivateBrowser(summaryInput: unknown, journal: Buffer, 
       const expected: string[] = [...PLANE_SCOPE_REFUSAL];
       expected[7] = egress;
       if (skip?.skip === (lane === "degraded" ? "degraded" : skipReason)) expected.splice(8, 0, "L2_ENROLL_SKIPPED");
-      return sameKinds(planeKinds, expected, true);
+      let last = -1;
+      return sameKinds(planeKinds, expected, true) && rows.filter(row => row.src === "p").every(row => {
+        if (row.seq === undefined || row.seq <= last || row.fstage != null) return false;
+        last = row.seq;
+        return true;
+      });
     };
     if (status === 503 && client.outcome === "egress_failed" && (lane === "admitted" || lane === "degraded")
         && expectedPlane("EGRESS_FAILED", "upstream_failed") && find("p", "EGRESS_FAILED")?.egress === "busy"
-        && find("p", "PROOF_ISSUED")?.pb && rows.every(row => row.src === "p" || row.src === "h")) {
+        && find("p", "PROOF_ISSUED")?.pb && rows.every(row => (row.src === "p" || row.src === "h") && row.ba == null)) {
       return { rid, scenario: sent.scn, status, decision: "plane-read-pool-full" };
     }
     if (passed && (status === 403 || status === 503) && expectedPlane("EGRESS_RESPONDED", "status_not_200") && sameKinds(boundaryKinds, BOUNDARY_SCOPE_REFUSAL, true)

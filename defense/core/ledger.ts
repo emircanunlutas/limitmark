@@ -476,6 +476,22 @@ export function validateLifecycle(view: LifecycleView, final: boolean): Anomaly[
       else if (finished.length === 0) add("missing_transition", "ORIGIN_COMPLETED");
       else if (finished[0].kind === "ORIGIN_COMPLETED" && finished[0].status !== responded.status) add("origin_status_mismatch", `${finished[0].status}>${responded.status}`);
     }
+    const failed = view.plane.find(event => event.kind === "EGRESS_FAILED");
+    if (failed?.egressError === "busy" || failed?.egressError === "cancelled") {
+      if (failed.failStage || !view.plane.find(event => event.kind === "PROOF_ISSUED")?.pbTag) {
+        add("missing_transition", "private read failure without PB");
+      }
+      if (failed.egressError === "busy" && (view.boundary?.length || view.app?.length || view.origin.length)) {
+        add("impossible_order", "busy Plane dispatched a read");
+      }
+      if (failed.egressError === "cancelled" && !view.plane.some(event => event.kind === "INGRESS_ABORTED")) {
+        add("missing_transition", "cancelled read without INGRESS_ABORTED");
+      }
+    }
+    if (view.boundary?.some(event => event.kind === "BOUNDARY_FORWARD_FAILED" && event.forwardError === "cancelled")
+        && !view.boundary.some(event => event.kind === "BOUNDARY_ABORTED")) {
+      add("missing_transition", "cancelled forward without BOUNDARY_ABORTED");
+    }
     const planeStatus = planeStatusFor(view);
     const responseEvent = view.plane.find((event) => event.kind === "INGRESS_RESPONDED");
     if (responseEvent && planeStatus !== null && responseEvent.status !== planeStatus) add("plane_status_mismatch", `${responseEvent.status}!=${planeStatus}`);
