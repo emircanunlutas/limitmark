@@ -17,11 +17,17 @@ export class RelayBody {
 
   append(chunk: Buffer): boolean {
     if (chunk.length > this.limit - this.size) return false;
-    if (!this.slab && this.parts.length === 32) {
-      this.slab = Buffer.allocUnsafe(this.limit);
-      let offset = 0;
-      for (const part of this.parts) offset += part.copy(this.slab, offset);
-      this.parts = [];
+    const next = this.size + chunk.length;
+    if (this.slab ? next > this.slab.length : this.parts.length === 32) {
+      // Grow geometrically instead of allocating the full limit for tiny fragments.
+      const larger = Buffer.allocUnsafe(Math.min(this.limit, Math.max(4096, next, this.size * 2)));
+      if (this.slab) this.slab.copy(larger, 0, 0, this.size);
+      else {
+        let offset = 0;
+        for (const part of this.parts) offset += part.copy(larger, offset);
+        this.parts = [];
+      }
+      this.slab = larger;
     }
     if (this.slab) chunk.copy(this.slab, this.size);
     else this.parts.push(chunk);

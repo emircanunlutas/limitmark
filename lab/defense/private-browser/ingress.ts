@@ -1,8 +1,8 @@
 import { FORM_CONTENT_TYPE } from "../../../defense/core/semantic-request";
 import { once } from "node:events";
 import http from "node:http";
-import { receiveRelayBody } from "../../../defense/core/relay-body";
-import { PrivateReadPool } from "../../../defense/core/private-read-pool";
+import { receiveRelayBody } from "../../../defense/transport/relay-body";
+import { PrivateReadPool } from "../../../defense/transport/private-read-pool";
 import https, { type ServerOptions } from "node:https";
 import type { TLSSocket } from "node:tls";
 import type { Duplex } from "node:stream";

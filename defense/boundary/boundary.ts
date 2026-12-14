@@ -10,8 +10,8 @@
  * handshake or connection-state exhaustion.
  */
 import http from "node:http";
-import { receiveRelayBody } from "../core/relay-body";
-import { PrivateReadPool } from "../core/private-read-pool";
+import { receiveRelayBody } from "../transport/relay-body";
+import { PrivateReadPool } from "../transport/private-read-pool";
 import type { AddressInfo } from "node:net";
 import type { KeyObject } from "node:crypto";
 import type { BoundaryEvent, EgressErrorKind } from "../core/ledger";
@@ -86,6 +86,7 @@ export function createBoundary(options: BoundaryOptions): Boundary {
   };
   const baIssuer: BaIssuerConfig = { kid: options.kidB, privateKey: options.keyB, appId: options.appId, lifetimeMs: options.limits.baLifetimeMs, now: wall };
   const upstream = Object.freeze({ host: "127.0.0.1" as const, port: options.appPort });
+  const oneShot = new http.Agent({ keepAlive: false });
   const pool = readOnlyTargets !== null ? new PrivateReadPool() : undefined;
   const sockets = new Set<import("node:net").Socket>();
   const counters = {
@@ -213,7 +214,7 @@ export function createBoundary(options: BoundaryOptions): Boundary {
         sendStatus(res, kind === "timeout" ? 504 : 502, "forward_failed");
         resolve();
       };
-      const agent = method === "GET" && pool ? pool : false;
+      const agent = method === "GET" && pool ? pool : oneShot;
       const upstreamRequest = http.request({ host: upstream.host, port: upstream.port, method, path, headers, agent }, (upstreamResponse) => {
         receiveRelayBody(upstreamResponse, MAX_RESPONSE_BYTES, payload => {
           if (settled) return;
@@ -243,7 +244,7 @@ export function createBoundary(options: BoundaryOptions): Boundary {
       server.listen(0, "127.0.0.1", () => { server.off("error", reject); resolve((server.address() as AddressInfo).port); });
     }),
     close: () => new Promise<void>((resolve) => {
-      server.close(() => { pool?.destroy(); resolve(); });
+      server.close(() => { pool?.destroy(); oneShot.destroy(); resolve(); });
       const timeout = setTimeout(() => { for (const socket of sockets) socket.destroy(); }, 1_000);
       timeout.unref();
       server.closeIdleConnections();
