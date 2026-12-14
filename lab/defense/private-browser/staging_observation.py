@@ -26,7 +26,7 @@ def observe(audit: Path, cgroups: dict[str, Path]) -> dict:
             if kind not in counts or kind == "ingress_receipt":
                 raise ValueError("Unknown staging audit record")
             counts[kind] += 1
-            if kind == "ingress_response" and row.get("receipt"):
+            if kind in {"ingress_response", "delivery_reset", "upstream_failure"} and row.get("receipt"):
                 counts["ingress_receipt"] += 1
     return {
         "profile": "private-staging",

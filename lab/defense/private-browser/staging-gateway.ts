@@ -8,7 +8,7 @@ import { resolve } from "node:path";
 import { pipeline, type Duplex } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { L1_LIMITS, MUTATION_TARGET, RESPONSE_RELAY_HEADERS } from "../../../defense/core/types";
-import { RECEIPT_HEADER } from "./ingress";
+import { EARLY_RECEIPT_HEADER, RECEIPT_HEADER } from "./ingress";
 import { encodeReadAudit, openGatewayAudit } from "./gateway-audit-writer";
 
 const auditState = channel("limitmark.gateway.audit.state");
@@ -370,6 +370,7 @@ export function createStagingGateway(options: {
     let expired = false;
     let upstreamBroken = false;
     let ingressResponse: IncomingMessage | undefined;
+    let reservation: string | undefined;
     const left = () => res.destroyed || socket.destroyed;
 
     function abortUpstream(error?: Error) {
@@ -396,6 +397,14 @@ export function createStagingGateway(options: {
     function gone() {
       if (releaseOnGone) release();
       else if (streaming && !res.writableFinished) delivery("delivery_reset");
+      else if (!settled && reservation && !expired) {
+        // A reservation ties this dispatch to the ingress record even if no
+        // final headers exist. Keep the token until the reset is durable.
+        settled = terminal = true;
+        clearTimeout(timer);
+        upstream.destroy();
+        record({ id, kind: "delivery_reset", receipt: reservation }, release);
+      }
     }
     function failDelivery(status: number) {
       closeAfter(res);
@@ -407,10 +416,11 @@ export function createStagingGateway(options: {
     }
     const upstream = request({
       hostname: LOOPBACK, port: ingressPort, path: target, method: req.method, agent: ingressAgent,
-      headers: { host: LOOPBACK + ":" + ingressPort, ...(post && {
+      headers: { host: LOOPBACK + ":" + ingressPort, ...(!post && { [EARLY_RECEIPT_HEADER]: "1" }), ...(post && {
         origin: inquiryOrigin, "content-type": FORM_CONTENT_TYPE, "content-length": length,
       }) },
     }, response => {
+      if (settled) { response.destroy(); return; }
       ingressResponse = response;
       settled = true;
       response.once("error", () => {
@@ -420,6 +430,11 @@ export function createStagingGateway(options: {
       const status = response.statusCode ?? 502;
       const value = response.headers[RECEIPT_HEADER];
       const receipt = typeof value === "string" && RECEIPT.test(value) ? value : undefined;
+      if (reservation && receipt !== reservation) {
+        response.destroy();
+        closeAfter(res);
+        return record({ id, kind: "upstream_failure", status: 502, receipt: reservation }, ok => failDelivery(ok ? 502 : 503));
+      }
       record({ id, kind: "ingress_response", status, receipt }, ok => {
         if (!ok) {
           response.destroy();
@@ -448,11 +463,18 @@ export function createStagingGateway(options: {
         pipeline(response, res, () => {});
       });
     });
+    if (!post) upstream.once("information", info => {
+      const value = info.headers[RECEIPT_HEADER];
+      if (!settled && info.statusCode === 103 && typeof value === "string" && RECEIPT.test(value)) {
+        reservation = value;
+        if (left()) gone();
+      }
+    });
     upstream.once("error", () => {
       if (settled) return;
       settled = true;
       closeAfter(res);
-      record({ id, kind: "upstream_failure", status: 502 }, ok => failDelivery(ok ? 502 : 503));
+      record({ id, kind: "upstream_failure", status: 502, ...(reservation && { receipt: reservation }) }, ok => failDelivery(ok ? 502 : 503));
     });
     const timer = setTimeout(() => {
       expired = true;
@@ -476,7 +498,7 @@ export function createStagingGateway(options: {
   server.maxConnections = MAX_CONNECTIONS;
   const drainAudit = () => tokens ? new Promise<void>(resolve => { drained.add(resolve); }) : Promise.resolve();
   server.once("close", () => { void drainAudit().then(() => ingressAgent.destroy()); });
-  return Object.assign(server, { drainAudit });
+  return Object.assign(server, { drainAudit, auditHealthy: () => auditHealthy });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

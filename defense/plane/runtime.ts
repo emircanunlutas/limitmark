@@ -131,6 +131,7 @@ export function startPlane(deps: PlaneRuntimeDeps = {}): PlaneRuntimeHandle {
         // The fence is applied and reported at the instant the message is handled; the drain then delivers every earlier event first.
         const fence = parseFence(raw.fence);
         const report = fence === null ? null : finality.fence(fence);
+        if (raw.fence === undefined) await front.drainPrivate();
         const drained = await channel.drain(3_000);
         if (ticks) { try { send(ticks.next(true)); } catch { /* see above */ } }
         rssMax = Math.max(rssMax, process.memoryUsage.rss());

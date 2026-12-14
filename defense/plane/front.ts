@@ -14,12 +14,12 @@
  * was already sealed, before any event and any layer. It never admits, routes or labels anything.
  */
 import http from "node:http";
-import { receiveRelayBody } from "../transport/relay-body";
+import { relayRequest, RequestOwners, responseClosed } from "../transport/request-owner";
 import { PrivateReadPool } from "../transport/private-read-pool";
 import type { AddressInfo, Socket } from "node:net";
 import { randomBytes } from "node:crypto";
 import { LayerComposer, type ComposerOptions, type ComposerStats } from "../core/composer";
-import type { EgressErrorKind, PlaneEvent } from "../core/ledger";
+import type { PlaneEvent } from "../core/ledger";
 import {
   HOP_HEADER, L1_LIMITS, NONCE_HEADER, NONCE_PATTERN, OUTCOME_HEADER, REJECT_STAGE, REJECT_STATUS, RESPONSE_RELAY_HEADERS, isSpoofableHeader,
   type BodyStatus, type Layer, type LayerOutcome, type LayerRequest,
@@ -167,14 +167,6 @@ function readBody(req: http.IncomingMessage, declared: number, deadlineMs: numbe
   });
 }
 
-function egressErrorKind(error: unknown): EgressErrorKind {
-  const code = (error as { code?: string } | null)?.code;
-  if (code === "ECONNREFUSED") return "refused";
-  if (code === "ECONNRESET" || code === "EPIPE" || (error instanceof Error && /socket hang up/.test(error.message))) return "reset";
-  if (code === "ETIMEDOUT") return "timeout";
-  return "error";
-}
-
 export type Front = {
   listen(): Promise<number>;
   /** Stops accepting new connections at once (existing connections finish); used by the field STOP path. Returns whether the listener is gone. */
@@ -182,6 +174,7 @@ export type Front = {
   /** Whether the public listener is currently accepting connections. */
   listening(): boolean;
   close(deadlineMs?: number): Promise<void>;
+  drainPrivate(): Promise<void>;
   stats(): FrontStats;
   connectionStats(): ConnectionStats;
   externalStats(): ExternalStats;
@@ -204,6 +197,7 @@ export function createFront(options: FrontOptions): Front {
   const bodyDeadlineMs = options.bodyDeadlineMs ?? 5_000;
   const egressTimeoutMs = options.egressTimeoutMs ?? 5_000;
   const maxResponseBytes = options.maxResponseBytes ?? 1_048_576;
+  const owners = new RequestOwners();
   const oneShot = new http.Agent({ keepAlive: false });
   const pool = options.privateReadPool && !options.ingress ? new PrivateReadPool() : undefined;
   const stats: FrontStats = { accepted: 0, inFlight: 0, inFlightHighWater: 0, parserRejected: 0, proxied: 0, completed: 0, aborted: 0, strippedHeaders: 0 };
@@ -241,7 +235,7 @@ export function createFront(options: FrontOptions): Front {
     keepAliveTimeout: timeouts.keepAliveTimeoutMs ?? 5_000, requireHostHeader: false,
     ...(timeouts.connectionsCheckingIntervalMs !== undefined ? { connectionsCheckingInterval: timeouts.connectionsCheckingIntervalMs } : {}),
   }, (req, res) => {
-    void handle(req, res).catch(() => { if (!res.writableEnded) res.destroy(); });
+    owners.track(handle(req, res).catch(() => { if (!res.writableEnded) res.destroy(); }));
   });
   server.maxConnections = options.maxConnections ?? 512;
   server.on("connection", (socket) => {
@@ -339,7 +333,9 @@ export function createFront(options: FrontOptions): Front {
     }
     options.emit({ nonce, kind: "INGRESS_ACCEPTED", stripped, ...(remote ? { ingress: "external" as const } : correlated ? {} : { uncorrelated: true }) });
 
-    const closed = new Promise<void>((resolve) => res.once("close", () => resolve()));
+    const closed = responseClosed(res);
+    // The mTLS ingress can now associate a cancellation with an open producer.
+    if (pool && req.method === "GET") res.writeProcessing();
     let unreadBody = false;
     try {
       // --- bounded body read, decided from the declared length BEFORE reading anything
@@ -400,7 +396,7 @@ export function createFront(options: FrontOptions): Front {
           observation = options.l2.observe(layerRequest, l2Decision, { simulated: l1Shadow !== null || l2Shadow !== null, emit: (event) => { options.emit({ nonce, ...event }); } });
         }
         if (options.hop === undefined) await forward(req, res, layerHeaders, body, nonce, hop, remote, undefined, observation);
-        else await forwardApproved(req, res, layerRequest, body, nonce, hop, options.hop, remote, observation);
+        else await forwardApproved(req, res, closed, layerRequest, body, nonce, hop, options.hop, remote, observation);
       }
       if (!res.writableEnded && !res.destroyed) res.end();
       if (!res.destroyed) await closed;
@@ -458,7 +454,7 @@ export function createFront(options: FrontOptions): Front {
    * it, and ONLY the rebuilt request is sent: never a raw client header, never the plain nonce/hop headers. A failure to issue is an
    * explicit EGRESS_FAILED (fail closed): nothing is sent unsigned.
    */
-  function forwardApproved(req: http.IncomingMessage, res: http.ServerResponse, layerRequest: LayerRequest, body: Uint8Array | null, nonce: string, hop: number, issuer: HopIssuer, remote: boolean, observation: EnrollmentObservation | null = null): Promise<void> {
+  function forwardApproved(req: http.IncomingMessage, res: http.ServerResponse, closed: Promise<void>, layerRequest: LayerRequest, body: Uint8Array | null, nonce: string, hop: number, issuer: HopIssuer, remote: boolean, observation: EnrollmentObservation | null = null): Promise<void> {
     let prebuilt: { method: string; path: string; headers: Record<string, string> };
     let failStage: "canon" | "sign" = "canon";
     try {
@@ -476,60 +472,51 @@ export function createFront(options: FrontOptions): Front {
       respondRefusal(res, 502, "egress_failed", false, remote);
       return Promise.resolve();
     }
-    return forward(req, res, [], body, nonce, hop, remote, prebuilt, observation);
+    return forward(req, res, [], body, nonce, hop, remote, prebuilt, observation, closed);
   }
 
-  function forward(req: http.IncomingMessage, res: http.ServerResponse, headers: readonly (readonly [string, string])[], body: Uint8Array | null, nonce: string, hop: number, remote: boolean, prebuilt?: { method: string; path: string; headers: Record<string, string> }, observation: EnrollmentObservation | null = null): Promise<void> {
-    return new Promise<void>((resolve) => {
-      const outbound: Record<string, string> = {};
-      if (prebuilt) Object.assign(outbound, prebuilt.headers);
-      else {
-        for (const [name, value] of headers) if (FORWARD_REQUEST_HEADERS.has(name)) outbound[name] = value;
-        outbound[NONCE_HEADER] = nonce;
-        outbound[HOP_HEADER] = String(hop);
-      }
-      let settled = false;
-      const fail = (kind: EgressErrorKind) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        options.emit({ nonce, kind: "EGRESS_FAILED", egressError: kind });
-        respondRefusal(res, kind === "timeout" ? 504 : 502, "egress_failed", false, remote);
-        resolve();
-      };
-      const agent = prebuilt?.method === "GET" && pool ? pool : oneShot;
-      if (pool && agent === pool && !pool.available()) {
-        options.emit({ nonce, kind: "EGRESS_FAILED", egressError: "busy" });
-        respondRefusal(res, 503, "egress_failed", false, remote);
-        resolve();
-        return;
-      }
-      const upstreamRequest = http.request({ host: upstream.host, port: upstream.port, method: prebuilt?.method ?? req.method, path: prebuilt?.path ?? req.url, headers: outbound, agent }, (upstreamResponse) => {
-        receiveRelayBody(upstreamResponse, maxResponseBytes, payload => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          const status = upstreamResponse.statusCode ?? 502;
-          options.emit({ nonce, kind: "EGRESS_RESPONDED", status });
-          try { observation?.onUpstream({ status, rawHeaders: upstreamResponse.rawHeaders, payload: payload.contiguous() }); } catch { /* an observer fault never changes a response */ }
-          const responseHeaders: Record<string, string | number> = {};
-          for (const [name, value] of Object.entries(upstreamResponse.headers)) {
-            if (RESPONSE_RELAY_HEADERS.has(name) && typeof value === "string") responseHeaders[name] = value;
-          }
-          responseHeaders["content-length"] = payload.length;
-          if (!remote) responseHeaders[OUTCOME_HEADER] = "proxied";
-          if (!res.destroyed) {
-            // Enrollment happens only once the response was completely flushed to the client: `finish` never fires for an aborted response.
-            if (observation) res.once("finish", () => { try { observation.onDelivered(); } catch { /* an observer fault never changes a response */ } });
-            res.writeHead(status, responseHeaders); payload.end(res);
-          }
-          resolve();
-        }, fail);
-      });
-      const timer = setTimeout(() => { upstreamRequest.destroy(); fail("timeout"); }, egressTimeoutMs);
-      upstreamRequest.on("error", (error) => fail(egressErrorKind(error)));
-      upstreamRequest.end(body === null || body.length === 0 ? undefined : Buffer.from(body));
-    });
+  async function forward(req: http.IncomingMessage, res: http.ServerResponse, headers: readonly (readonly [string, string])[], body: Uint8Array | null, nonce: string, hop: number, remote: boolean, prebuilt?: { method: string; path: string; headers: Record<string, string> }, observation: EnrollmentObservation | null = null, closed?: Promise<void>): Promise<void> {
+    const outbound: Record<string, string> = {};
+    if (prebuilt) Object.assign(outbound, prebuilt.headers);
+    else {
+      for (const [name, value] of headers) if (FORWARD_REQUEST_HEADERS.has(name)) outbound[name] = value;
+      outbound[NONCE_HEADER] = nonce;
+      outbound[HOP_HEADER] = String(hop);
+    }
+    const reads = prebuilt?.method === "GET" ? pool : undefined;
+    if (reads && (res.destroyed || req.socket.destroyed)) {
+      options.emit({ nonce, kind: "EGRESS_FAILED", egressError: "cancelled" });
+      return;
+    }
+    if (reads && !reads.available()) {
+      options.emit({ nonce, kind: "EGRESS_FAILED", egressError: "busy" });
+      respondRefusal(res, 503, "egress_failed", false, remote);
+      return;
+    }
+    const result = await relayRequest({
+      host: upstream.host, port: upstream.port, method: prebuilt?.method ?? req.method,
+      path: prebuilt?.path ?? req.url, headers: outbound, agent: reads ?? oneShot,
+    }, body, maxResponseBytes, egressTimeoutMs, reads ? closed : undefined);
+    if (!result.ok) {
+      options.emit({ nonce, kind: "EGRESS_FAILED", egressError: result.kind });
+      if (result.kind !== "cancelled") respondRefusal(res, result.kind === "timeout" ? 504 : 502, "egress_failed", false, remote);
+      return;
+    }
+    const { response, payload } = result;
+    const status = response.statusCode ?? 502;
+    options.emit({ nonce, kind: "EGRESS_RESPONDED", status });
+    try { observation?.onUpstream({ status, rawHeaders: response.rawHeaders, payload: payload.contiguous() }); } catch { /* observer only */ }
+    const responseHeaders: Record<string, string | number> = {};
+    for (const [name, value] of Object.entries(response.headers)) {
+      if (RESPONSE_RELAY_HEADERS.has(name) && typeof value === "string") responseHeaders[name] = value;
+    }
+    responseHeaders["content-length"] = payload.length;
+    if (!remote) responseHeaders[OUTCOME_HEADER] = "proxied";
+    if (!res.destroyed && !req.socket.destroyed) {
+      if (observation) res.once("finish", () => { try { observation.onDelivered(); } catch { /* observer only */ } });
+      res.writeHead(status, responseHeaders);
+      payload.end(res);
+    }
   }
 
   return {
@@ -539,13 +526,19 @@ export function createFront(options: FrontOptions): Front {
       server.listen(bind.port, bind.ip, () => { server.off("error", reject); resolve((server.address() as AddressInfo).port); });
     }),
     listening: () => server.listening,
+    drainPrivate: () => pool ? owners.drain() : Promise.resolve(),
     closeIngress: () => {
       if (server.listening) server.close();
       server.closeIdleConnections();
       return !server.listening;
     },
     close: (deadlineMs = 2_000) => new Promise<void>((resolve) => {
-      server.close(() => { pool?.destroy(); oneShot.destroy(); resolve(); });
+      server.close(() => {
+        clearTimeout(timeout);
+        pool?.destroy();
+        oneShot.destroy();
+        void owners.drain().then(resolve);
+      });
       const timeout = setTimeout(() => { for (const socket of sockets) socket.destroy(); }, deadlineMs);
       timeout.unref();
       server.closeIdleConnections();

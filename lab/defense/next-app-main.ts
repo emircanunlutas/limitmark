@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import next from "next";
+import { RequestOwners, serveOwnedResponse } from "../../defense/transport/request-owner";
 import { importPublicKey } from "../../defense/core/hop-proof";
 import { APP_FINALITY_KINDS, ProducerFinality, parseFence, type FinalityReport } from "../../defense/core/finality";
 import { BoundedEventChannel, type AppEvent } from "../../defense/core/ledger";
@@ -59,6 +60,7 @@ async function start(init: AppInit & { inquiry?: InquiryLabConfig | StagingInqui
   const frontend = next({ dev: false, hostname: "127.0.0.1", quiet: true });
   await frontend.prepare();
   const render = frontend.getRequestHandler();
+  const owners = new RequestOwners();
   const server = http.createServer({
     maxHeaderSize: 16_384, headersTimeout: 10_000, requestTimeout: 15_000, keepAliveTimeout: 5_000,
     requireHostHeader: false,
@@ -66,10 +68,7 @@ async function start(init: AppInit & { inquiry?: InquiryLabConfig | StagingInqui
     // the guarded HTTP path even after that handler is registered.
     shouldUpgradeCallback: () => false,
   }, (req, res) => {
-    void handle(req, res).catch(() => {
-      if (res.headersSent) res.destroy();
-      else empty(res, 500);
-    });
+    owners.track(handle(req, res).catch(() => failed(res)));
   });
   server.maxConnections = 256;
   server.on("connect", (_req, socket) => { counters.protocolRefused++; socket.destroy(); });
@@ -98,27 +97,34 @@ async function start(init: AppInit & { inquiry?: InquiryLabConfig | StagingInqui
     refuse(res, "ob.expect_refused", readMeasurementTag(req.rawHeaders));
   }
 
+  function failed(res: http.ServerResponse) {
+    if (res.headersSent) res.destroy();
+    else empty(res, 500);
+  }
+
   async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const decision = await guard(req);
     if (!decision.ok) return refuse(res, decision.reason, decision.nonce);
-    const { facts, identity } = decision;
+    const { identity } = decision;
     if (!finality.admit(identity.nonce)) return fenced(res);
     counters.admitted++;
     served.received++;
     served.activeHighWater = Math.max(served.activeHighWater, served.received - served.completed - served.aborted);
     // A successful guard has already rejected every unbound input header.
     emit({ ...identity, kind: "APP_ADMITTED", spoofed: 0 });
-    res.once("finish", () => {
-      served.completed++;
-      emit({ ...identity, kind: "APP_COMPLETED", status: res.statusCode });
+    await serveOwnedResponse(res, () => execute(req, res, decision), () => failed(res), finished => {
+      if (finished) {
+        served.completed++;
+        emit({ ...identity, kind: "APP_COMPLETED", status: res.statusCode });
+      } else {
+        served.aborted++;
+        emit({ ...identity, kind: "APP_ABORTED" });
+      }
     });
-    const abort = () => {
-      if (res.writableFinished) return;
-      served.aborted++;
-      emit({ ...identity, kind: "APP_ABORTED" });
-    };
-    if (res.destroyed) return abort();
-    res.once("close", abort);
+  }
+
+  async function execute(req: http.IncomingMessage, res: http.ServerResponse,
+    { facts, identity }: Extract<Awaited<ReturnType<typeof guard>>, { ok: true }>) {
     if (inquiry && facts.method === "POST" && facts.url === MUTATION_TARGET) {
       counters.executed++;
       emit({ ...identity, kind: "APP_EXECUTED" });
@@ -126,6 +132,7 @@ async function start(init: AppInit & { inquiry?: InquiryLabConfig | StagingInqui
         counters.stateMutations++;
         emit({ ...identity, kind: "APP_MUTATED", ...(inquiryId && { inquiryId }) });
       });
+      if (res.destroyed || req.socket.destroyed) return;
       res.writeHead(result.status, { "content-type": "application/json", "cache-control": "private, no-store" });
       res.end(JSON.stringify(result.body));
       return;
@@ -154,6 +161,7 @@ async function start(init: AppInit & { inquiry?: InquiryLabConfig | StagingInqui
       // The fence is applied and reported at the instant the message is handled; the drain then delivers every earlier event first.
       const fence = parseFence(rawFence);
       const report = fence === null ? null : finality.fence(fence);
+      if (rawFence === undefined) await owners.drain();
       const drained = await channel.drain(3_000);
       const stats = { counters, served, guard: guardStats() };
       send(report === null ? { type: "fin_result", drained, channel: channel.stats(), stats } : { type: "fin_result", drained, channel: channel.stats(), stats, finality: report });
@@ -162,6 +170,7 @@ async function start(init: AppInit & { inquiry?: InquiryLabConfig | StagingInqui
       const closed = new Promise<void>((resolve) => server.close(() => resolve()));
       server.closeAllConnections();
       await closed;
+      await owners.drain();
       await frontend.close();
       await inquiry?.close();
     },

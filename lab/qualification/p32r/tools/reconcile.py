@@ -44,7 +44,7 @@ def clients(paths, verified):
             if (receipt := row.get("receipt")):
                 if receipt in receipts:
                     raise ValueError("Duplicate client receipt")
-                receipts[receipt] = row["status"]
+                receipts[receipt] = row["status"] if kind == "ingress_response" else None
                 if receipt not in verified:
                     raise ValueError("Client receipt has no matching chain admission")
             status = row.get("status")
@@ -112,13 +112,13 @@ def gateway(path, observed):
         event[kind] = row
         if kind == "gateway_refused":
             refusals[row.get("admissionRefusal") or str(row["status"])] += 1
-        if kind == "ingress_response" and (receipt := row.get("receipt")):
+        if kind in {"ingress_response", "delivery_reset", "upstream_failure"} and (receipt := row.get("receipt")):
             if receipt in receipts:
                 raise ValueError("Duplicate gateway receipt")
-            receipts[receipt] = row["status"]
+            receipts[receipt] = row["status"] if kind == "ingress_response" else None
     from datetime import datetime
     for event in keyed.values():
-        end = event.get("ingress_response") or event.get("gateway_refused") or event.get("gateway_cancelled")
+        end = event.get("ingress_response") or event.get("gateway_refused") or event.get("gateway_cancelled") or event.get("delivery_reset") or event.get("upstream_failure")
         if end and (queue := event.get("gateway_queued")):
             waits.append((datetime.fromisoformat(end["at"]) - datetime.fromisoformat(queue["at"])).total_seconds() * 1000)
     return receipts, {"eventCounts": dict(counts), "refusals": dict(refusals), "queueEntryToOutcomeMs": stats(waits),

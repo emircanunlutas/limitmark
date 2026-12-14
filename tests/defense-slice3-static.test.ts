@@ -105,10 +105,12 @@ const TRANSPORT_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
 
 /** CR4 extends the reviewed surface to the complete-body barrier and socket ownership. */
 const OWNERSHIP_SHA256: Readonly<Record<string, string>> = {
-  "defense/boundary/boundary.ts": "9ec026a181f6831cc8a4a9f2a7093bc49b8e330b8a6877d529a30206f5480dc7",
+  "defense/boundary/boundary.ts": "83c91efb971599c72f4a72c7dd3d05084fa30d91fb83106f4f4b8efeba1d0746",
   "defense/core/lineage.ts": "9df031d139f794d44f5db237751b39c300ad6d5212e9a6e144f66f62ff92013e",
+  "defense/boundary/main.ts": "51065a9e89f322a519a8f94e2d851dd81cebe9519fcf41fa3007c30d88e7f7c7",
   "defense/transport/private-read-pool.ts": "a96a39fceb601bc4ca75cafccb9492375aeaf60dc632d158dc8d0f201fdee7ac",
   "defense/transport/relay-body.ts": "f3e1c14023a41b03dccc55937200455c883cafc0e8fb8ef15ec3eab3b7f5a4c7",
+  "defense/transport/request-owner.ts": "011dc8e1ad56f3970fb755ab1f22a8d79484dd6cdd95765502b4ec8b0a405c2e",
 };
 
 test("Slice-1/2 files retain exact baseline pins outside the explicitly pinned amendments", () => {

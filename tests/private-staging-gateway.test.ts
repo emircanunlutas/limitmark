@@ -22,7 +22,7 @@ test("private staging gates the complete origin and records ingress outcomes sep
     const ingress = createServer({ ...ingressTls, ca: gatewayTls.cert, requestCert: true, rejectUnauthorized: true }, (req, res) => {
       paths.push(req.url!);
       ingressSockets.add(req.socket.remotePort);
-      assert.deepEqual(req.headers, { host: "127.0.0.1:" + ingressPort, connection: "keep-alive" });
+      assert.deepEqual(req.headers, { host: "127.0.0.1:" + ingressPort, "x-limitmark-early-receipt": "1", connection: "keep-alive" });
       res.writeHead(req.url === "/admin" ? 404 : 200, {
         "content-type": "text/plain", "cache-control": "public, max-age=3600", etag: '"private"',
         "x-limitmark-receipt": receipt,
@@ -66,7 +66,7 @@ test("private staging gates the complete origin and records ingress outcomes sep
         const req = request({
           ca: browserTls.cert, hostname: "127.0.0.1", port, path, method, agent: pool,
           headers: authorized ? { authorization: authorized === true ? authorization : authorized,
-            "x-forwarded-for": "ignored", "if-none-match": '"private"' } : {},
+            "x-forwarded-for": "ignored", "x-limitmark-early-receipt": "spoof", "if-none-match": '"private"' } : {},
         }, res => {
           let body = "";
           res.setEncoding("utf8").on("data", chunk => { body += chunk; });
