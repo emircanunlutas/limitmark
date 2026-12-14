@@ -87,15 +87,16 @@ function signedFront(upstreamPort: number, options: { egressTimeoutMs?: number; 
   });
 }
 
-function boundaryChain(appPort: number, readScope: boolean, forwardTimeoutMs: number, events: { nonce?: string | null; kind: string }[] = []) {
+function boundaryChain(appPort: number, readScope: boolean, forwardTimeoutMs: number, events: { nonce?: string | null; kind: string }[] = [], badSigner = false) {
   const { root, material, issue } = keys();
   const boundary = createBoundary({
-    appPort, keyP: importPublicKey(material.publicP), kidP: root.kidP, boundaryId: root.boundaryId, keyB: importPrivateKey(material.privateB), kidB: root.kidB, appId: root.appId,
+    appPort, keyP: importPublicKey(material.publicP), kidP: root.kidP, boundaryId: root.boundaryId, keyB: badSigner ? importPublicKey(material.publicB) : importPrivateKey(material.privateB), kidB: root.kidB, appId: root.appId,
     limits: { replayCapacity: 4_096, bodyDeadlineMs: 2_000, forwardTimeoutMs, baLifetimeMs: 1_500 }, ...(readScope && { readOnlyAssets: [], privateInquiry: true as const }),
     emit: event => { events.push(event as { nonce?: string | null; kind: string }); return events.length; },
   });
   // The front itself stays one-shot here, so every read it accepts reaches the Boundary.
-  const front = (boundaryPort: number) => createFront({
+  const front = (boundaryPort: number, privateReadPool?: true) => createFront({
+    privateReadPool,
     upstream: { host: "127.0.0.1", port: boundaryPort }, emit: () => 1, layer: new SemanticGate(new ShapeGate()), hop: issue, egressTimeoutMs: 10_000,
   });
   return { boundary, front };
@@ -159,6 +160,37 @@ test("Plane: close tears down an in-flight one-shot POST instead of leaving it t
   } finally { up.close(); }
 });
 
+test("caller disconnect cannot cancel a dispatched write or trigger a retry", { timeout: 8000 }, async () => {
+  const submitted = Promise.withResolvers<http.ServerResponse>();
+  let count = 0;
+  const app = http.createServer((req, res) => {
+    count++;
+    req.resume();
+    req.on("end", () => submitted.resolve(res));
+  }).listen(0, "127.0.0.1");
+  await once(app, "listening");
+  const { boundary, front: makeFront } = boundaryChain((app.address() as AddressInfo).port, true, 5000);
+  const front = makeFront(await boundary.listen(), true);
+  try {
+    const port = await front.listen();
+    const client = http.request({ host: "127.0.0.1", port, method: "POST", path: "/api/public-inquiries", agent: false,
+      headers: { "x-ba0-nonce": nonce(), "content-type": FORM, origin: `http://127.0.0.1:${port}`, "content-length": Buffer.byteLength(validForm) },
+    }).on("error", () => {});
+    client.end(validForm);
+    const reply = await submitted.promise;
+    client.destroy();
+    for (let i = 0; i < 200 && front.connectionStats().active; i++) await pause(5);
+    assert.equal(front.connectionStats().active, 0);
+    assert.equal(front.stats().inFlight, 1);
+    reply.end("committed");
+    await boundary.drainPrivate();
+    await front.close(100);
+    assert.equal(boundary.stats().forwardResponded, 1);
+    assert.equal(front.stats().aborted, 1);
+    assert.equal(count, 1);
+  } finally { await front.close(100); await boundary.close(); app.closeAllConnections(); app.close(); }
+});
+
 test("Plane: a 17th concurrent signed GET is refused at once instead of queueing behind held reads", async () => {
   const up = await recorder(req => req.method === "GET");
   const front = signedFront(up.port, { privateReadPool: true, egressTimeoutMs: 10_000 });
@@ -217,6 +249,21 @@ test("Boundary: a 17th concurrent read is refused before any app proof is issued
     assert.equal(boundary.stats().appProofsIssued, 16);
     assert.equal(boundary.stats().admitted, 16);
   } finally { app.close(); await front.close(100); await boundary.close(); }
+});
+
+test("Boundary: BA signing failure remains distinguishable from an exhausted read pool", async () => {
+  const app = await recorder();
+  const events: { kind: string }[] = [];
+  const { boundary, front: makeFront } = boundaryChain(app.port, true, 5000, events, true);
+  const front = makeFront(await boundary.listen());
+  try {
+    const reply = await send(await front.listen(), "GET", "/gizlilik", { "x-ba0-nonce": nonce() });
+    await boundary.drainPrivate();
+    assert.equal(reply.status, 503);
+    assert.equal(app.seen.length, 0);
+    assert.equal(boundary.stats().rejectedByReason["ob.read_pool_full"], 0);
+    assert.deepEqual(events.map(event => event.kind), ["BOUNDARY_ARRIVED", "BOUNDARY_ADMITTED", "BOUNDARY_RESPONDED"]);
+  } finally { await front.close(100); await boundary.close(); app.close(); }
 });
 
 test("Boundary: the default profile stays one-shot and close tears down an in-flight forward", async () => {
