@@ -162,3 +162,50 @@ test("CR1 acceptance C2: CLI with an fsync stuck past the acknowledgement deadli
   // The row's bytes reached the file even though the client was told 503; the run must be treated as incomplete.
   assert.deepEqual(cli.rows().map(row => row.kind), ["visitor_denied"]);
 });
+
+// F-2: listen() resolves the loopback host asynchronously, so a stop signal delivered right after listen() is called
+// arrives while server.listening is still false. The gateway must still stop instead of serving until SIGKILL.
+for (const name of ["SIGTERM", "SIGINT"] as const) {
+  test(`CR1 closure F2: a ${name} delivered before the listener exists stops the gateway cleanly`, { timeout: 20_000 }, async t => {
+    const directory = mkdtempSync(join(tmpdir(), "cr1-f2-cli-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const certificate = syntheticTlsCertificate();
+    for (const part of ["browser", "gateway"]) {
+      writeFileSync(join(directory, part + ".crt"), certificate.cert);
+      writeFileSync(join(directory, part + ".key"), certificate.key, { mode: 0o600 });
+    }
+    writeFileSync(join(directory, "ingress-ca.crt"), certificate.cert);
+    const visitors = join(directory, "visitors.json");
+    writeFileSync(visitors, JSON.stringify({ reviewer: createHash("sha256").update("unused").digest("hex") }));
+    const early = join(directory, "early-signal.cjs");
+    writeFileSync(early, [
+      'const https = require("node:https");',
+      "const listen = https.Server.prototype.listen;",
+      "https.Server.prototype.listen = function (...args) {",
+      "  const result = listen.apply(this, args);",
+      `  process.send("listening=" + this.listening);`,
+      `  process.emit(${JSON.stringify(name)}, ${JSON.stringify(name)});`,
+      "  return result;",
+      "};",
+    ].join("\n"));
+    const audit = join(directory, "gateway.jsonl");
+    const port = await openPort();
+    const child = fork(CLI, [String(port), String(port === 65535 ? 65534 : port + 1), directory, visitors, audit], {
+      execArgv: ["--import", "tsx", "--require", early], stdio: ["ignore", "pipe", "pipe", "ipc"],
+    });
+    t.after(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+    const messages: string[] = [];
+    child.on("message", message => messages.push(String(message)));
+    let stdout = "";
+    let stderr = "";
+    child.stdout!.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+    child.stderr!.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+    const exit = once(child, "exit") as Promise<[number | null, string | null]>;
+    const outcome = await Promise.race([exit, new Promise<"running">(resolve => setTimeout(() => resolve("running"), 8_000))]);
+    assert.notEqual(outcome, "running", `gateway ignored a ${name} delivered before listening and kept serving: ${stdout}`);
+    assert.deepEqual(outcome, [0, null], stderr);
+    assert.deepEqual(messages, ["listening=false"], "the signal was not delivered before the listener existed");
+    assert.doesNotMatch(stdout, /Staging gateway ready/);
+    assert.equal(readFileSync(audit, "utf8"), "");
+  });
+}

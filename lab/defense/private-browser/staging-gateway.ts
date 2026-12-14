@@ -500,7 +500,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const server = createStagingGateway({
     ingressPort: Number(ingressPort), browserTls, ingressTls, credentials, audit: writer.append,
   });
-  const stop = () => { if (server.listening) server.close(); };
+  // listen() resolves its host asynchronously, so a stop signal can arrive before the listener exists.
+  // Remember it and close as soon as the listener is up, instead of serving until SIGKILL.
+  let stopRequested = false;
+  const stop = () => {
+    stopRequested = true;
+    if (server.listening) server.close();
+  };
   async function closeAudit() {
     try {
       await server.drainAudit();
@@ -518,5 +524,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   });
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
-  server.listen(Number(port), LOOPBACK, () => console.log("Staging gateway ready"));
+  server.listen(Number(port), LOOPBACK, () => {
+    if (stopRequested) server.close();
+    else console.log("Staging gateway ready");
+  });
 }
