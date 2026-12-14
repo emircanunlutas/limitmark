@@ -14,6 +14,7 @@
  * was already sealed, before any event and any layer. It never admits, routes or labels anything.
  */
 import http from "node:http";
+import { PrivateReadPool } from "../core/private-read-pool";
 import type { AddressInfo, Socket } from "node:net";
 import { randomBytes } from "node:crypto";
 import { LayerComposer, type ComposerOptions, type ComposerStats } from "../core/composer";
@@ -59,6 +60,7 @@ export type FrontOptions = {
    */
   ingress?: { ip: string; port: number };
   privateInquiryKey?: string;
+  privateReadPool?: true;
   /** Connection cap of the listener (default 512). */
   maxConnections?: number;
   /**
@@ -201,7 +203,7 @@ export function createFront(options: FrontOptions): Front {
   const bodyDeadlineMs = options.bodyDeadlineMs ?? 5_000;
   const egressTimeoutMs = options.egressTimeoutMs ?? 5_000;
   const maxResponseBytes = options.maxResponseBytes ?? 1_048_576;
-  const agent = new http.Agent({ keepAlive: false });
+  const pool = options.privateReadPool && !options.ingress ? new PrivateReadPool() : undefined;
   const stats: FrontStats = { accepted: 0, inFlight: 0, inFlightHighWater: 0, parserRejected: 0, proxied: 0, completed: 0, aborted: 0, strippedHeaders: 0 };
   const sockets = new Set<Socket>();
   const hopStats: HopStats = { issued: 0, signFailures: 0, droppedUnbound: 0 };
@@ -493,6 +495,13 @@ export function createFront(options: FrontOptions): Front {
         respondRefusal(res, kind === "timeout" ? 504 : 502, "egress_failed", false, remote);
         resolve();
       };
+      const agent = prebuilt?.method === "GET" && pool ? pool : false;
+      if (agent && !agent.available()) {
+        options.emit({ nonce, kind: "EGRESS_FAILED", egressError: "error" });
+        respondRefusal(res, 502, "egress_failed", false, remote);
+        resolve();
+        return;
+      }
       const upstreamRequest = http.request({ host: upstream.host, port: upstream.port, method: prebuilt?.method ?? req.method, path: prebuilt?.path ?? req.url, headers: outbound, agent }, (upstreamResponse) => {
         const chunks: Buffer[] = [];
         let total = 0;
@@ -544,7 +553,7 @@ export function createFront(options: FrontOptions): Front {
       return !server.listening;
     },
     close: (deadlineMs = 2_000) => new Promise<void>((resolve) => {
-      server.close(() => { agent.destroy(); resolve(); });
+      server.close(() => { pool?.destroy(); resolve(); });
       const timeout = setTimeout(() => { for (const socket of sockets) socket.destroy(); }, deadlineMs);
       timeout.unref();
       server.closeIdleConnections();

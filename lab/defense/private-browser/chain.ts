@@ -87,7 +87,7 @@ export async function startDefenseChain(
       ...(inquiry && { privateInquiry: true }),
     });
     plane = await PlaneProcess.start(sink, {
-      upstreamPort: boundary.port, hop: trust.planeInit(hop.pbLifetimeMs), l2, egressTimeoutMs: 6_000, assets: [...assets], authorizationPage: true,
+      upstreamPort: boundary.port, hop: trust.planeInit(hop.pbLifetimeMs), l2, egressTimeoutMs: 6_000, assets: [...assets], authorizationPage: true, privateReadPool: true,
       ...(inquiry && { privateInquiryKey: inquiry.planeKey }),
       ...(mode === "continuous" && { localOpenReads: true }),
     }, 20_000, PLANE_L2_ENTRY);

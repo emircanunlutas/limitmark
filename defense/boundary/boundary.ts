@@ -10,6 +10,7 @@
  * handshake or connection-state exhaustion.
  */
 import http from "node:http";
+import { PrivateReadPool } from "../core/private-read-pool";
 import type { AddressInfo } from "node:net";
 import type { KeyObject } from "node:crypto";
 import type { BoundaryEvent, EgressErrorKind } from "../core/ledger";
@@ -84,7 +85,7 @@ export function createBoundary(options: BoundaryOptions): Boundary {
   };
   const baIssuer: BaIssuerConfig = { kid: options.kidB, privateKey: options.keyB, appId: options.appId, lifetimeMs: options.limits.baLifetimeMs, now: wall };
   const upstream = Object.freeze({ host: "127.0.0.1" as const, port: options.appPort });
-  const agent = new http.Agent({ keepAlive: false });
+  const pool = readOnlyTargets !== null ? new PrivateReadPool() : undefined;
   const sockets = new Set<import("node:net").Socket>();
   const counters = {
     arrived: 0, admitted: 0, rejected: 0, appProofsIssued: 0, relayed: 0, forwardResponded: 0, forwardFailed: 0, responded: 0, aborted: 0, parserRejected: 0, protocolRefused: 0,
@@ -167,7 +168,10 @@ export function createBoundary(options: BoundaryOptions): Boundary {
 
     let headers: Record<string, string> | null = null;
     let baTag = "";
-    try {
+    // Refuse before signing. No asynchronous gap between checking and dispatch.
+    if (method === "GET" && pool && !pool.available()) {
+      sendStatus(res, 503, "refused");
+    } else try {
       const issued = issueBa(baIssuer, outcome.pb);
       baTag = issued.tag;
       counters.appProofsIssued++;
@@ -208,6 +212,7 @@ export function createBoundary(options: BoundaryOptions): Boundary {
         sendStatus(res, kind === "timeout" ? 504 : 502, "forward_failed");
         resolve();
       };
+      const agent = method === "GET" && pool ? pool : false;
       const upstreamRequest = http.request({ host: upstream.host, port: upstream.port, method, path, headers, agent }, (upstreamResponse) => {
         const chunks: Buffer[] = [];
         let total = 0;
@@ -247,7 +252,7 @@ export function createBoundary(options: BoundaryOptions): Boundary {
       server.listen(0, "127.0.0.1", () => { server.off("error", reject); resolve((server.address() as AddressInfo).port); });
     }),
     close: () => new Promise<void>((resolve) => {
-      server.close(() => { agent.destroy(); resolve(); });
+      server.close(() => { pool?.destroy(); resolve(); });
       const timeout = setTimeout(() => { for (const socket of sockets) socket.destroy(); }, 1_000);
       timeout.unref();
       server.closeIdleConnections();
