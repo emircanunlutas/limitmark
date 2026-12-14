@@ -10,6 +10,7 @@
  * handshake or connection-state exhaustion.
  */
 import http from "node:http";
+import { receiveRelayBody } from "../core/relay-body";
 import { PrivateReadPool } from "../core/private-read-pool";
 import type { AddressInfo } from "node:net";
 import type { KeyObject } from "node:crypto";
@@ -214,29 +215,19 @@ export function createBoundary(options: BoundaryOptions): Boundary {
       };
       const agent = method === "GET" && pool ? pool : false;
       const upstreamRequest = http.request({ host: upstream.host, port: upstream.port, method, path, headers, agent }, (upstreamResponse) => {
-        const chunks: Buffer[] = [];
-        let total = 0;
-        upstreamResponse.on("data", (chunk: Buffer) => {
-          total += chunk.length;
-          if (total > MAX_RESPONSE_BYTES) { upstreamRequest.destroy(); fail("error"); return; }
-          chunks.push(chunk);
-        });
-        upstreamResponse.on("error", () => fail("reset"));
-        upstreamResponse.on("aborted", () => fail("reset"));
-        upstreamResponse.on("end", () => {
+        receiveRelayBody(upstreamResponse, MAX_RESPONSE_BYTES, payload => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
           const status = upstreamResponse.statusCode ?? 502;
           counters.forwardResponded++;
           options.emit({ nonce, kind: "BOUNDARY_FORWARD_RESPONDED", status });
-          const payload = Buffer.concat(chunks);
           const relayed: Record<string, string | number> = {};
           for (const [name, value] of Object.entries(upstreamResponse.headers)) if (RELAY_RESPONSE_HEADERS.has(name) && typeof value === "string") relayed[name] = value;
           relayed["content-length"] = payload.length;
-          if (!res.destroyed) { res.writeHead(status, relayed); res.end(payload); }
+          if (!res.destroyed) { res.writeHead(status, relayed); payload.end(res); }
           resolve();
-        });
+        }, fail);
       });
       const timer = setTimeout(() => { upstreamRequest.destroy(); fail("timeout"); }, options.limits.forwardTimeoutMs);
       upstreamRequest.on("error", (error) => fail(forwardErrorKind(error)));

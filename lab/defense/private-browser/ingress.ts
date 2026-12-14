@@ -1,6 +1,7 @@
 import { FORM_CONTENT_TYPE } from "../../../defense/core/semantic-request";
 import { once } from "node:events";
 import http from "node:http";
+import { receiveRelayBody } from "../../../defense/core/relay-body";
 import { PrivateReadPool } from "../../../defense/core/private-read-pool";
 import https, { type ServerOptions } from "node:https";
 import type { TLSSocket } from "node:tls";
@@ -167,35 +168,22 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
         "content-type": FORM_CONTENT_TYPE, "content-length": length![0],
       }) },
     }, response => {
-      const chunks: Buffer[] = [];
-      let bytes = 0;
-      response.on("data", (chunk: Buffer) => {
-        if (answer) return;
-        bytes += chunk.length;
-        if (bytes > MAX_RELAYED_ASSET_BYTES) {
-          fail("error");
-          return;
-        }
-        chunks.push(chunk);
-      });
-      response.once("error", () => fail("error"));
-      response.once("end", () => {
-        if (!response.complete) return fail("error");
+      receiveRelayBody(response, MAX_RELAYED_ASSET_BYTES, body => {
         // From this point a pooled socket may already have another owner.
         released = !post;
         if (completed || answer || res.destroyed) return;
         const status = response.statusCode ?? 502;
         const outcome = response.headers[OUTCOME_HEADER];
         answer = { result: "response", status, outcomeHeader: typeof outcome === "string" ? outcome : undefined };
-        const headers: http.OutgoingHttpHeaders = { [RECEIPT_HEADER]: receipt, "content-length": bytes };
+        const headers: http.OutgoingHttpHeaders = { [RECEIPT_HEADER]: receipt, "content-length": body.length };
         // Exactly the Plane's closed relay set: this hop neither adds nor removes a response policy the chain delivers.
         for (const name of RESPONSE_RELAY_HEADERS) {
           const value = response.headers[name];
           if (typeof value === "string") headers[name] = value;
         }
         res.writeHead(status, headers);
-        res.end(Buffer.concat(chunks, bytes));
-      });
+        body.end(res);
+      }, () => fail("error"));
     });
 
     function fail(result: "error" | "timeout") {

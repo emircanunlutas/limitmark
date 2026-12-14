@@ -14,6 +14,7 @@
  * was already sealed, before any event and any layer. It never admits, routes or labels anything.
  */
 import http from "node:http";
+import { receiveRelayBody } from "../core/relay-body";
 import { PrivateReadPool } from "../core/private-read-pool";
 import type { AddressInfo, Socket } from "node:net";
 import { randomBytes } from "node:crypto";
@@ -503,23 +504,13 @@ export function createFront(options: FrontOptions): Front {
         return;
       }
       const upstreamRequest = http.request({ host: upstream.host, port: upstream.port, method: prebuilt?.method ?? req.method, path: prebuilt?.path ?? req.url, headers: outbound, agent }, (upstreamResponse) => {
-        const chunks: Buffer[] = [];
-        let total = 0;
-        upstreamResponse.on("data", (chunk: Buffer) => {
-          total += chunk.length;
-          if (total > maxResponseBytes) { upstreamRequest.destroy(); fail("error"); return; }
-          chunks.push(chunk);
-        });
-        upstreamResponse.on("error", () => fail("reset"));
-        upstreamResponse.on("aborted", () => fail("reset"));
-        upstreamResponse.on("end", () => {
+        receiveRelayBody(upstreamResponse, maxResponseBytes, payload => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
           const status = upstreamResponse.statusCode ?? 502;
           options.emit({ nonce, kind: "EGRESS_RESPONDED", status });
-          const payload = Buffer.concat(chunks);
-          try { observation?.onUpstream({ status, rawHeaders: upstreamResponse.rawHeaders, payload }); } catch { /* an observer fault never changes a response */ }
+          try { observation?.onUpstream({ status, rawHeaders: upstreamResponse.rawHeaders, payload: payload.contiguous() }); } catch { /* an observer fault never changes a response */ }
           const responseHeaders: Record<string, string | number> = {};
           for (const [name, value] of Object.entries(upstreamResponse.headers)) {
             if (RESPONSE_RELAY_HEADERS.has(name) && typeof value === "string") responseHeaders[name] = value;
@@ -529,10 +520,10 @@ export function createFront(options: FrontOptions): Front {
           if (!res.destroyed) {
             // Enrollment happens only once the response was completely flushed to the client: `finish` never fires for an aborted response.
             if (observation) res.once("finish", () => { try { observation.onDelivered(); } catch { /* an observer fault never changes a response */ } });
-            res.writeHead(status, responseHeaders); res.end(payload);
+            res.writeHead(status, responseHeaders); payload.end(res);
           }
           resolve();
-        });
+        }, fail);
       });
       const timer = setTimeout(() => { upstreamRequest.destroy(); fail("timeout"); }, egressTimeoutMs);
       upstreamRequest.on("error", (error) => fail(egressErrorKind(error)));
