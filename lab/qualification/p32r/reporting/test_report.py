@@ -216,11 +216,23 @@ class ReportingTest(unittest.TestCase):
             self.assertEqual((result["validation"], result["termination"]), ("incomplete", "abnormal"), change)
             self.assertTrue(any(entry["reason"].startswith("gateway exited abnormally") and
                                 entry["source"] == "gate.state.json" for entry in result["anomalies"]))
-        self.write("gate.state.json", state | {"Running": True, "Status": "running"})
-        self.assertEqual(self.evaluate()["validation"], "incomplete")
+        for change in ({"Error": "runtime error"}, {"Dead": True}, {"Status": "dead"},
+                       {"OOMKilled": True}, {"Running": True, "OOMKilled": True},
+                       {"ExitCode": 143}, {"FinishedAt": "2026-01-01T00:00:59Z"}):
+            self.write("gate.state.json", state | change)
+            result = self.evaluate()
+            self.assertEqual((result["validation"], result["termination"]), ("incomplete", "abnormal"), change)
+        for change in ({"Running": True, "Status": "running"}, {"Status": "created"},
+                       {"Restarting": True}, {"Paused": True}, {"Pid": 123},
+                       {"FinishedAt": "2026-01-01T00:01:02Z"}):
+            self.write("gate.state.json", state | change)
+            result = self.evaluate()
+            self.assertEqual((result["validation"], result["termination"]), ("incomplete", "unknown"), change)
         self.write("gate.state.json", state | {"ExitCode": "0"})
         self.assertEqual(self.evaluate()["validation"], "invalid")
+        self.assertEqual(self.evaluate()["termination"], "unknown")
         (self.root / "gate.state.json").unlink()
+        self.assertEqual(self.evaluate()["termination"], "unknown")
         self.assertEqual(self.evaluate()["validation"], "incomplete")
 
     def test_anchored_export_must_contain_the_bytes_reported(self):

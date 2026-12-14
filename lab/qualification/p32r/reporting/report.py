@@ -133,7 +133,14 @@ def component_state(path):
     data = source_json(path)
     require(type(data.get("Running")) is bool and type(data.get("OOMKilled")) is bool and count(data.get("ExitCode")),
             "invalid component state")
+    failed = data.get("Dead") is True or data.get("Status") == "dead" or bool(data.get("Error"))
+    exited = (data.get("Status") == "exited" and data.get("Restarting") is False and
+              data.get("Paused") is False and data.get("Dead") is False and data.get("Error") == "" and
+              count(data.get("Pid")) and data["Pid"] == 0)
+    if exited and not data["Running"] and not data["ExitCode"] and not data["OOMKilled"]:
+        require(timestamp(data["FinishedAt"]).year > 1, "gateway has no finish time")
     return {"running": data["Running"], "exitCode": data["ExitCode"], "oomKilled": data["OOMKilled"],
+            "exited": exited, "failed": failed,
             "finishedAt": data.get("FinishedAt")}
 
 
@@ -527,17 +534,28 @@ def experiment(root, plan):
     if finalized is not None and finalized["outcome"] == "abnormal":
         issue("unattributed", finalized["reason"], source_specs["closeout"], stopped=True)
     gateway = results.get("gatewayState")
+    gateway_known = "gatewayState" not in source_specs and plan["class"] not in REQUIRED_SOURCES
     if gateway is not None:
         # The gateway exits 0 only after draining every evidence token and the audit writer. Any other exit
         # (audit latch, deadline with durability unknown, SIGKILL after the stop timeout, OOM) leaves the
         # audit evidence of the run unproven, whatever the runner's own closeout says.
-        if gateway["running"]:
-            issue("instrumentation", "gateway still running at closeout", source_specs["gatewayState"],
-                  unfinished=True)
-        elif gateway["exitCode"] != 0 or gateway["oomKilled"]:
+        source = source_specs["gatewayState"]
+        if gateway["exitCode"] != 0 or gateway["oomKilled"] or gateway["failed"]:
             issue("unattributed", "gateway exited abnormally (exit code %d%s)" % (
                 gateway["exitCode"], ", OOM killed" if gateway["oomKilled"] else ""),
-                source_specs["gatewayState"], unfinished=True, stopped=True)
+                source, unfinished=True, stopped=True)
+        elif gateway["running"] or not gateway["exited"]:
+            issue("instrumentation", "gateway still running at closeout" if gateway["running"] else
+                  "gateway lacks a terminal Docker state", source, unfinished=True)
+        elif finalized:
+            finished = timestamp(gateway["finishedAt"])
+            if finished < timestamp(finalized["stopRequestedAt"]):
+                issue("unattributed", "gateway exited before the requested stop", source,
+                      unfinished=True, stopped=True)
+            elif finished > timestamp(finalized["finishedAt"]):
+                issue("instrumentation", "gateway exited after reported closeout", source, unfinished=True)
+            else:
+                gateway_known = True
 
     chain = results.get("chainStatus")
     if chain:
@@ -581,7 +599,7 @@ def experiment(root, plan):
     elif export:
         bind_inputs_to_export(root, plan, export, inputs, issue, source_specs["custody"])
     termination = "abnormal" if abnormal else (
-        "normal" if finalized is not None and ("watchdog" not in results or guard is not None) else "unknown")
+        "normal" if gateway_known and finalized is not None and ("watchdog" not in results or guard is not None) else "unknown")
     validation = "incomplete" if incomplete else "invalid" if invalid else "valid"
     return {"runId": run_id, "class": plan["class"], "validation": validation,
             "termination": termination, "anomalies": issue_rows, "inputs": inputs, "clients": client_results,
