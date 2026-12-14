@@ -48,6 +48,9 @@ def process(pid):
         "/lab/defense/next-app-main.ts": "guarded-next-app",  # builds before the CR2 bootstrap
     }
     labels = {label for path, label in entries.items() if any(arg.endswith(path) for arg in argv)}
+    # Docker init (stack.sh runs the gateway with --init) repeats the gateway argv. It is not the workload.
+    if argv[0].rsplit("/", 1)[-1] == "docker-init":
+        labels = set()
     return {"pid": pid, "startTicks": stat[19], "parent": stat[1], "comm": name.partition("(")[2],
             "cpuTicks": int(stat[11]) + int(stat[12]), "labels": sorted(labels),
             "memory": memory, "schedstat": threads, "io": read(root / "io")}

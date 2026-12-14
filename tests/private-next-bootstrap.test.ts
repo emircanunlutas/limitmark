@@ -14,6 +14,10 @@ test("guarded Next loads its entry graph without retaining TypeScript hooks", ()
     await import("./next-app-bootstrap.cjs");
     assert.equal(process.listenerCount("message"), 1);
     assert.equal(load.extensions[".ts"], original);
+    // Native type stripping may accept erasable TS. This fixture needs a
+    // transform, so loading it after the handshake boundary must fail.
+    assert.throws(() => load("../../tests/fixtures/late-transform.cts"),
+      error => error.code === "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX" || error instanceof SyntaxError);
   `], {
     cwd: "lab/defense",
     env: { NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1", SystemRoot: process.env.SystemRoot },

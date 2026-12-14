@@ -4,7 +4,7 @@ set -euo pipefail
 image=${1:?local candidate image}
 output=${2:?new evidence directory}
 mode=${3:-read}
-[[ "$mode" == read || "$mode" == app-loss || "$mode" == shared-net || "$mode" == supervisor-loss || "$mode" == app-term || "$mode" == stale-slot || "$mode" == legacy ]]
+[[ "$mode" == read || "$mode" == child-loss || "$mode" == app-loss || "$mode" == shared-net || "$mode" == supervisor-loss || "$mode" == app-term || "$mode" == stale-slot || "$mode" == legacy ]]
 umask 077
 mkdir "$output"
 run="lm-slot-$(date +%s)-$$-$RANDOM"
@@ -110,11 +110,22 @@ docker exec "$edge" cat /proc/net/tcp /proc/net/tcp6 > "$output/supervisor-tcp.t
 docker exec -i "$app" python3 -c '
 import os, pathlib, sys
 pid, = pathlib.Path("/proc/1/task/1/children").read_text().split()
+# Inspect the actual process created by app-slot.py, not its source text.
+argv = pathlib.Path("/proc",pid,"cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+assert len(argv) == 2 and argv[0] == b"node" and argv[1].endswith(b"/lab/defense/next-app-bootstrap.cjs"), argv
+print("Verified private Node bootstrap without preload flags")
 fds = [os.readlink(p) for p in pathlib.Path("/proc",pid,"fd").iterdir()]
 sockets = {fd for fd in fds if fd.startswith("socket:[")}
 inet = {"socket:["+line.split()[9]+"]" for line in sys.stdin if line.split()[0]!="sl"}
 assert len(sockets)>=2 and inet and sockets.isdisjoint(inet)
 print("No application FD matches a supervisor TCP socket")' < "$output/supervisor-tcp.txt" >> "$output/isolation.txt"
+fi
+
+# Exercise the exact entry from the running slot image with a fresh IPC
+# handshake in a separate process. This inspects the loader after bootstrap
+# without preloading test code in the serving process or opening a debugger.
+if [[ "$mode" == read ]]; then
+    docker exec "$app" node --import tsx --test tests/private-next-bootstrap.test.ts > "$output/loader.tap"
 fi
 
 # The verifier shares only the entry loopback namespace and client credentials.
@@ -150,6 +161,14 @@ if [[ "$mode" == supervisor-loss ]]; then
     docker kill "$edge" >/dev/null
     timeout 12 docker wait "$app" >/dev/null
     exit 0
+elif [[ "$mode" == child-loss ]]; then
+    # The real Python supervisor must report a child failure through the IPC
+    # bridge. Killing the container instead would bypass that code entirely.
+    docker exec "$app" python3 -c '
+import os, pathlib, signal
+pid, = pathlib.Path("/proc/1/task/1/children").read_text().split()
+os.kill(int(pid), signal.SIGKILL)'
+    [[ $(timeout 15 docker wait "$app") == 1 ]]
 elif [[ "$mode" == app-term ]]; then
     docker kill --signal TERM "$app" >/dev/null
 elif [[ "$mode" == app-loss ]]; then
@@ -157,17 +176,17 @@ elif [[ "$mode" == app-loss ]]; then
 else
     docker kill --signal TERM "$edge" >/dev/null
 fi
-code=$(docker wait "$edge")
+code=$(timeout 45 docker wait "$edge")
 docker cp "$edge:/out/run/." "$output/"
 if [[ "$mode" == read || "$mode" == stale-slot || "$mode" == legacy ]]; then
     [[ "$code" == 0 ]]
-    if [[ "$mode" == read || "$mode" == stale-slot ]]; then [[ $(docker wait "$app") == 0 ]]; fi
+    if [[ "$mode" == read || "$mode" == stale-slot ]]; then [[ $(timeout 15 docker wait "$app") == 0 ]]; fi
     docker run --rm -i "${runtime[@]}" --network none -v "$run-evidence:/out:ro" "$image" sh -ec '
         cat >/tmp/client.json
         node --import tsx lab/defense/private-browser/verify.ts /out/run /tmp/client.json
     ' < "$output/client.json" > "$output/reconciliation.json"
-    node -e 'const x=JSON.parse(require("fs").readFileSync(process.argv[1])); require("assert").deepStrictEqual(x.matches.map(m=>m.decision),["application-response","plane-l1-refusal"])' "$output/reconciliation.json"
+    python3 -c 'import json,sys; assert [m["decision"] for m in json.load(open(sys.argv[1]))["matches"]] == ["application-response","plane-l1-refusal"]' "$output/reconciliation.json"
 else
     [[ "$code" != 0 ]]
-    node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1])); require("assert")(s.reason==="service-exited" && s.complete===false && s.drained===false)' "$output/summary.json"
+    python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert s["reason"]=="service-exited" and s["complete"] is False and s["drained"] is False' "$output/summary.json"
 fi
