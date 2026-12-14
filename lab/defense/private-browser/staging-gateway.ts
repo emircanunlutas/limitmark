@@ -20,6 +20,8 @@ const MAX_ACTIVE = 12;
 // Four ordinary six-connection browser fan-outs can share twelve active slots.
 const MAX_WAITING = 16;
 const MAX_TOKENS = MAX_CONNECTIONS + MAX_ACTIVE + MAX_WAITING;
+// Undecided requests one socket may have parsed behind its pending decision or closing response.
+const MAX_PIPELINED = 8;
 const MAX_WAITING_PER_VISITOR = 12;
 const WAIT_MS = 500;
 const KEEP_ALIVE_MS = 5_000;
@@ -95,6 +97,7 @@ export function createStagingGateway(options: {
   const waiting = new Map<Duplex, Waiting>();
   const sockets = new Map<Duplex, SocketState>();
   const closing = new WeakMap<Duplex, number>();
+  const dropped = new WeakMap<Duplex, number>();
   const responseOrder = new WeakMap<ServerResponse, number>();
   let requestOrder = 0;
 
@@ -185,9 +188,16 @@ export function createStagingGateway(options: {
 
   function handle(req: IncomingMessage, res: ServerResponse) {
     const socket = req.socket;
-    // The parser may emit multiple requests from its current chunk after pause.
-    // Keep that batch in order and do not read another chunk until it drains.
-    if (closing.has(socket)) return;
+    if (socket.destroyed) return;
+    // Node resumes the socket after every parsed request, so pause() cannot hold pipelined requests unparsed.
+    // Undecided requests are never recorded; ending a connection that pipelines past the bound keeps what is
+    // parsed and retained per socket bounded while a record is pending.
+    if (closing.has(socket)) {
+      const count = (dropped.get(socket) ?? 0) + 1;
+      dropped.set(socket, count);
+      if (count > MAX_PIPELINED) socket.destroy();
+      return;
+    }
     responseOrder.set(res, ++requestOrder);
     let state = sockets.get(socket);
     if (!state) {
@@ -200,7 +210,10 @@ export function createStagingGateway(options: {
     req.on("error", () => {});
     if (!state.busy && !state.pending.length && tokens < MAX_TOKENS) {
       beginDecision(req, res, state);
+    } else if (state.pending.length >= MAX_PIPELINED) {
+      socket.destroy();
     } else {
+      // Keep the parsed batch in order; it is decided one request at a time.
       state.pending.push({ req, res });
       if (!state.paused) {
         state.paused = true;
