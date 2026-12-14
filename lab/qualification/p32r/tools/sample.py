@@ -44,7 +44,8 @@ def process(pid):
         "/defense/plane/main-l2.ts": "plane",
         "/defense/boundary/main.ts": "boundary",
         "/defense/boundary/main-field.ts": "boundary",
-        "/lab/defense/next-app-main.ts": "guarded-next-app",
+        "/lab/defense/next-app-bootstrap.cjs": "guarded-next-app",
+        "/lab/defense/next-app-main.ts": "guarded-next-app",  # builds before the CR2 bootstrap
     }
     labels = {label for path, label in entries.items() if any(arg.endswith(path) for arg in argv)}
     return {"pid": pid, "startTicks": stat[19], "parent": stat[1], "comm": name.partition("(")[2],

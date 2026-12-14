@@ -118,7 +118,7 @@ def launch(conn, directory):
         env = {"PATH": os.defpath + ":/usr/local/bin", "NODE_ENV": "production",
                "NEXT_TELEMETRY_DISABLED": "1", "NODE_CHANNEL_FD": str(ipc),
                "NODE_CHANNEL_SERIALIZATION_MODE": "json", "LIMITMARK_APP_SOCKET": os.path.join(directory, "http.sock")}
-        app = subprocess.Popen(["node", "--import", "tsx", str(HERE.parent / "next-app-main.ts")],
+        app = subprocess.Popen(["node", str(HERE.parent / "next-app-bootstrap.cjs")],
                                pass_fds=(ipc,), env=env, stdin=subprocess.DEVNULL)
     try:
         while app.poll() is None:

@@ -22,7 +22,7 @@ import type { CollectorSink } from "./collector";
 
 const BOUNDARY_FIELD_ENTRY = path.join(REPOSITORY_ROOT, "defense", "boundary", "main-field.ts");
 const APP_FIELD_ENTRY = path.join(REPOSITORY_ROOT, "defense", "origin", "app-main-field.ts");
-const NEXT_APP_ENTRY = path.join(REPOSITORY_ROOT, "lab", "defense", "next-app-main.ts");
+const NEXT_APP_ENTRY = path.join(REPOSITORY_ROOT, "lab", "defense", "next-app-bootstrap.cjs");
 const BOUNDARY_ENTRY = path.join(REPOSITORY_ROOT, "defense", "boundary", "main.ts");
 
 type Hooks<Frame, Fin, Tick> = { frame: (frame: Frame) => number; fin: (fin: Fin) => void; exited: (detail: string) => void; tick: (tick: Tick) => void };
@@ -176,6 +176,7 @@ export class NextAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMessa
       (child, port, spawnedAtMs) => new NextAppProcess(child, port, spawnedAtMs, hooks, "protected Next app"),
       20_000, {
         env: { NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1", SystemRoot: process.env.SystemRoot, LIMITMARK_APP_SLOT: appSlot },
+        execArgv: [],
         ...(appSlot && {
           execPath: "/usr/bin/python3",
           execArgv: [path.join(REPOSITORY_ROOT, "lab/defense/private-browser/app-slot.py")],
