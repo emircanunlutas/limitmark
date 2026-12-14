@@ -103,10 +103,22 @@ const TRANSPORT_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
   "defense/boundary/boundary.ts": "20bf38182d253b0def6734239f9904e14d9000c7de0f9a67cdeb1a71e46bb7f0",
 };
 
+/** CR4 extends the reviewed surface to the complete-body barrier and socket ownership. */
+const OWNERSHIP_SHA256: Readonly<Record<string, string>> = {
+  "defense/boundary/boundary.ts": "9ec026a181f6831cc8a4a9f2a7093bc49b8e330b8a6877d529a30206f5480dc7",
+  "defense/core/lineage.ts": "9df031d139f794d44f5db237751b39c300ad6d5212e9a6e144f66f62ff92013e",
+  "defense/transport/private-read-pool.ts": "a96a39fceb601bc4ca75cafccb9492375aeaf60dc632d158dc8d0f201fdee7ac",
+  "defense/transport/relay-body.ts": "f3e1c14023a41b03dccc55937200455c883cafc0e8fb8ef15ec3eab3b7f5a4c7",
+};
+
 test("Slice-1/2 files retain exact baseline pins outside the explicitly pinned amendments", () => {
   for (const [file, expected] of Object.entries(BASELINE_SHA256)) {
-    const pinned = TRANSPORT_AMENDMENT_SHA256[file] ?? PRIVATE_INQUIRY_AMENDMENT_SHA256[file] ?? READ_SCOPE_AMENDMENT_SHA256[file] ?? FINALITY_FENCE_AMENDMENT_SHA256[file] ?? CLOCK_SECURITY_AMENDMENT_SHA256[file] ?? expected;
+    const pinned = OWNERSHIP_SHA256[file] ?? TRANSPORT_AMENDMENT_SHA256[file] ?? PRIVATE_INQUIRY_AMENDMENT_SHA256[file] ?? READ_SCOPE_AMENDMENT_SHA256[file] ?? FINALITY_FENCE_AMENDMENT_SHA256[file] ?? CLOCK_SECURITY_AMENDMENT_SHA256[file] ?? expected;
     assert.equal(createHash("sha256").update(read(file)).digest("hex"), pinned, `${file} changed`);
+  }
+  for (const [file, expected] of Object.entries(OWNERSHIP_SHA256)) {
+    assert.ok(file in BASELINE_SHA256 || file.startsWith("defense/transport/"));
+    assert.equal(createHash("sha256").update(read(file)).digest("hex"), expected, `${file} changed`);
   }
   for (const file of Object.keys(FINALITY_FENCE_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256, `${file} amends a baseline pin`);
   for (const file of Object.keys(READ_SCOPE_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256, `${file} amends a baseline pin`);

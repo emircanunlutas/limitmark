@@ -192,6 +192,19 @@ test("a valid Plane proof cannot authorize a write beyond the Boundary's local r
     assert.equal(s.origin.appStats().stateMutations, 0);
     assert.deepEqual(validateLifecycle(view, true), []);
     assert.deepEqual(validateOriginLineage(view, true), []);
+    const busy: LifecycleView = {
+      ...view, harness: [{ kind: "SENT" }, { kind: "CLIENT_COMPLETED", result: "response", status: 503 }],
+      plane: view.plane.map(event => event.status ? { ...event, status: 503 } : event),
+      boundary: view.boundary!.map(event => event.kind === "BOUNDARY_REJECTED" ? { ...event, reason: "ob.read_pool_full" }
+        : event.status ? { ...event, status: 503 } : event),
+    };
+    assert.deepEqual(validateLifecycle(busy, true), []);
+    assert.deepEqual(validateOriginLineage(busy, true), []);
+    for (const patch of [{ pbTag: "wrong" }, { hop: -1 }, { seq: 0 }, { baTag: "unexpected" },
+      { reason: "ob.signature_invalid" }, { kind: "BOUNDARY_ADMITTED", reason: undefined }] as const) {
+      const broken = { ...busy, boundary: busy.boundary!.map(event => event.kind === "BOUNDARY_REJECTED" ? { ...event, ...patch } : event) };
+      assert.ok(validateLifecycle(broken, true).some(anomaly => anomaly.detail === "ORIGIN_RECEIVED"));
+    }
     const misbound = { ...view, boundary: view.boundary?.map(event => event.kind === "BOUNDARY_REJECTED" ? { ...event, hop: 1 } : event) };
     assert.ok(validateLifecycle(misbound, true).some(anomaly => anomaly.detail === "ORIGIN_RECEIVED"));
     assert.ok(validateOriginLineage(misbound, true).some(anomaly => anomaly.code === "boundary_rejected_plane_egress"));

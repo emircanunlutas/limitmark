@@ -499,8 +499,8 @@ export function createFront(options: FrontOptions): Front {
       };
       const agent = prebuilt?.method === "GET" && pool ? pool : oneShot;
       if (pool && agent === pool && !pool.available()) {
-        options.emit({ nonce, kind: "EGRESS_FAILED", egressError: "error" });
-        respondRefusal(res, 502, "egress_failed", false, remote);
+        options.emit({ nonce, kind: "EGRESS_FAILED", egressError: "busy" });
+        respondRefusal(res, 503, "egress_failed", false, remote);
         resolve();
         return;
       }

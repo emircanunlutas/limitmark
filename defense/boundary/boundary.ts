@@ -139,7 +139,7 @@ export function createBoundary(options: BoundaryOptions): Boundary {
     track(res, refused.nonce);
     if (res.writableEnded || res.destroyed) return;
     // Cache exhaustion is only reachable AFTER a proof verified, so a distinct status tells an unauthenticated sender nothing.
-    res.writeHead(refused.reason === "ob.replay_cache_full" ? 503 : 403, { "content-length": 0, connection: "close", "x-ba0-outcome": "refused" });
+    res.writeHead(refused.reason === "ob.replay_cache_full" || refused.reason === "ob.read_pool_full" ? 503 : 403, { "content-length": 0, connection: "close", "x-ba0-outcome": "refused" });
     res.end();
     const socket = res.socket;
     if (socket) setTimeout(() => { if (!socket.destroyed) socket.destroy(); }, 1_000).unref();
@@ -158,6 +158,13 @@ export function createBoundary(options: BoundaryOptions): Boundary {
       refuse(res, { ok: false, reason: "ob.read_scope_denied", nonce }, { hop, pbTag });
       return;
     }
+    // Only a verified, in-scope read may report exhaustion. Bind its refusal to
+    // the verified PB and never issue a BA or count an admission for this case.
+    if (method === "GET" && pool && !pool.available()) {
+      const { nonce, hop, pbTag } = outcome;
+      refuse(res, { ok: false, reason: "ob.read_pool_full", nonce }, { hop, pbTag });
+      return;
+    }
     if (options.admit?.(outcome.nonce) === false) { refuseFenced(res); return; }
 
     const nonce = outcome.nonce;
@@ -170,10 +177,7 @@ export function createBoundary(options: BoundaryOptions): Boundary {
 
     let headers: Record<string, string> | null = null;
     let baTag = "";
-    // Refuse before signing. No asynchronous gap between checking and dispatch.
-    if (method === "GET" && pool && !pool.available()) {
-      sendStatus(res, 503, "refused");
-    } else try {
+    try {
       const issued = issueBa(baIssuer, outcome.pb);
       baTag = issued.tag;
       counters.appProofsIssued++;

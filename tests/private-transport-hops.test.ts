@@ -158,7 +158,7 @@ test("Plane: a 17th concurrent signed GET is refused at once instead of queueing
     for (let i = 0; i < 16; i++) send(port, "GET", "/gizlilik", { "x-ba0-nonce": nonce() }).catch(() => undefined);
     while (up.seen.length < 16) await pause(10);
     const started = Date.now();
-    assert.equal((await send(port, "GET", "/gizlilik", { "x-ba0-nonce": nonce() })).status, 502);
+    assert.equal((await send(port, "GET", "/gizlilik", { "x-ba0-nonce": nonce() })).status, 503);
     assert.ok(Date.now() - started < 2_000);
     assert.equal(up.seen.length, 16);
   } finally { up.close(); await front.close(100); }
@@ -202,7 +202,11 @@ test("Boundary: a 17th concurrent read is refused before any app proof is issued
     const id = nonce();
     assert.equal((await send(port, "GET", "/gizlilik", { "x-ba0-nonce": id })).status, 503);
     assert.equal(app.seen.length, 16);
-    assert.deepEqual(events.filter(event => event.nonce === id && event.kind === "APP_PROOF_ISSUED"), []);
+    const mine = events.filter(event => event.nonce === id);
+    assert.deepEqual(mine.map(event => event.kind), ["BOUNDARY_ARRIVED", "BOUNDARY_REJECTED", "BOUNDARY_RESPONDED"]);
+    assert.equal("reason" in mine[1] && mine[1].reason, "ob.read_pool_full");
+    assert.equal(boundary.stats().appProofsIssued, 16);
+    assert.equal(boundary.stats().admitted, 16);
   } finally { app.close(); await front.close(100); await boundary.close(); }
 });
 
