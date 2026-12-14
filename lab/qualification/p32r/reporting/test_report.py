@@ -228,9 +228,11 @@ class ReportingTest(unittest.TestCase):
             self.write("gate.state.json", state | change)
             result = self.evaluate()
             self.assertEqual((result["validation"], result["termination"]), ("incomplete", "unknown"), change)
-        self.write("gate.state.json", state | {"ExitCode": "0"})
-        self.assertEqual(self.evaluate()["validation"], "invalid")
-        self.assertEqual(self.evaluate()["termination"], "unknown")
+        # Docker's zero time is not a finish time, so it is neither an early exit nor a normal stop.
+        for change in ({"ExitCode": "0"}, {"FinishedAt": "0001-01-01T00:00:00Z"}):
+            self.write("gate.state.json", state | change)
+            result = self.evaluate()
+            self.assertEqual((result["validation"], result["termination"]), ("invalid", "unknown"), change)
         (self.root / "gate.state.json").unlink()
         self.assertEqual(self.evaluate()["termination"], "unknown")
         self.assertEqual(self.evaluate()["validation"], "incomplete")

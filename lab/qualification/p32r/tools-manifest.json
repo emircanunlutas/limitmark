@@ -52,8 +52,8 @@
     "sha256": "e640fac8eaa2df684fdcb735542e691de38943da5c417503e0196cbb481ed2c6"
   },
   "sample.py": {
-    "bytes": 6694,
-    "sha256": "16d16f62f48d131457ab18de2ee4fbbcf5abb416dd7ccba39f17623319a1315c"
+    "bytes": 6877,
+    "sha256": "dfdb8cab395c0a2035491d9590f588bf9303499783e673ae88a75a94460ae538"
   },
   "ssh-forward.conf": {
     "bytes": 467,
