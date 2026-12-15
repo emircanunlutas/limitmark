@@ -199,6 +199,13 @@ fieldset.form-field { padding: 0; margin: 0; border: 0; }
 .form-privacy { margin-block: var(--space-8) var(--space-6); max-width: 680px; }
 .form-privacy p + p { margin-top: var(--space-4); }
 .form-privacy a { color: var(--accent); }
+.inquiry-policy { width: min(740px, 94vw); padding: 0; background: var(--background); color: var(--text-primary); border: 1px solid var(--border-control); border-radius: var(--radius-panel); }
+.inquiry-policy[open] { display: flex; flex-direction: column; max-height: 90dvh; }
+.inquiry-policy::backdrop { background: rgb(0 0 0 / 65%); }
+.policy-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-4); background: var(--surface); }
+.policy-header h2 { font-size: 1.25rem; }
+.policy-content { overflow-y: auto; overscroll-behavior: contain; padding: 0 var(--space-4) var(--space-6); }
+.policy-content:focus-visible { outline-offset: -3px; }
 .error-summary { padding: var(--space-6); border: 1px solid var(--border-control); margin-bottom: var(--space-8); border-radius: var(--radius-small); }
 .error-summary h2 { font-size: 1.125rem; line-height: 1.44445; letter-spacing: 0; }
 .error-summary ul { padding-left: var(--space-6); margin-block: var(--space-3) 0; }

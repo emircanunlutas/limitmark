@@ -109,6 +109,10 @@ The public go-live gate requires all of the following, in addition to the databa
 
 Current official references: Vercel documents its [request IP headers and proxy overwrite semantics](https://vercel.com/docs/headers/request-headers) and [`VERCEL`/`VERCEL_ENV` system variables](https://vercel.com/docs/environment-variables/system-environment-variables). Cloudflare documents [mandatory Siteverify validation, five-minute/single-use tokens and retry idempotency](https://developers.cloudflare.com/turnstile/get-started/server-side-validation/), [Managed widget interaction-only appearance](https://developers.cloudflare.com/turnstile/get-started/client-side-rendering/widget-configurations/), and the [exact testing credentials that must never be used in production](https://developers.cloudflare.com/turnstile/troubleshooting/testing/).
 
+### Reading the privacy and authorization terms
+
+Once the visitor edits the form, its two policy links open the same text as the standalone pages in a keyboard-accessible dialog. Escape or “Forma dön” returns to the link. Before hydration, without JavaScript, during submission or without dialog support, the links use a separate browsing context. An untouched hydrated form keeps normal link navigation. No visitor data is copied into the policy pages or browser storage. Leaving or reloading the form still loses in-memory retry context.
+
 ### Persistence transaction and idempotency
 
 Each fresh server render creates a 256-bit opaque submission token and places it in a hidden native form control. The same token survives hydrated submission, native submission, validation responses, corrected resubmission and transport retry. The server hashes a fixed-order serialization of the authoritative normalized Zod output with SHA-256. Raw form bodies, tokens and fingerprints are never logged.
@@ -318,6 +322,8 @@ npm.cmd run test:e2e
 The test runner starts an isolated production preview on port 3100 with demo opt-in enabled. It does not connect to or test customer systems. Use synthetic data only. Browser binaries and reports are ignored by Git. Automated accessibility checks supplement manual keyboard, responsive and visual review; they are not an accessibility certification.
 
 The deep QA findings, regression coverage, actual check results and remaining browser limitations are recorded in [QA_REPORT.md](QA_REPORT.md). Run the normal journey suite against a build with `CONTACT_EMAIL` unset. It now includes transport failure/retry, native submissions without JavaScript, server-returned validation state, multiline boundaries, malformed POSTs, routing/history, expanded layouts from 320 to 1920 px and runtime diagnostics. Screenshots are written to ignored `test-results/` output; resource timings are supplied as test-report attachments.
+
+For CI inquiry coverage use Node 22, local Docker with Compose and a clean checkout without deployment configuration. Run `npm ci`, `npm run build` and `npx playwright install --with-deps chromium firefox webkit`. Run `npx playwright test tests/e2e/release-form.spec.ts` with `QA_CROSS_BROWSER=true`, then `npm run test:inquiry-reliability`. The latter always runs all three engines. Leave loopback ports 3271, 3272 and 55416 free. The supervisor owns the demo and closed Next servers and a fresh PostgreSQL 16 lab. The browser bridge uses the signed handler with synthetic admission and verification, checks committed writes and retries against the guarded database, then tears down its local resources. No external service or handoff script is required.
 
 Optional cross-browser run (browser binaries remain local to this repository):
 

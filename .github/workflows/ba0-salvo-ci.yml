@@ -47,10 +47,15 @@ jobs:
         run: npm test
       - name: Build the standard protected browser release
         run: npm run build
-      - name: Install Chromium for private browser continuity
-        run: npx playwright install --with-deps chromium
+      - name: Install Playwright engines
+        run: npx playwright install --with-deps chromium firefox webkit
       - name: Public inquiry form browser regressions
-        run: npx playwright test tests/e2e/release-form.spec.ts --project=chromium
+        env:
+          QA_CROSS_BROWSER: "true"
+        run: npx playwright test tests/e2e/release-form.spec.ts
+      - name: PostgreSQL inquiry reliability across Chromium, Firefox and WebKit
+        timeout-minutes: 8
+        run: npm run test:inquiry-reliability
       - name: Private browser continuity through staging gateway
         run: npm run test:private-browser-continuity -- "$RUNNER_TEMP/private-browser-continuity.json"
       - name: Field cgroup observation regression tests

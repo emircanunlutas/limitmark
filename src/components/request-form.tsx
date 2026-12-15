@@ -1,6 +1,6 @@
 "use client";
 
-import { PublicLink } from "./public-link";
+import { InquiryPolicies } from "./inquiry-policies";
 import Script from "next/script";
 import { useActionState, useCallback, useEffect, useRef, useState, useTransition } from "react";
 import { submitTestRequest } from "@/app/test-talep-et/actions";
@@ -53,6 +53,9 @@ export function RequestForm({ initialService, submissionToken: issuedSubmissionT
   }, []);
   const errors = clientErrors ?? state.errors;
   const hasErrors = Object.keys(errors).length > 0;
+  const hasDraft = Boolean(retryDraft || values.service !== initialService || values.protection !== "unknown" ||
+    values.name || values.email || values.company || values.system || values.objective || values.environment ||
+    values.authority || values.provider || values.notes);
 
   useEffect(() => {
     if (persisted || retryDraft || hasErrors || state.message) summaryRef.current?.focus();
@@ -224,10 +227,7 @@ export function RequestForm({ initialService, submissionToken: issuedSubmissionT
         </FormField>
       </Disclosure>
 
-      <div className="form-privacy">
-        <p className="helper">Paylaştığınız bilgiler, talebinizi değerlendirmek ve sizinle iletişime geçmek için kullanılır. Ayrıntılar için <PublicLink href="/gizlilik">Gizlilik sayfasını</PublicLink> inceleyin.</p>
-        <p className="helper">Talep göndermek test başlatmaz ve test yürütme yetkisi vermez. Nihai hedefler, kapsam, kapsam dışı alanlar, takvim, sınırlar, durdurma koşulları ve açık yetkilendirme testten önce manuel olarak belgelenir. <PublicLink href="/test-yetkilendirmesi">Test Yetkilendirmesi ve Koşulları</PublicLink>.</p>
-      </div>
+      <InquiryPolicies hasDraft={hasDraft} ready={formReady && !pending} />
       {turnstile && <>
         <div className="cf-turnstile" data-sitekey={turnstile.siteKey} data-action={turnstile.action} data-appearance="interaction-only" />
         <noscript><p className="helper">Güvenlik doğrulaması için JavaScript gereklidir. JavaScript&apos;i etkinleştirip sayfayı yenileyin.</p></noscript>
