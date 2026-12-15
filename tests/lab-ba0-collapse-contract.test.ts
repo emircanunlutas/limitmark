@@ -19,7 +19,9 @@ const read = (file: string) => readFileSync(path.join(root, file), "utf8").repla
 
 test("the enrollment matcher is pinned to the application's form component: the token input, its attribute order, the form class and the field name", () => {
   const form = read("src/components/request-form.tsx");
-  assert.match(form, /<input type="hidden" name=\{submissionTokenField\} value=\{state\.submissionToken \?\? submissionToken\} \/>/, "type, name, value in that order: the order React serialises into the HTML the matcher requires");
+  // The value is the form's fixed submission identity. A response can never replace it.
+  assert.match(form, /<input type="hidden" name=\{submissionTokenField\} value=\{submissionToken\} \/>/, "type, name, value in that order: the order React serialises into the HTML the matcher requires");
+  assert.doesNotMatch(form, /value=\{state\.submissionToken/, "a server or client response state never supplies the submitted token");
   assert.match(form, /<form ref=\{hydrateForm\} className="request-form"/, "the form element the matcher requires");
   assert.match(read("src/lib/submission-token.ts"), /export const submissionTokenField = "submissionToken";/);
   assert.match(read("src/lib/submission-token.ts"), /\^\[A-Za-z0-9_-\]\{43\}\$/, "the 43-character token shape the matcher requires");
