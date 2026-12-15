@@ -1,6 +1,6 @@
-// Run after a production build with loopback demo and closed Next servers, plus a guarded TEST_DATABASE_URL.
+// Supervised by npm run test:inquiry-reliability after a production build.
 import assert from "node:assert/strict";
-import { chromium, expect, type Page, type Request as BrowserRequest } from "@playwright/test";
+import { chromium, firefox, webkit, expect, type BrowserType, type Page, type Request as BrowserRequest } from "@playwright/test";
 import { drizzle } from "drizzle-orm/postgres-js";
 import * as schema from "../src/lib/db/schema";
 import { PostgresInquiryRepository } from "../src/lib/inquiry-repository";
@@ -30,7 +30,7 @@ async function fillForm(page: Page, origin: string) {
   return page.locator('input[name="submissionToken"]').inputValue();
 }
 
-async function verify() {
+async function verify(engine: BrowserType) {
   const demoOrigin = loopbackOrigin("INQUIRY_TEST_DEMO_ORIGIN");
   const closedOrigin = loopbackOrigin("INQUIRY_TEST_CLOSED_ORIGIN");
   assert.notEqual(demoOrigin, closedOrigin);
@@ -78,7 +78,7 @@ async function verify() {
       return { ...row };
     }
 
-    const browser = await chromium.launch({ executablePath: process.env.INQUIRY_TEST_BROWSER });
+    const browser = await engine.launch(engine === chromium ? { executablePath: process.env.INQUIRY_TEST_BROWSER } : {});
     try {
       const context = await browser.newContext({ serviceWorkers: "block" });
       await context.route("**/*", route => [demoOrigin, closedOrigin].includes(new URL(route.request().url()).origin)
@@ -204,4 +204,11 @@ async function verify() {
   }
 }
 
-verify().catch(error => { console.error(error); process.exitCode = 1; });
+async function main() {
+  for (const engine of process.env.QA_CROSS_BROWSER === "true" ? [chromium, firefox, webkit] : [chromium]) {
+    console.log(`Testing inquiry reliability in ${engine.name()}`);
+    await verify(engine);
+  }
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });

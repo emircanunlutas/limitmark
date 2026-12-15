@@ -70,6 +70,7 @@
     "gate6:credential:verify": "tsx scripts/gate6-credential-verify.ts",
     "validate:worker-config": "tsx scripts/validate-worker-contracts.ts",
     "test:e2e": "playwright test",
+    "test:inquiry-reliability": "tsx --conditions=react-server tests/inquiry-reliability.integration.ts",
     "test:private-customer-journey": "tsx --conditions=react-server tests/private-customer-journey.integration.ts",
     "lab:customer-journey": "tsx lab/defense/private-browser/run-customer-journey.ts",
     "lab:inquiry-recover": "tsx --conditions=react-server lab/defense/private-browser/inquiry-recovery.ts",
