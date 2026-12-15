@@ -9,6 +9,7 @@ import { fieldLabels, fieldLimits, getFieldErrors, getRequestValues, readRequest
 import { serviceOptions } from "@/lib/services";
 import { FormField } from "./form-field";
 import { Disclosure } from "./disclosure";
+import { postInquiry } from "@/lib/inquiry-transport";
 import { submissionTokenField } from "@/lib/submission-token";
 
 const authorityOptions = [
@@ -30,9 +31,10 @@ export function RequestForm({ initialService, submissionToken: issuedSubmissionT
   const [clientState, setClientState] = useState<RequestState | null>(null);
   const state = clientState ?? serverState;
   // The submission identity is fixed for the lifetime of this form, so every retry reuses it.
-  const [submissionToken] = useState(issuedSubmissionToken);
-  const [outcome, setOutcome] = useState<"unconfirmed" | "persisted" | null>(null);
-  const unconfirmed = outcome === "unconfirmed";
+  const [submissionToken] = useState(serverState.submissionToken ?? issuedSubmissionToken);
+  const [persisted, setPersisted] = useState(false);
+  const [retryDraft, setRetryDraft] = useState<RequestState["values"]>();
+  const [retryChanged, setRetryChanged] = useState(false);
   const [values, setValues] = useState(() => ({ name: "", email: "", company: "", service: initialService, system: "", objective: "", environment: "", authority: "", protection: "unknown", provider: "", notes: "", ...serverState.values }));
   const [clientPending, startTransition] = useTransition();
   const pending = clientPending || serverPending;
@@ -53,18 +55,18 @@ export function RequestForm({ initialService, submissionToken: issuedSubmissionT
   const hasErrors = Object.keys(errors).length > 0;
 
   useEffect(() => {
-    if (outcome || hasErrors || state.message) summaryRef.current?.focus();
-  }, [state, validationAttempt, hasErrors, outcome]);
+    if (persisted || retryDraft || hasErrors || state.message) summaryRef.current?.focus();
+  }, [state, validationAttempt, hasErrors, persisted, retryDraft]);
 
   useEffect(() => {
-    if (!clientState || !turnstile || outcome === "persisted") return;
+    if (!clientState || !turnstile || persisted) return;
     (window as Window & { turnstile?: { reset(): void } }).turnstile?.reset();
-  }, [clientState, outcome, turnstile]);
+  }, [clientState, persisted, turnstile]);
 
   const update = (field: RequestField, value: string) => setValues((previous) => ({ ...previous, [field]: value }));
   function inputProps(field: RequestField, hasHelper = false) {
     const descriptions = [hasHelper ? `${field}-help` : "", errors[field] ? `${field}-error` : ""].filter(Boolean).join(" ");
-    return { id: field, name: field, value: values[field], "aria-invalid": errors[field] ? true : undefined, "aria-describedby": descriptions || undefined, onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => update(field, event.target.value) };
+    return { id: field, name: field, value: values[field], disabled: pending, "aria-invalid": errors[field] ? true : undefined, "aria-describedby": descriptions || undefined, onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => update(field, event.target.value) };
   }
   function focusField(field: string) {
     const element = document.getElementById(field);
@@ -73,7 +75,7 @@ export function RequestForm({ initialService, submissionToken: issuedSubmissionT
     else element?.focus();
   }
 
-  if (outcome === "persisted") return (
+  if (persisted) return (
     <div className="confirmation-page" role="status" tabIndex={-1} ref={summaryRef}>
       <h2>Talebinizi aldık.</h2>
       {staging
@@ -93,7 +95,16 @@ export function RequestForm({ initialService, submissionToken: issuedSubmissionT
       event.preventDefault();
       if (pending || submittingRef.current) return;
       const data = new FormData(event.currentTarget);
-      const result = requestSchema.safeParse(readRequestFormData(data));
+      const raw = readRequestFormData(data);
+      // Keep only the visitor's fields. Each retry needs a fresh challenge response.
+      const draft = getRequestValues(raw);
+      if (retryDraft && (Object.keys(fieldLabels) as RequestField[]).some(field => draft[field] !== retryDraft[field])) {
+        setRetryChanged(true);
+        setValidationAttempt(attempt => attempt + 1);
+        return;
+      }
+      setRetryChanged(false);
+      const result = requestSchema.safeParse(raw);
       if (!result.success) {
         setClientErrors(getFieldErrors(result.error));
         setValidationAttempt((attempt) => attempt + 1);
@@ -110,19 +121,12 @@ export function RequestForm({ initialService, submissionToken: issuedSubmissionT
             if (typeof value !== "string") throw new Error("files-not-supported");
             body.append(name, value);
           }
-          const response = await fetch("/api/public-inquiries", {
-            method: "POST",
-            headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-            body: body.toString(),
-            credentials: "same-origin",
-            redirect: "error",
-          });
-          const responseBody = await response.json() as { kind?: string; location?: string; state?: RequestState };
-          if (response.ok && responseBody.kind === "persisted") {
-            setOutcome("persisted");
+          const { status, result: responseBody } = await postInquiry(body);
+          if (status === 200 && responseBody.kind === "persisted") {
+            setPersisted(true);
             return;
           }
-          if (response.ok && !turnstile && responseBody.kind === "redirect" && responseBody.location === "/test-talep-et/tesekkurler") {
+          if (status === 200 && !turnstile && !staging && responseBody.kind === "redirect" && responseBody.location === "/test-talep-et/tesekkurler") {
             router.push(responseBody.location);
             return;
           }
@@ -135,7 +139,7 @@ export function RequestForm({ initialService, submissionToken: issuedSubmissionT
         } catch {
           // A lost response and an explicit persistence uncertainty have the same retry path.
           // A later rejected attempt cannot resolve the earlier outcome.
-          setOutcome("unconfirmed");
+          setRetryDraft(previous => previous ?? draft);
           setClientState({ errors: {} });
           setClientErrors(null);
         } finally {
@@ -143,10 +147,18 @@ export function RequestForm({ initialService, submissionToken: issuedSubmissionT
         }
       });
     }}>
-      <input type="hidden" name={submissionTokenField} value={state.submissionToken ?? submissionToken} />
-      {(unconfirmed || hasErrors || state.message) && <div className="error-summary" tabIndex={-1} ref={summaryRef} role="alert">
-        <h2>{unconfirmed ? "Gönderim sonucu belirsiz." : hasErrors ? "Lütfen işaretli alanları kontrol edin." : "Talep gönderilemedi."}</h2>
-        {unconfirmed ? <p>{unconfirmedMessage}</p> : state.message && <p>{state.message}</p>}
+      <input type="hidden" name={submissionTokenField} value={submissionToken} />
+      {(retryDraft || hasErrors || state.message) && <div className="error-summary" tabIndex={-1} ref={summaryRef} role="alert">
+        <h2>{retryDraft ? "Gönderim sonucu belirsiz." : hasErrors ? "Lütfen işaretli alanları kontrol edin." : "Talep gönderilemedi."}</h2>
+        {retryDraft ? <p>{unconfirmedMessage}</p> : state.message && <p>{state.message}</p>}
+        {retryDraft && retryChanged && <>
+          <p>Bilgiler değiştiği için tekrar göndermedik. İlk gönderimdeki bilgileri geri yükleyip kontrol edebilirsiniz.</p>
+          <button type="button" className="button button-secondary" onClick={() => {
+            setValues(previous => ({ ...previous, ...retryDraft }));
+            setRetryChanged(false);
+            focusField("name");
+          }}>İlk gönderimdeki bilgileri geri yükle</button>
+        </>}
         {hasErrors && <ul>{(Object.entries(errors) as [RequestField, string][]).map(([field, message]) => <li key={field}><a href={`#${field}`} onClick={(event) => { event.preventDefault(); focusField(field); }}>{fieldLabels[field]}: {message}</a></li>)}</ul>}
       </div>}
 
@@ -184,7 +196,7 @@ export function RequestForm({ initialService, submissionToken: issuedSubmissionT
         <fieldset className="form-field field-full" id="authority" role="radiogroup" aria-invalid={errors.authority ? true : undefined} aria-describedby={`authority-help${errors.authority ? " authority-error" : ""}`}>
           <legend>{fieldLabels.authority}</legend>
           <div className="radio-options">{authorityOptions.map((option) => <label className="radio-option" key={option.value}>
-            <input type="radio" name="authority" value={option.value} required checked={values.authority === option.value} onChange={(event) => update("authority", event.target.value)} aria-describedby={errors.authority ? "authority-error" : undefined} />
+            <input type="radio" name="authority" value={option.value} required disabled={pending} checked={values.authority === option.value} onChange={(event) => update("authority", event.target.value)} aria-describedby={errors.authority ? "authority-error" : undefined} />
             <span>{option.label}</span>
           </label>)}</div>
           <p className="helper" id="authority-help">Bu beyan yalnızca yetki durumunuzu anlamak içindir; test yürütme izni değildir.</p>
