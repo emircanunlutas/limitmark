@@ -48,6 +48,83 @@ test("a failed submission transport preserves the form and permits retry", async
   await expect(page).toHaveURL("/test-talep-et/tesekkurler");
 });
 
+test("the response deadline releases a stalled form without submitting or accepting a late confirmation", async ({ page }) => {
+  await page.clock.install();
+  await fillRequest(page);
+  const token = page.locator('input[name="submissionToken"]');
+  const original = await token.inputValue();
+  const submit = page.locator('form.request-form button[type="submit"]');
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let posts = 0;
+  await page.route("**/api/public-inquiries", async route => {
+    posts++;
+    await held;
+    await route.fulfill({ status: 200, json: { kind: "persisted" } });
+  });
+  try {
+    await submit.click();
+    await expect.poll(() => posts).toBe(1);
+    await expect(submit).toBeDisabled();
+    await page.clock.fastForward(16_000);
+    await expect(submit).toBeEnabled();
+    await expect(page.getByRole("main").getByRole("alert")).toBeFocused();
+  } finally {
+    release();
+  }
+  await page.unrouteAll({ behavior: "wait" });
+  await page.clock.fastForward(16_000);
+  await expect(page.locator("#name")).toHaveValue("Çağrı Öztürk");
+  await expect(token).toHaveValue(original);
+  await expect(page.getByRole("heading", { name: "Talebinizi aldık." })).toHaveCount(0);
+  expect(posts).toBe(1);
+});
+
+test("ambiguous submission keeps its identity and offers explicit draft restoration before retry", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await fillRequest(page);
+  await page.locator(".form-extras summary").click();
+  await page.locator("#protection").selectOption("using");
+  await page.locator("#provider").fill("Örnek sağlayıcı");
+  const token = page.locator('input[name="submissionToken"]');
+  const original = await token.inputValue();
+  const posts: string[] = [];
+  await page.route("**/api/public-inquiries", async route => {
+    posts.push(route.request().postData()!);
+    if (posts.length === 1) return route.fulfill({ status: 202, json: { kind: "persisted" } });
+    if (posts.length === 2) return route.fulfill({
+      status: 400,
+      json: { kind: "state", state: { errors: {}, submissionToken: "x".repeat(43) } },
+    });
+    await route.fulfill({ status: 200, json: { kind: "persisted" } });
+  });
+  const submit = page.getByRole("button", { name: "Talebi Gönder", exact: true });
+  const alert = page.getByRole("main").getByRole("alert");
+  await submit.click();
+  await expect(alert).toBeFocused();
+  await expect(alert).toContainText("Gönderim sonucu belirsiz.");
+  await page.locator("#name").fill("Farklı Başvuru");
+  await page.locator("#environment").selectOption("production");
+  await page.locator("#protection").selectOption("none");
+  await submit.click();
+  await expect(alert).toBeFocused();
+  await expect(page.locator("#name")).toHaveValue("Farklı Başvuru");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await alert.getByRole("button", { name: "İlk gönderimdeki bilgileri geri yükle" }).click();
+  await expect(page.locator("#name")).toBeFocused();
+  await expect(page.locator("#name")).toHaveValue("Çağrı Öztürk");
+  await expect(page.locator("#environment")).toHaveValue("staging");
+  await expect(page.locator("#provider")).toHaveValue("Örnek sağlayıcı");
+  expect(posts).toHaveLength(1);
+  await submit.click();
+  await expect(alert).toBeFocused();
+  await expect(alert).toContainText("Gönderim sonucu belirsiz.");
+  await expect(token).toHaveValue(original);
+  await submit.click();
+  await expect(page.getByRole("heading", { name: "Talebinizi aldık." })).toBeVisible();
+  expect(posts).toEqual([posts[0], posts[0], posts[0]]);
+});
+
 test("server validation without JavaScript retains valid entries for correction", async ({ browser, baseURL }) => {
   const context = await browser.newContext({ javaScriptEnabled: false, baseURL });
   const page = await context.newPage();

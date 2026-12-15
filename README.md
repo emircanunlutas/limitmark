@@ -111,7 +111,9 @@ Current official references: Vercel documents its [request IP headers and proxy 
 
 ### Persistence transaction and idempotency
 
-Each fresh server render creates a 256-bit opaque submission token and places it in a hidden native form control. The same token survives hydrated submission, native submission, validation responses, corrected resubmission and transport retry. The server hashes a fixed-order serialization of the authoritative normalized Zod output with SHA-256; raw form bodies, tokens and fingerprints are not logged.
+Each fresh server render creates a 256-bit opaque submission token and places it in a hidden native form control. The same token survives hydrated submission, native submission, validation responses, corrected resubmission and transport retry. The server hashes a fixed-order serialization of the authoritative normalized Zod output with SHA-256. Raw form bodies, tokens and fingerprints are never logged.
+
+The hydrated form waits up to 15 seconds for the response, including the JSON body. A timeout aborts the browser request and leaves the outcome unconfirmed because a database commit may already have completed. Keep the page open. The form retains the attempted fields in memory and offers to restore them if the visitor edits them before retrying. Restoration sends nothing. Only an explicit resubmission with unchanged fields reuses the token and goes through all applicable checks with the current challenge. A subsequent refusal cannot resolve an earlier uncertain outcome. Only HTTP 200 with `kind: "persisted"` confirms a saved inquiry. Reloading starts a new form and loses this retry context.
 
 The repository transaction attempts an inquiry insert using the database-unique token. A new row atomically creates exactly one `inquiry_received` event and one pending notification outbox row. A matching token and fingerprint is an idempotent success, including after a concurrent unique-constraint race. A matching token with a different fingerprint neither writes nor overwrites anything and returns a generic safe retry path. PostgreSQL is the source of truth; no external side effect occurs inside the transaction.
 

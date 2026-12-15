@@ -49,20 +49,22 @@ async function verify() {
     const originSecret = "O".repeat(43);
     const permit = encodeBase64url(new Uint8Array(32).fill(5));
     let attempt: "rejected" | "disconnected" | "lost-ack" | "drop-response" | "available" = "rejected";
+    const checks: string[] = [];
     const deps: PublicInquiryHandlerDependencies = {
       environment: { NODE_ENV: "production", REQUEST_SUBMISSION_MODE: "postgres", VERCEL: "1", VERCEL_ENV: "production",
         PUBLIC_ORIGIN_PROTECTION: "required", PUBLIC_ORIGIN_SECRET: originSecret },
       ingressPolicy: { audience: "prj_limitmark", deploymentId: "dpl_reviewed", publicKeys: new Map([["current", pair.publicKey]]),
         requestBindingKey: await importRequestBindingKey(encodeBase64url(new Uint8Array(32).fill(9))), now: () => now },
       admission: {
-        async claimPre() { return attempt === "rejected" ? { decision: "limited" } : { decision: "allowed", permit, expiresAtMs: now + 60_000 }; },
-        async consumePost() { return { decision: "allowed" }; },
+        async claimPre() { checks.push("pre"); return attempt === "rejected" ? { decision: "limited" } : { decision: "allowed", permit, expiresAtMs: now + 60_000 }; },
+        async consumePost() { checks.push("post"); return { decision: "allowed" }; },
       },
-      turnstile: { async verify() { return "verified"; } },
+      turnstile: { async verify() { checks.push("turnstile"); return "verified"; } },
       repository: {
         async create(input) {
           if (attempt === "disconnected") return disconnectedRepository.create(input);
           const stored = await repository.create(input);
+          checks.push(stored.status);
           if (attempt === "lost-ack") throw new Error("Simulated loss of commit acknowledgement");
           return stored;
         },
@@ -93,6 +95,9 @@ async function verify() {
 
       // Demo only renders the built form. The browser POST is bridged within this test
       // to the real signed handler and repository, with no production network calls.
+      let holdResponse = false;
+      let committed = false;
+      const delivery = Promise.withResolvers<void>();
       await page.route(demoOrigin + INGRESS_MUTATION_PATH, async route => {
         const form = new URLSearchParams(route.request().postData() ?? "");
         form.set("cf-turnstile-response", "synthetic-challenge");
@@ -109,6 +114,11 @@ async function verify() {
             "content-type": INGRESS_MUTATION_CONTENT_TYPE, "content-encoding": INGRESS_BODY_ENCODING,
             [INGRESS_HEADER]: await createIngressEnvelope(payload, pair.privateKey) },
         }), deps);
+        if (holdResponse) {
+          assert.equal(response.status, 200);
+          committed = true;
+          await delivery.promise;
+        }
         if (attempt === "drop-response") {
           assert.equal(response.status, 200);
           await route.abort("failed");
@@ -157,6 +167,34 @@ async function verify() {
       await submit.click();
       await expect(confirmation).toBeVisible();
       assert.deepEqual(await counts(fresh), oneWrite);
+      // The database has committed but the browser never receives headers.
+      // Advance only the page clock. The signed handler and database use real time.
+      await page.clock.install();
+      const delayed = await fillForm(page, demoOrigin);
+      checks.length = 0;
+      holdResponse = true;
+      try {
+        await submit.click();
+        await expect(page.locator("#name")).toBeDisabled();
+        await expect(page.getByRole("button", { name: "Gönderiliyor…" })).toBeDisabled();
+        await expect.poll(() => committed).toBe(true);
+        assert.deepEqual(await counts(delayed), oneWrite);
+        await page.clock.fastForward(16_000);
+        await expect(alert).toBeFocused();
+        await expect(alert).toContainText("Gönderim sonucu belirsiz.");
+        await expect(confirmation).toHaveCount(0);
+        await expect(page.locator("#name")).toBeEnabled();
+        await expect(page.locator('input[name="submissionToken"]')).toHaveValue(delayed);
+        assert.deepEqual(checks, ["pre", "turnstile", "post", "created"]);
+      } finally {
+        holdResponse = false;
+        delivery.resolve();
+      }
+      await submit.click();
+      await expect(confirmation).toBeVisible();
+      assert.deepEqual(checks, ["pre", "turnstile", "post", "created", "pre", "turnstile", "post", "idempotent"]);
+      assert.deepEqual(await counts(delayed), oneWrite);
+      console.log("Passed: post-commit deadline, fresh checks, one idempotent manual retry.");
       console.log("Passed: direct GET, demo, rejection, DB disconnect, lost acknowledgement, dropped response, retry and fresh commit.");
     } finally {
       await browser.close();
