@@ -49,6 +49,8 @@ jobs:
         run: npm run build
       - name: Install Chromium for private browser continuity
         run: npx playwright install --with-deps chromium
+      - name: Public inquiry form browser regressions
+        run: npx playwright test tests/e2e/release-form.spec.ts --project=chromium
       - name: Private browser continuity through staging gateway
         run: npm run test:private-browser-continuity -- "$RUNNER_TEMP/private-browser-continuity.json"
       - name: Field cgroup observation regression tests
