@@ -23,6 +23,55 @@ test("a fresh render gets a new token while client-side validation preserves its
   expect(await tokenField.inputValue()).toMatch(/^[A-Za-z0-9_-]{43}$/);
 });
 
+test("reading both policies keeps the draft, keyboard position and uncertain retry on the same page", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  await fillRequest(page);
+  await page.locator(".form-extras summary").click();
+  await page.locator("#notes").fill("İletişim için öğleden sonra uygunum.");
+  const token = page.locator('input[name="submissionToken"]');
+  const original = await token.inputValue();
+  const posts: string[] = [];
+  await page.route("**/api/public-inquiries", async route => {
+    posts.push(route.request().postData()!);
+    if (posts.length === 1) return route.abort("failed");
+    await route.fulfill({ status: 200, json: { kind: "persisted" } });
+  });
+  const privacy = page.locator('.form-privacy a[href="/gizlilik"]');
+  await privacy.press("Enter");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toHaveAccessibleName("Gizlilik");
+  await expect(dialog.getByText("Gizli erişim bilgisi paylaşmayın", { exact: true })).toBeVisible();
+  const back = dialog.getByRole("button", { name: "Forma dön" });
+  await expect(back).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(privacy).toBeFocused();
+  await expect(token).toHaveValue(original);
+  expect(posts).toHaveLength(0);
+
+  const submit = page.getByRole("button", { name: "Talebi Gönder" });
+  await submit.click();
+  const alert = page.getByRole("main").getByRole("alert");
+  await expect(alert).toBeFocused();
+  const terms = page.locator('.form-privacy a[href="/test-yetkilendirmesi"]');
+  await terms.click();
+  await expect(dialog).toHaveAccessibleName("Test Yetkilendirmesi ve Koşulları");
+  await expect(dialog.getByText("Talep, test izni değildir", { exact: true })).toBeVisible();
+  const content = dialog.getByRole("region");
+  expect(await content.evaluate(node => node.scrollWidth <= node.clientWidth && node.scrollHeight > node.clientHeight)).toBe(true);
+  await content.press("End");
+  await expect.poll(() => content.evaluate(node => node.scrollTop)).toBeGreaterThan(0);
+  await back.click();
+  await expect(terms).toBeFocused();
+  await expect(page).toHaveURL("/test-talep-et");
+  await expect(alert).toContainText("Gönderim sonucu belirsiz.");
+  await expect(token).toHaveValue(original);
+  await expect(page.locator("#notes")).toHaveValue("İletişim için öğleden sonra uygunum.");
+  expect(posts).toHaveLength(1);
+  await submit.click();
+  await expect(page.getByRole("heading", { name: "Talebinizi aldık." })).toBeVisible();
+  expect(posts).toEqual([posts[0], posts[0]]);
+});
+
 test("maximum-length multiline text is accepted consistently by client and server", async ({ page }) => {
   await fillRequest(page);
   await page.getByLabel("Test etmek istediğiniz sistem", { exact: true }).fill("a".repeat(998) + "\nb");
@@ -130,6 +179,13 @@ test("server validation without JavaScript retains valid entries for correction"
   const page = await context.newPage();
   await fillRequest(page);
   const submissionToken = await page.locator('input[name="submissionToken"]').inputValue();
+  const popup = page.waitForEvent("popup");
+  await page.locator('.form-privacy a[href="/gizlilik"]').click();
+  const document = await popup;
+  await expect(document.getByRole("heading", { level: 1 })).toHaveText("Gizlilik");
+  await document.close();
+  await expect(page.locator("#name")).toHaveValue("Çağrı Öztürk");
+  await expect(page.locator('input[name="submissionToken"]')).toHaveValue(submissionToken);
   await page.getByLabel("E-posta adresiniz", { exact: true }).fill("invalid");
   await page.getByRole("button", { name: "Talebi Gönder", exact: true }).click();
   await expect(page.getByRole("main").getByRole("alert")).toBeVisible();
