@@ -208,6 +208,7 @@ async function main() {
   for (const engine of process.env.QA_CROSS_BROWSER === "true" ? [chromium, firefox, webkit] : [chromium]) {
     console.log(`Testing inquiry reliability in ${engine.name()}`);
     await verify(engine);
+    console.log(`Completed inquiry reliability in ${engine.name()}`);
   }
 }
 

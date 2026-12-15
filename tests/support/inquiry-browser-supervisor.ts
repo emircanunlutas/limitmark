@@ -6,6 +6,7 @@ import { testEnvironment, type PgLabState } from "../../lab/postgres/lab-db";
 
 const demo = "http://127.0.0.1:3271";
 const closed = "http://127.0.0.1:3272";
+const engines = ["chromium", "firefox", "webkit"];
 
 // Spawn Node directly so each process we stop is the one that owns the listener.
 function start(args: string[], env: NodeJS.ProcessEnv) {
@@ -65,8 +66,15 @@ export async function runInquiryBrowsers(state: PgLabState, signal: AbortSignal)
       QA_CROSS_BROWSER: "true", INQUIRY_TEST_DEMO_ORIGIN: demo, INQUIRY_TEST_CLOSED_ORIGIN: closed,
     });
     children.push(driver);
+    let report = "";
+    const drained = new Promise<void>(resolve => driver.child.stdout.once("end", resolve));
+    driver.child.stdout.on("data", chunk => { report += chunk; });
     driver.child.stdout.pipe(process.stdout, { end: false });
     assert.equal(await Promise.race([driver.done, failure.promise]), 0, "Inquiry reliability driver failed");
+    // A zero exit status cannot show which engines ran. Require one completion per engine, in order.
+    await Promise.race([drained, failure.promise]);
+    assert.deepEqual([...report.matchAll(/^Completed inquiry reliability in (\w+)$/gmu)].map(match => match[1]), engines,
+      "The driver must complete the inquiry checks in every engine");
   } finally {
     signal.removeEventListener("abort", abort);
     await Promise.all(children.map(stop));

@@ -72,6 +72,36 @@ test("reading both policies keeps the draft, keyboard position and uncertain ret
   expect(posts).toEqual([posts[0], posts[0]]);
 });
 
+test("an untouched form navigates normally and a pending submission opens the terms in a new tab", async ({ page }) => {
+  await page.goto("/test-talep-et");
+  const privacy = page.locator('.form-privacy a[href="/gizlilik"]');
+  // The server render opens a separate context. Hydration restores ordinary navigation for an untouched form.
+  await expect(privacy).not.toHaveAttribute("target");
+  await privacy.click();
+  await expect(page).toHaveURL("/gizlilik");
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Gizlilik");
+  expect(page.context().pages()).toHaveLength(1);
+
+  await fillRequest(page);
+  const release = Promise.withResolvers<void>();
+  await page.route("**/api/public-inquiries", async route => {
+    await release.promise;
+    await route.fulfill({ status: 200, json: { kind: "persisted" } });
+  });
+  await page.getByRole("button", { name: "Talebi Gönder" }).click();
+  await expect(page.getByRole("button", { name: "Gönderiliyor…" })).toBeDisabled();
+  const popup = page.waitForEvent("popup");
+  await page.locator('.form-privacy a[href="/test-yetkilendirmesi"]').click();
+  const terms = await popup;
+  await expect(terms.getByRole("heading", { level: 1 })).toHaveText("Test Yetkilendirmesi ve Koşulları");
+  await terms.close();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  release.resolve();
+  const confirmation = page.getByRole("heading", { name: "Talebinizi aldık.", exact: true });
+  await expect(confirmation).toBeVisible();
+  await expect(confirmation.locator("..")).toBeFocused();
+});
+
 test("maximum-length multiline text is accepted consistently by client and server", async ({ page }) => {
   await fillRequest(page);
   await page.getByLabel("Test etmek istediğiniz sistem", { exact: true }).fill("a".repeat(998) + "\nb");
