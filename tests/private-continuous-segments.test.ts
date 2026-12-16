@@ -898,3 +898,21 @@ test("a non-null nonce without a live owner cannot be downgraded to an anonymous
     assert.ok(only.anomalyCodes.includes("unknown_nonce"));
   } finally { h.cleanup(); }
 });
+
+test("continuous validation yields to ingress and includes anomalies arriving mid-validation", async () => {
+  const collector = new Collector(null);
+  collector.enableOriginStreams();
+  collector.enableLaneStreams();
+  for (let i = 0; i < 150; i++) assert.ok(collector.sent(String(i), META));
+  await assert.rejects(collector.validateSegment(), /frozen/);
+  collector.freeze();
+  let serviced = false;
+  setImmediate(() => {
+    serviced = true;
+    collector.anomaly("event_channel_loss", null, "during validation");
+  });
+  const result = await collector.validateSegment();
+  assert.ok(serviced);
+  assert.equal(result.anomalies[0].detail, "during validation");
+  assert.deepEqual(result, collector.finalize({ streams: false }));
+});

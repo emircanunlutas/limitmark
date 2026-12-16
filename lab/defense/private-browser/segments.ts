@@ -632,7 +632,7 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
     const journal = await segment.collector.closeJournal();
     if (!journal) throw new Error("Expected a segment journal");
     // Child frames and exits can arrive while the journal's final write is pending. Include those anomalies in the summary too.
-    const { anomalies, anomalyTotal } = segment.collector.finalize({ streams: false });
+    const { anomalies, anomalyTotal } = await segment.collector.validateSegment();
     final &&= this.terminalFailure === null;
     const reason = this.terminalFailure !== null ? "service-exited" : segment.reason ?? "service-exited";
     const requests = segment.collector.size;

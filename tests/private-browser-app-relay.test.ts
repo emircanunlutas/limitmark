@@ -4,6 +4,12 @@ import net from "node:net";
 import test from "node:test";
 import { createAppRelay } from "../lab/defense/private-browser/app-relay";
 
+test("app relay disables Nagle for split responses on accepted TCP sockets", () => {
+  const relay = createAppRelay(() => assert.fail("unexpected connection"), new Set());
+  assert.equal(relay.listening, false);
+  assert.equal(Reflect.get(relay, "noDelay"), true);
+});
+
 for (const mode of ["ordinary", "buffered", "half-close", "premature"] as const) {
   test(`app relay handles ${mode} response completion`, { timeout: 5_000 }, async () => {
     const sockets = new Set<net.Socket>();

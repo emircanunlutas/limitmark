@@ -398,16 +398,38 @@ export class Collector implements CollectorSink {
     // Requests still open in the external lane are reduced (an unresolved one is an anomaly) and every unclaimed downstream event is flagged.
     this.external?.finalize();
     const found: Anomaly[] = [];
+    for (const record of this.records.values()) this.validateRecord(record, found);
+    return this.finishValidation(found, streams);
+  }
+
+  /** Continuous segments share the event loop with ingress. Yield between batches
+   * only after freeze, then include channel anomalies received during validation. */
+  async validateSegment(): Promise<{ anomalies: Anomaly[]; anomalyTotal: number }> {
+    if (!this.frozen || this.external) throw new Error("Expected a frozen internal segment");
+    const found: Anomaly[] = [];
+    let batch = 0;
     for (const record of this.records.values()) {
-      const view: LifecycleView = {
-        nonce: record.nonce, expected: record.meta.lane, harness: record.harness, plane: record.plane, origin: record.origin,
-        ...(this.originStreams ? { boundary: record.boundary, app: record.app } : {}),
-        ...(this.laneStreams ? { l2: true } : {}),
-      };
-      for (const anomaly of validateLifecycle(view, true)) found.push({ ...anomaly, nonce: record.rid });
-      for (const anomaly of validateOriginLineage(view, true)) found.push({ ...anomaly, nonce: record.rid });
-      for (const anomaly of validateL2Lifecycle(view, true)) found.push({ ...anomaly, nonce: record.rid });
+      this.validateRecord(record, found);
+      if (++batch === 64) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        batch = 0;
+      }
     }
+    return this.finishValidation(found, false);
+  }
+
+  private validateRecord(record: LedgerRecord, found: Anomaly[]): void {
+    const view: LifecycleView = {
+      nonce: record.nonce, expected: record.meta.lane, harness: record.harness, plane: record.plane, origin: record.origin,
+      ...(this.originStreams ? { boundary: record.boundary, app: record.app } : {}),
+      ...(this.laneStreams ? { l2: true } : {}),
+    };
+    for (const anomaly of validateLifecycle(view, true)) found.push({ ...anomaly, nonce: record.rid });
+    for (const anomaly of validateOriginLineage(view, true)) found.push({ ...anomaly, nonce: record.rid });
+    for (const anomaly of validateL2Lifecycle(view, true)) found.push({ ...anomaly, nonce: record.rid });
+  }
+
+  private finishValidation(found: Anomaly[], streams: boolean): { anomalies: Anomaly[]; anomalyTotal: number } {
     if (streams && this.originStreams) {
       const check = (name: "boundary" | "app", state: StreamState<BoundaryFin | AppFin>) => {
         const fin = state.fin;
