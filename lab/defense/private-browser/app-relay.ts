@@ -1,7 +1,8 @@
 import net from "node:net";
 
 export function createAppRelay(connect: () => net.Socket, connections: Set<net.Socket>): net.Server {
-  const relay = net.createServer({ allowHalfOpen: true }, client => {
+  // Unix socket reads can split a response. Send the tail without waiting for a TCP ACK of the first chunk.
+  const relay = net.createServer({ allowHalfOpen: true, noDelay: true }, client => {
     const upstream = connect();
     connections.add(client);
     const abort = () => {
