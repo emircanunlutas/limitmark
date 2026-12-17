@@ -166,3 +166,27 @@ test("a held permit spends no use, survives verdict discard, and is independentl
     assert.equal(lanes.snapshot().ledger.committedLive, 19);
   }
 });
+
+test("a hold needs real contention: capacity one never holds, and replay rejects a forged hold or hold shape", () => {
+  let now = 0;
+  const single = new TokenBucket(1, 8, () => now);
+  assert.ok(single.take(0xffff_ffff).ok);
+  for (const ms of [40, 80, 120, 125, 126, 250, 260]) {
+    now = ms;
+    assert.equal(single.take(0xffff_ffff).held, undefined, `capacity one held at ${ms} ms`);
+  }
+  // A shed marked as a hold must not carry the discarded-decision marker, and a hold never spends.
+  const hold: LaneDecision = { class: "mutation", lane: "credited", outcome: "shed", shedReason: "lane_budget", held: true, dt: 0, lvl: UNIT, lseq: 2 };
+  assert.ok(isValidDecision(hold));
+  assert.ok(!isValidDecision({ ...hold, touched: "credited" }));
+  assert.ok(!isValidDecision({ ...hold, spent: "credited" }));
+  assert.ok(!isValidDecision({ ...hold, class: "open" }));
+  // A bucket that was never depleted cannot have a contested permit, whatever the evidence claims.
+  now = 0;
+  const bucket = new TokenBucket(2, 8, () => now);
+  const first = bucket.take(0xffff_ffff);
+  const { ok, ...step } = first;
+  assert.ok(ok);
+  const events = [entry({ ...step, class: "mutation", lane: "credited", outcome: "admitted" }), entry(hold)];
+  assert.match(auditBucket(events, "credited", { capacity: 2, refillPerSecond: 8 }).firstMismatch ?? "", /invalid hold/);
+});
