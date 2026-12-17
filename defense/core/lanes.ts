@@ -105,6 +105,12 @@ export const UNIT = 1_000_000;
 
 export type BucketSnapshot = { capacity: number; levelUnits: number; takes: number; admitted: number; shed: number };
 
+// The first position also wins forced spends and the last can spill into the next refill.
+// Three keyed bits favour the middle (1:3:3:1) with the same mean and maximum as a uniform draw.
+function weightedPosition(bits: number): number {
+  return (bits & 1) + ((bits >>> 1) & 1) + ((bits >>> 2) & 1);
+}
+
 export class TokenBucket {
   private level: number;
   private lastMs: number;
@@ -115,9 +121,11 @@ export class TokenBucket {
   private shedCount = 0;
   private contested = false;
   private fastGaps = 0;
-  private remainingHolds: number | null = null;
+  private excessUnits = 0;
+  private readonly lastPositionByPhase = [-1, -1, -1, -1];
   private lastDrawTake: number | null = null;
   private priorFull = false;
+  private remainingHolds: number | null = null;
   private lastAttempt = Number.NEGATIVE_INFINITY;
 
   constructor(readonly capacity: number, readonly refillPerSecond: number, private readonly mono: () => number) {
@@ -135,13 +143,33 @@ export class TokenBucket {
     return this.lastMs;
   }
 
+  private draw(bits: number): number {
+    // Count attempts between draw starts, including a first contender who won immediately.
+    const full = this.lastDrawTake !== null && this.takes - this.lastDrawTake >= 4;
+    const recurring = full && this.priorFull;
+    this.priorFull = full;
+    this.lastDrawTake = this.takes;
+    // Keep all positions equally likely when four contenders consistently fit.
+    if (recurring) return bits & 3;
+    // Otherwise avoid a long hold if the next refill is already half complete.
+    if (this.fastGaps < 3 || 2 * this.level >= 3 * UNIT) return bits & 1;
+
+    // Repeated draws at a similar refill phase can keep excluding the same arrival positions.
+    // Split this half-refill into four bands. On a repeat, use one independent second choice
+    // before committing. It can pick the same position. Nothing is redrawn during a hold.
+    const band = Math.floor(2 * this.lastPositionByPhase.length * (this.level - UNIT) / UNIT);
+    const first = weightedPosition(bits);
+    const chosen = first === this.lastPositionByPhase[band] ? weightedPosition(bits >>> 16) : first;
+    this.lastPositionByPhase[band] = chosen;
+    return chosen;
+  }
+
   /**
    * Only the credited lane supplies a tie-break. After actual exhaustion, always taking the first arrival
    * after each refill systematically favours one phase of periodic arrivals. With one available permit,
-   * choose once between two arrivals. Four arrivals less than half a refill apart can systematically
-   * exclude the third and fourth. A recurring cluster may have a longer gap between groups, so also
-   * check whether four attempts fit between successive draws twice in a row. In either case use two bits
-   * for four choices. The current draw never extends. Quiet or two permits end the contest.
+   * choose once between two arrivals, or up to four under sustained pressure. A second permit always
+   * forces a spend and ends the current draw. If a hold crossed the refill under sustained demand,
+   * the remaining permit is still contested. A quiet interval always clears contention.
    * lastAttempt is separate from lastMs so inspecting a snapshot cannot change the choice.
    */
   take(tieBreak?: number): { ok: boolean; dt: number; lvl: number; lseq: number; held?: true } {
@@ -149,27 +177,25 @@ export class TokenBucket {
     const gap = (dt - this.lastAttempt) * this.refillPerMs;
     this.lastAttempt = dt;
     this.fastGaps = gap * 2 < UNIT ? Math.min(3, this.fastGaps + 1) : 0;
-    if (this.level >= 2 * UNIT || gap >= UNIT) {
-      this.contested = false;
+    // Each attempt adds one unit of pressure. Drain two per refill and retain at most two.
+    // This detects alternating gaps that break a run of fast arrivals. It never funds a spend.
+    this.excessUnits = gap >= UNIT ? 0 : Math.min(2 * UNIT, Math.max(0, this.excessUnits + UNIT - 2 * gap));
+    const multiple = this.level >= 2 * UNIT;
+    if (multiple || gap >= UNIT) {
       this.lastDrawTake = null;
       this.priorFull = false;
+      if (this.remainingHolds === null || this.excessUnits < UNIT) {
+        if (this.contested) this.lastPositionByPhase.fill(-1);
+        this.contested = false;
+      }
     }
     const available = this.level >= UNIT;
     if (!available) this.contested = true;
     let skip = 0;
-    if (tieBreak !== undefined && this.capacity > 1 && available && this.contested) {
-      if (this.remainingHolds !== null) skip = this.remainingHolds;
-      else {
-        // A second permit or a quiet gap breaks the sequence. Count the first contender
-        // through the last attempt before the next draw, even if the first won immediately.
-        const full = this.lastDrawTake !== null && this.takes - this.lastDrawTake >= 4;
-        const recurring = full && this.priorFull;
-        this.priorFull = full;
-        this.lastDrawTake = this.takes;
-        const bit = this.takes % 32;
-        const rotated = (tieBreak >>> bit) | (tieBreak << (32 - bit));
-        skip = rotated & (this.fastGaps === 3 || recurring ? 3 : 1);
-      }
+    if (tieBreak !== undefined && this.capacity > 1 && available && !multiple && this.contested) {
+      const bit = this.takes % 32;
+      const rotated = (tieBreak >>> bit) | (tieBreak << (32 - bit));
+      skip = this.remainingHolds ?? this.draw(rotated);
     }
     const held = skip > 0;
     this.remainingHolds = held ? skip - 1 : null;

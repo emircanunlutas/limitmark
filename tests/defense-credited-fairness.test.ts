@@ -26,19 +26,24 @@ function fixture(seed: number) {
   return { lanes, journey, at: (ms: number) => { now = ms; } };
 }
 
-function comparePhases(otherPeriod: 50 | 100) {
+function comparePhases(otherPeriod: 50 | 80 | 100) {
   // The two labels are recorded only after classification. Every arrival has a distinct genuine credit.
   const otherCount = 10_000 / otherPeriod;
-  let totalFocal = 0, totalOther = 0;
-  for (const offset of [10, 60, 110, 160, 210]) {
+  let totalFocal = 0, totalOther = 0, absoluteGap = 0, worstRun = 0;
+  const offsets = otherPeriod === 80 ? Array.from({ length: 25 }, (_, i) => 10 * i) : [10, 60, 110, 160, 210];
+  for (const offset of offsets) {
     let focal = 0, other = 0;
     const trials = 32;
     for (let seed = 0; seed < trials; seed++) {
       const { lanes, at, journey } = fixture(seed);
+      let misses = 0;
       for (let ms = 0; ms < 10_000; ms += 10) {
         at(ms);
         if (ms % otherPeriod === 0 && lanes.decide(journey()).outcome === "admitted") other++;
-        if (ms % 250 === offset && lanes.decide(journey()).outcome === "admitted") focal++;
+        if (ms % 250 === offset) {
+          if (lanes.decide(journey()).outcome === "admitted") { focal++; misses = 0; }
+          else worstRun = Math.max(worstRun, ++misses);
+        }
       }
       const state = lanes.snapshot();
       assert.equal(state.credited.takes, 40 + otherCount);
@@ -50,16 +55,22 @@ function comparePhases(otherPeriod: 50 | 100) {
       assert.equal(lanes.decide(journey()).outcome, "admitted");
     }
     const a = focal / (40 * trials), b = other / (otherCount * trials);
+    absoluteGap += Math.abs(a - b);
     assert.ok(a >= 0.20, `offset ${offset} ms, focal arrivals excluded once the initial burst was spent`);
-    assert.ok(Math.abs(a - b) < (otherPeriod === 100 ? 0.30 : 0.35), `offset ${offset} ms, admission shares ${a} / ${b}`);
+    const limit = otherPeriod === 100 ? 0.30 : otherPeriod === 80 ? 0.25 : 0.15;
+    assert.ok(Math.abs(a - b) < limit, `offset ${offset} ms, admission shares ${a} / ${b}`);
     totalFocal += a;
     totalOther += b;
   }
-  assert.ok(Math.abs(totalFocal - totalOther) / 5 < 0.05, "mean admission gap across the five timings");
+  assert.ok(Math.abs(totalFocal - totalOther) / offsets.length < 0.05, "mean admission gap across timings");
+  // Favouring opposite groups at different offsets can make the aggregate look fair.
+  assert.ok(absoluteGap / offsets.length < 0.10, `mean absolute gap ${absoluteGap / offsets.length}`);
+  assert.ok(worstRun < 20, `longest focal miss streak ${worstRun} of 40`);
 }
 
 test("recurring credited arrivals compete across refill phases without raising the budget", () => comparePhases(100));
 test("credited arrivals beyond the second position can still compete during sustained pressure", () => comparePhases(50));
+test("alternating long and short gaps can sustain more than two attempts per refill", () => comparePhases(80));
 
 test("when four arrivals fit every refill, no position is systematically favoured", t => {
   for (const offsets of [[0, 31, 62, 93], [0, 20, 70, 90], [0, 10, 20, 30]]) {
@@ -147,27 +158,82 @@ test("replay requires two full clusters before widening a draw across a longer g
 });
 
 test("four closely spaced arrivals permit at most three holds, even if all subsequent bits ask for more", () => {
-  let now = 0;
-  const bucket = new TokenBucket(2, 8, () => now);
-  function attempt(ms: number, bits: number) {
-    now = ms;
-    const { ok, ...step } = bucket.take(bits);
-    return entry({ ...step, class: "mutation", lane: "credited", outcome: ok ? "admitted" : "shed", shedReason: ok ? undefined : "lane_budget" });
-  }
-  const events = [0, 0, 40, 80, 125, 126, 127, 128].map(t => attempt(t, 0xffff_ffff));
+  const { attempt, events, audit } = recordedBucket();
+  for (const t of [0, 0, 40, 80, 125, 126, 127, 128]) attempt(t);
   assert.deepEqual(events.map(e => e.event.held === true), [false, false, false, false, true, true, true, false]);
   assert.equal(events[7].event.outcome, "admitted");
-  const audit = () => auditBucket(events, "credited", { capacity: 2, refillPerSecond: 8 });
   assert.equal(audit().mismatches, 0);
   const end = events[7].event;
   Object.assign(end, { held: true, outcome: "shed", shedReason: "lane_budget", lvl: end.lvl! + UNIT });
   assert.match(audit().firstMismatch!, /invalid hold/);
   // A later change of bits cannot redraw or extend a selected position.
-  for (const t of [165, 200, 230]) assert.equal(attempt(t, 0).event.outcome, "shed");
-  assert.equal(attempt(250, 0xffff_ffff).event.held, true);
-  assert.equal(attempt(251, 0).event.held, true);
-  assert.equal(attempt(252, 0).event.held, true);
-  assert.equal(attempt(253, 0).event.outcome, "admitted");
+  for (const t of [165, 200, 230]) assert.equal(attempt(t, 0).ok, false);
+  assert.equal(attempt(250).held, true);
+  assert.equal(attempt(251, 0).held, true);
+  assert.equal(attempt(252, 0).held, true);
+  assert.equal(attempt(253, 0).ok, true);
+});
+
+test("a refill during a dense hold spends immediately without awarding the next permit to a fixed position", () => {
+  const { attempt, events, audit } = recordedBucket();
+  assert.ok(attempt(0).ok && attempt(0).ok);
+  assert.equal(attempt(50).ok, false);
+  assert.equal(attempt(100).ok, false);
+  assert.ok(attempt(150).held && attempt(200).held);
+  const crossing = attempt(250);
+  assert.ok(crossing.ok && !crossing.held);
+  assert.equal(crossing.lvl, UNIT);
+  assert.ok(attempt(260).held, "the remaining permit is still contested");
+  assert.ok(attempt(300).held && attempt(350).held);
+  assert.ok(attempt(360).ok);
+  assert.equal(audit().mismatches, 0);
+  const cross = events[6].event;
+  Object.assign(cross, { held: true, outcome: "shed", shedReason: "lane_budget", lvl: 2 * UNIT });
+  assert.match(audit().firstMismatch!, /invalid hold/);
+});
+
+test("a sparse hold cannot carry contention across a forced spend", () => {
+  const { attempt, events, audit } = recordedBucket();
+  assert.ok(attempt(0).ok && attempt(0).ok);
+  assert.equal(attempt(80).ok, false);
+  assert.ok(attempt(170).held);
+  assert.ok(attempt(260).ok && attempt(270).ok);
+  assert.equal(audit().mismatches, 0);
+  const end = events.at(-1)!.event;
+  Object.assign(end, { held: true, outcome: "shed", shedReason: "lane_budget", lvl: end.lvl! + UNIT });
+  assert.match(audit().firstMismatch!, /invalid hold/);
+});
+
+test("a new draw late in the refill narrows without shortening a draw already in progress", () => {
+  for (const start of [249, 250]) {
+    const { attempt, events, audit } = recordedBucket(3, 10);
+    for (const ms of [0, 0, 0, 40, 80, 120, 160]) attempt(ms);
+    assert.equal(attempt(205).lvl, 1_050_000);
+    assert.ok(attempt(start).held);
+    assert.equal(attempt(251).ok, start === 250);
+    if (start === 249) assert.ok(attempt(252).held && attempt(253).ok);
+    assert.equal(audit().mismatches, 0);
+    const end = events.at(-1)!.event;
+    Object.assign(end, { held: true, outcome: "shed", shedReason: "lane_budget", lvl: end.lvl! + UNIT });
+    assert.match(audit().firstMismatch!, /invalid hold/);
+  }
+});
+
+test("a repeated dense position gets one alternate choice in its band, cleared on quiet", () => {
+  for (const start of [250, 275]) {
+    const { attempt, audit } = recordedBucket();
+    for (const ms of [0, 0, 40, 80, 125, 165, 205, 245]) attempt(ms, 0);
+    // After eight decisions the rotated primary is zero and all three alternate bits are set.
+    assert.equal(attempt(start, 0x0700_0000).ok, start === 275);
+    if (start === 250) {
+      assert.ok(attempt(251, 0).held && attempt(252, 0).held && attempt(253, 0).ok);
+    }
+    assert.equal(audit().mismatches, 0);
+  }
+  const { attempt, audit } = recordedBucket();
+  for (const ms of [0, 0, 40, 80, 125, 250, 290, 330]) attempt(ms, 0);
+  assert.ok(attempt(375, 0x0700_0000).ok);
+  assert.equal(audit().mismatches, 0);
 });
 
 test("a held permit spends no use, survives verdict discard, and is independently checked in bucket replay", async () => {
