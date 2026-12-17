@@ -5,8 +5,8 @@
  *
  * The bucket-replay audit is the strongest check: every L2 decision that took a bucket decision carries the bucket's own clock, its level
  * after the decision and its per-bucket decision number. Replaying those numbers against the configured capacity and refill proves, from
- * the ledger alone, that every admit consumed exactly one token, every shed happened with less than one token, no token ever came back
- * (P3), and no decision disappeared (a gap in the per-bucket numbering).
+ * the ledger alone, that every admit consumed exactly one token, every ordinary shed happened with less than one token, no token ever
+ * came back (P3), and no decision disappeared. A marked hold must be eligible independently of the secret tie-break bit.
  */
 import { terminalOutcomeL2, type PlaneEvent } from "../../defense/core/ledger";
 import { UNIT } from "../../defense/core/lanes";
@@ -55,6 +55,9 @@ export function auditBucket(decisions: readonly { event: PlaneEvent; bucketLane:
   const perMs = bucket.refillPerSecond * 1000;
   let previousLevel = capacityUnits;
   let previousDt = mine.length > 0 ? (mine[0].dt ?? 0) : 0;
+  let contested = false;
+  let fastGaps = 0;
+  let holdsLeft: number | null = null;
   let expectedSeq = 1;
   const flag = (detail: string) => { audit.mismatches++; if (audit.firstMismatch === null) audit.firstMismatch = detail; };
   for (const event of mine) {
@@ -62,10 +65,23 @@ export function auditBucket(decisions: readonly { event: PlaneEvent; bucketLane:
     expectedSeq++;
     const dt = event.dt ?? 0;
     if (dt < previousDt) { flag(`clock went back at ${event.lseq}`); continue; }
-    const before = Math.min(capacityUnits, previousLevel + (dt - previousDt) * perMs);
+    const refill = (dt - previousDt) * perMs;
+    const before = Math.min(capacityUnits, previousLevel + refill);
+    fastGaps = event.lseq !== 1 && refill * 2 < UNIT ? Math.min(3, fastGaps + 1) : 0;
+    if (before >= 2 * UNIT || refill >= UNIT) contested = false;
     const consumed = event.spent !== undefined || (event.touched === undefined && realDecision(event).outcome === "admitted");
+    if (event.held !== undefined) {
+      // Only the first hold selects a window. A later burst cannot extend it.
+      holdsLeft ??= fastGaps === 3 ? 3 : 1;
+      const shed = event.touched === "credited" ? event.lane === null && event.outcome === "error" && event.l2ErrorKind !== "ledger_full" :
+        event.touched === undefined && event.lane === "credited" && realDecision(event).outcome === "shed" && event.shedReason === "lane_budget";
+      if (event.held !== true || lane !== "credited" || event.class !== "mutation" || !shed || consumed ||
+          bucket.capacity < 2 || !contested || holdsLeft <= 0 || before < UNIT) flag(`invalid hold at ${event.lseq}`);
+      holdsLeft--;
+    } else holdsLeft = null;
     if (consumed) { audit.admitted++; if (before < UNIT) flag(`consumed with ${before} units at ${event.lseq}`); }
-    else { audit.shed++; if (before >= UNIT) flag(`shed with ${before} units at ${event.lseq}`); }
+    else { audit.shed++; if (before >= UNIT && !event.held) flag(`shed with ${before} units at ${event.lseq}`); }
+    if (before < UNIT) contested = true;
     const expectedAfter = consumed ? before - UNIT : before;
     if (event.lvl !== expectedAfter) flag(`level ${event.lvl} expected ${expectedAfter} at ${event.lseq}`);
     previousLevel = event.lvl ?? expectedAfter;

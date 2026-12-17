@@ -11,6 +11,8 @@ import { once } from "node:events";
 import { closeSync, constants, fstatSync, openSync } from "node:fs";
 import path from "node:path";
 import type { FenceRequest } from "../../../defense/core/finality";
+import { RETAIN_BA_MS, RETAIN_PB_MS } from "../../../defense/core/hop-admission";
+import { REPLAY_PURGE_MS } from "../../../defense/core/replay-guard";
 import type { StagingInquiryConfig } from "../protected-inquiry";
 import type { CollectorSink } from "../collector";
 import { BA0_COLLAPSE_LOCAL_V1 } from "../collapse-thresholds";
@@ -18,6 +20,14 @@ import { ChainBoundaryProcess, NextAppProcess } from "../field-processes";
 import { HopTrustRoot } from "../hop-keys";
 import { PLANE_L2_ENTRY, PlaneProcess } from "../plane-process";
 import { createAppRelay } from "./app-relay";
+import { MAX_IN_FLIGHT } from "./ingress";
+
+// State budget only. Cover the longer retention window, one periodic purge interval
+// and a burst of outstanding reservations. The app budgets two distinct ids per
+// request. No ingress or lane limit changes, and historical BA0 profiles stay fixed.
+const PROTECTED_READS_PER_SECOND_GOAL = 10_000;
+const REPLAY_HORIZON_MS = Math.max(RETAIN_PB_MS, RETAIN_BA_MS) + REPLAY_PURGE_MS;
+export const PRIVATE_REPLAY_CAPACITY = Math.ceil(PROTECTED_READS_PER_SECOND_GOAL * REPLAY_HORIZON_MS / 1000) + MAX_IN_FLIGHT;
 
 export type DefenseChain = {
   readonly plane: PlaneProcess;
@@ -45,7 +55,7 @@ export async function startDefenseChain(
   if (inquiry && (mode !== "finite" || appSlot)) throw new Error("Protected inquiry requires an isolated finite run");
   const trust = new HopTrustRoot();
   const { hop, l2 } = BA0_COLLAPSE_LOCAL_V1;
-  const limits = { replayCapacity: hop.replayCapacity, bodyDeadlineMs: hop.bodyDeadlineMs };
+  const limits = { replayCapacity: PRIVATE_REPLAY_CAPACITY, bodyDeadlineMs: hop.bodyDeadlineMs };
 
   let app: NextAppProcess | undefined;
   let endpointFd: number | undefined;

@@ -13,7 +13,7 @@ export function decisionOf(event: PlaneEvent): LaneDecision | null {
   if (event.class === undefined || event.lane === undefined || event.outcome === undefined) return null;
   return {
     class: event.class, lane: event.lane, outcome: event.outcome, shedReason: event.shedReason, errorKind: event.l2ErrorKind, creditTag: event.creditTag,
-    spent: event.spent, touched: event.touched, dt: event.dt, lvl: event.lvl, lseq: event.lseq, basis: event.basis, shadow: event.shadow,
+    spent: event.spent, touched: event.touched, held: event.held, dt: event.dt, lvl: event.lvl, lseq: event.lseq, basis: event.basis, shadow: event.shadow,
   };
 }
 
@@ -38,7 +38,8 @@ export function validateL2Lifecycle(view: LifecycleView, final: boolean): Anomal
   if (decidedEvent && decision === null) add("l2_decision_invalid", "incomplete decision");
   if (decidedEvent && decision) {
     if (!isValidDecision(decision)) add("l2_decision_invalid", `${decision.class}/${decision.lane ?? "none"}/${decision.outcome}`);
-    const bucketed = decision.lane === "credited" || decision.lane === "unverified";
+    const bucketed = decision.lane === "credited" || decision.lane === "unverified" ||
+      decision.spent !== undefined || decision.touched !== undefined;
     if (bucketed && (decision.dt === undefined || decision.lvl === undefined || decision.lseq === undefined)) add("l2_decision_invalid", "bucket decision without clock, level and number");
     if (!bucketed && decision.lane === "open" && (decision.dt !== undefined || decision.lseq !== undefined)) add("l2_decision_invalid", "open decision with bucket fields");
     if ((decision.lane === "credited" && decision.outcome === "admitted") !== (decision.creditTag !== undefined)) add("l2_decision_invalid", "credit tag must accompany exactly a credited admission");

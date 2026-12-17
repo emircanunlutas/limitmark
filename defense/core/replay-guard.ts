@@ -34,111 +34,144 @@ export type ReplayStats = {
   stateViolations: number;
 };
 
-type Entry = { readonly key: string; state: ReplayEntryState; readonly retainUntil: number };
+export const REPLAY_PURGE_MS = 250;
+
+type Reservation = { readonly key: string; readonly retainUntil: number };
+// A committed key stores its ticket number. The other two states need no per-key object.
+type Cell = "RESERVED" | "BURNED" | number;
+type Settlement = "COMMITTED" | "BURNED" | "VIOLATION";
 
 export class ReplayTicket {
-  private settled = false;
-  constructor(private readonly guard: ReplayGuard, private readonly keys: readonly string[]) {}
-  get isSettled(): boolean { return this.settled; }
+  #settled = false;
+  readonly #apply: (next: Settlement) => void;
+  constructor(apply: (next: Settlement) => void) { this.#apply = apply; }
+  get isSettled(): boolean { return this.#settled; }
   commit(): void { this.settle("COMMITTED"); }
   burn(): void { this.settle("BURNED"); }
   private settle(next: "COMMITTED" | "BURNED"): void {
-    if (this.settled) { this.guard.violation(this.keys); return; }
-    this.settled = true;
-    this.guard.transition(this.keys, next);
+    const operation = this.#settled ? "VIOLATION" : next;
+    this.#settled = true;
+    this.#apply(operation);
   }
 }
 
 export class ReplayGuard {
-  private readonly entries = new Map<string, Entry>();
-  // A min-heap of references to settled entries only. One reference per key,
-  // bounded by capacity. Reservation order need not match expiry or settlement.
-  private readonly expiry: Entry[] = [];
+  private readonly entries = new Map<string, Cell>();
+  // Settled ids alone enter this min-heap. Keep deadlines contiguous and retain the
+  // exact same key strings as the map. No per-entry objects survive settlement in the guard.
+  private readonly deadlines: Float64Array;
+  private readonly keys: string[] = [];
+  private latestExpiry = Number.NEGATIVE_INFINITY;
   private lastPurge = Number.NEGATIVE_INFINITY;
   private counters = { reserved: 0, committed: 0, burned: 0, replayRejected: 0, capacityRejected: 0, purged: 0, open: 0, highWater: 0, stateViolations: 0 };
 
   constructor(private readonly capacity: number, private readonly mono: () => number) {
     if (!Number.isSafeInteger(capacity) || capacity < 1) throw new Error("replay capacity must be a positive integer");
+    this.deadlines = new Float64Array(capacity);
   }
 
-  /** Atomic and synchronous. All-or-nothing across `requests`. */
+  /** Atomic and synchronous. All-or-nothing across the requested ids. */
   reserve(requests: readonly ReserveRequest[]): ReserveResult {
     const now = this.mono();
-    if (now - this.lastPurge >= 250 || this.entries.size + requests.length > this.capacity) this.purge(now);
-    // The duplicate check, ticket and expiry index must all refer to the same keys.
-    const keys = requests.map((request) => request.key);
-    for (const key of keys) {
+    if (!Number.isFinite(now)) throw new Error("invalid replay clock");
+    // Snapshot both fields before mutating any replay state, including for the app's two-id batch.
+    const batch = requests.map(({ key, retainMs }) => {
+      const retainUntil = now + retainMs;
+      if (!Number.isFinite(retainUntil) || retainMs < 0) throw new Error("invalid replay deadline");
+      return { key, retainUntil };
+    });
+    if (now - this.lastPurge >= REPLAY_PURGE_MS || this.entries.size + batch.length > this.capacity) this.purge(now);
+    for (const { key } of batch) {
       if (this.entries.has(key)) { this.counters.replayRejected++; return { ok: false, reason: "replayed" }; }
     }
-    if (new Set(keys).size !== requests.length) { this.counters.replayRejected++; return { ok: false, reason: "replayed" }; }
-    if (this.entries.size + requests.length > this.capacity) { this.counters.capacityRejected++; return { ok: false, reason: "full" }; }
-    for (let i = 0; i < keys.length; i++) {
-      const key = keys[i];
-      this.entries.set(key, { key, state: "RESERVED", retainUntil: now + requests[i].retainMs });
+    const duplicate = batch.length === 2 ? batch[0].key === batch[1].key :
+      batch.length > 2 && new Set(batch.map(r => r.key)).size !== batch.length;
+    if (duplicate) { this.counters.replayRejected++; return { ok: false, reason: "replayed" }; }
+    const id = this.counters.reserved + batch.length;
+    if (this.entries.size + batch.length > this.capacity || !Number.isSafeInteger(id)) {
+      this.counters.capacityRejected++;
+      return { ok: false, reason: "full" };
     }
-    this.counters.reserved += requests.length;
-    this.counters.open += requests.length;
+    for (const { key } of batch) this.entries.set(key, "RESERVED");
+    this.counters.reserved = id;
+    this.counters.open += batch.length;
     if (this.entries.size > this.counters.highWater) this.counters.highWater = this.entries.size;
-    return { ok: true, ticket: new ReplayTicket(this, keys) };
+    // Only this ticket can settle the captured ids. The caller cannot supply a replacement deadline.
+    return { ok: true, ticket: new ReplayTicket(next => this.#settle(batch, id, next)) };
   }
 
-  /** Internal to ReplayTicket. */
-  transition(keys: readonly string[], next: "COMMITTED" | "BURNED"): void {
-    for (const key of keys) {
-      const entry = this.entries.get(key);
-      if (!entry || entry.state !== "RESERVED") { this.counters.stateViolations++; continue; }
-      entry.state = next;
-      this.trackExpiry(entry);
+  #settle(batch: readonly Reservation[], id: number, next: Settlement): void {
+    if (next === "VIOLATION") {
+      this.counters.stateViolations++;
+      // A stale ticket cannot burn later uses of its keys after the original retention ends.
+      for (const { key } of batch) {
+        if (this.entries.get(key) === id) { this.entries.set(key, "BURNED"); this.counters.committed--; this.counters.burned++; }
+      }
+      return;
+    }
+    for (const { key, retainUntil } of batch) {
+      if (this.entries.get(key) !== "RESERVED") { this.counters.stateViolations++; continue; }
+      this.entries.set(key, next === "COMMITTED" ? id : "BURNED");
+      this.trackExpiry(key, retainUntil);
       this.counters.open--;
       if (next === "COMMITTED") this.counters.committed++; else this.counters.burned++;
     }
   }
 
-  /** A second transition on a ticket is a bug: the ids are burned (never released) and the violation is counted. */
-  violation(keys: readonly string[]): void {
-    this.counters.stateViolations++;
-    for (const key of keys) {
-      const entry = this.entries.get(key);
-      if (entry && entry.state === "COMMITTED") { entry.state = "BURNED"; this.counters.committed--; this.counters.burned++; }
-    }
-  }
-
   /** The state of an id, or UNSEEN. Diagnostic and test use. */
-  stateOf(key: string): ReplayEntryState | "UNSEEN" { return this.entries.get(key)?.state ?? "UNSEEN"; }
+  stateOf(key: string): ReplayEntryState | "UNSEEN" {
+    const cell = this.entries.get(key);
+    return typeof cell === "number" ? "COMMITTED" : cell ?? "UNSEEN";
+  }
 
   stats(): ReplayStats { return { ...this.counters, size: this.entries.size }; }
 
-  private trackExpiry(entry: Entry): void {
-    const heap = this.expiry;
-    let at = heap.length;
+  private trackExpiry(key: string, deadline: number): void {
+    const { keys, deadlines } = this;
+    this.latestExpiry = Math.max(this.latestExpiry, deadline);
+    let at = keys.length;
     while (at > 0) {
       const parent = (at - 1) >>> 1;
-      if (heap[parent].retainUntil <= entry.retainUntil) break;
-      heap[at] = heap[parent];
+      if (deadlines[parent] <= deadline) break;
+      deadlines[at] = deadlines[parent];
+      keys[at] = keys[parent];
       at = parent;
     }
-    heap[at] = entry;
+    deadlines[at] = deadline;
+    keys[at] = key;
   }
 
-  /** Keep the existing periodic and capacity triggers. A full guard with no
-   * expired keys checks just the root, even on repeated refusals. */
+  /** Keep the periodic and capacity triggers. A full guard with no expired keys checks just the root. */
   private purge(now: number): void {
     this.lastPurge = now;
-    const heap = this.expiry;
-    while (heap.length && heap[0].retainUntil <= now) {
-      this.entries.delete(heap[0].key);
+    const { keys, deadlines } = this;
+    // After idle, all settled entries may be due at once. Avoid a heap drain on the
+    // first new request. RESERVED entries have no heap key and must survive.
+    if (keys.length && now >= this.latestExpiry) {
+      if (keys.length === this.entries.size) this.entries.clear();
+      else for (const key of keys) this.entries.delete(key);
+      this.counters.purged += keys.length;
+      keys.length = 0;
+      this.latestExpiry = Number.NEGATIVE_INFINITY;
+      return;
+    }
+    while (keys.length && deadlines[0] <= now) {
+      this.entries.delete(keys[0]);
       this.counters.purged++;
-      const tail = heap.pop()!;
-      if (!heap.length) break;
+      const tail = keys.pop()!;
+      if (!keys.length) break;
+      const deadline = deadlines[keys.length];
       let at = 0;
-      while (2 * at + 1 < heap.length) {
+      while (2 * at + 1 < keys.length) {
         let child = 2 * at + 1;
-        if (child + 1 < heap.length && heap[child + 1].retainUntil < heap[child].retainUntil) child++;
-        if (tail.retainUntil <= heap[child].retainUntil) break;
-        heap[at] = heap[child];
+        if (child + 1 < keys.length && deadlines[child + 1] < deadlines[child]) child++;
+        if (deadline <= deadlines[child]) break;
+        deadlines[at] = deadlines[child];
+        keys[at] = keys[child];
         at = child;
       }
-      heap[at] = tail;
+      deadlines[at] = deadline;
+      keys[at] = tail;
     }
   }
 }

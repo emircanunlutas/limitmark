@@ -15,7 +15,7 @@ import type { Collector, RequestMeta } from "../collector";
 export const RECEIPT_HEADER = "x-limitmark-receipt";
 export const EARLY_RECEIPT_HEADER = "x-limitmark-early-receipt";
 const LOOPBACK = "127.0.0.1";
-const MAX_IN_FLIGHT = 16;
+export const MAX_IN_FLIGHT = 16;
 const RESPONSE_DEADLINE_MS = 8_000;
 
 /** Where the ingress records each request it forwards. Admission is refused when no record can be reserved. */

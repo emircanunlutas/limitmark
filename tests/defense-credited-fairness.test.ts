@@ -1,0 +1,192 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { test } from "node:test";
+import { isValidDecision, JourneyLanes, TokenBucket, UNIT, type LaneDecision } from "../defense/core/lanes";
+import type { PlaneEvent } from "../defense/core/ledger";
+import type { LayerRequest } from "../defense/core/types";
+import { L2Stage } from "../defense/plane/l2-stage";
+import { auditBucket, bucketLaneOf } from "../lab/defense/lane-accounting";
+
+const credited = { capacity: 16, refillPerSecond: 8 };
+const config = {
+  credited, unverified: { capacity: 3, refillPerSecond: 1 }, maxUses: 3,
+  filterBits: 8192, filterHashes: 7, epochMs: 2_000, ledgerCapacity: 64,
+};
+function form(token: string): LayerRequest {
+  return { method: "POST", target: "/api/public-inquiries", headers: [], bodyStatus: "complete", body: Buffer.from("submissionToken=" + token) };
+}
+function fixture(seed: number) {
+  let now = 0, serial = 0;
+  const lanes = new JourneyLanes({ ...config, key: Buffer.alloc(32, seed), mono: () => now });
+  function journey() {
+    const token = createHash("sha256").update(String(++serial)).digest("base64url");
+    assert.ok(lanes.enroll(token).ok);
+    return form(token);
+  }
+  return { lanes, journey, at: (ms: number) => { now = ms; } };
+}
+
+function comparePhases(otherPeriod: 50 | 100) {
+  // The two labels are recorded only after classification. Every arrival has a distinct genuine credit.
+  const otherCount = 10_000 / otherPeriod;
+  let totalFocal = 0, totalOther = 0;
+  for (const offset of [10, 60, 110, 160, 210]) {
+    let focal = 0, other = 0;
+    const trials = 32;
+    for (let seed = 0; seed < trials; seed++) {
+      const { lanes, at, journey } = fixture(seed);
+      for (let ms = 0; ms < 10_000; ms += 10) {
+        at(ms);
+        if (ms % otherPeriod === 0 && lanes.decide(journey()).outcome === "admitted") other++;
+        if (ms % 250 === offset && lanes.decide(journey()).outcome === "admitted") focal++;
+      }
+      const state = lanes.snapshot();
+      assert.equal(state.credited.takes, 40 + otherCount);
+      assert.ok(state.credited.admitted >= 94 && state.credited.admitted <= 95);
+      assert.equal(state.unverified.takes, 0);
+      assert.equal(state.ledger.allocated, state.credited.admitted);
+      assert.equal(state.ledger.stateViolations, 0);
+      at(13_000);
+      assert.equal(lanes.decide(journey()).outcome, "admitted");
+    }
+    const a = focal / (40 * trials), b = other / (otherCount * trials);
+    assert.ok(a >= 0.20, `offset ${offset} ms, focal arrivals excluded once the initial burst was spent`);
+    assert.ok(Math.abs(a - b) < (otherPeriod === 100 ? 0.30 : 0.35), `offset ${offset} ms, admission shares ${a} / ${b}`);
+    totalFocal += a;
+    totalOther += b;
+  }
+  assert.ok(Math.abs(totalFocal - totalOther) / 5 < 0.05, "mean admission gap across the five timings");
+}
+
+test("recurring credited arrivals compete across refill phases without raising the budget", () => comparePhases(100));
+test("credited arrivals beyond the second position can still compete during sustained pressure", () => comparePhases(50));
+
+test("no tie-break on initial burst, after quiet, with two permits, or twice in a two-way contest", () => {
+  let now = 0;
+  const bucket = new TokenBucket(2, 8, () => now);
+  const take = () => bucket.take(0xffff_ffff);
+  assert.ok(take().ok && take().ok);
+  now = 100;
+  assert.equal(take().ok, false);
+  now = 125;
+  assert.equal(take().held, true);
+  assert.equal(bucket.levelUnits(), UNIT);
+  assert.equal(take().ok, true);
+  assert.equal(bucket.levelUnits(), 0);
+  assert.equal(take().ok, false);
+  now = 249;
+  bucket.snapshot();
+  now = 250;
+  assert.ok(take().ok, "a snapshot cannot turn a quiet interval into contention");
+  now = 350;
+  assert.equal(take().ok, false);
+  now = 375;
+  assert.equal(take().held, true);
+  now = 500;
+  assert.ok(take().ok && take().ok, "both accumulated permits can be spent");
+});
+
+function entry(d: LaneDecision) {
+  const event: PlaneEvent = { seq: d.lseq!, nonce: "n", t: 0, kind: "L2_DECIDED", class: d.class, lane: d.lane, outcome: d.outcome,
+    shedReason: d.shedReason, l2ErrorKind: d.errorKind, touched: d.touched, held: d.held, dt: d.dt, lvl: d.lvl, lseq: d.lseq };
+  return { event, bucketLane: bucketLaneOf(event) };
+}
+
+test("four closely spaced arrivals permit at most three holds, even if all subsequent bits ask for more", () => {
+  let now = 0;
+  const bucket = new TokenBucket(2, 8, () => now);
+  function attempt(ms: number, bits: number) {
+    now = ms;
+    const { ok, ...step } = bucket.take(bits);
+    return entry({ ...step, class: "mutation", lane: "credited", outcome: ok ? "admitted" : "shed", shedReason: ok ? undefined : "lane_budget" });
+  }
+  const events = [0, 0, 40, 80, 125, 126, 127, 128].map(t => attempt(t, 0xffff_ffff));
+  assert.deepEqual(events.map(e => e.event.held === true), [false, false, false, false, true, true, true, false]);
+  assert.equal(events[7].event.outcome, "admitted");
+  const audit = () => auditBucket(events, "credited", { capacity: 2, refillPerSecond: 8 });
+  assert.equal(audit().mismatches, 0);
+  const end = events[7].event;
+  Object.assign(end, { held: true, outcome: "shed", shedReason: "lane_budget", lvl: end.lvl! + UNIT });
+  assert.match(audit().firstMismatch!, /invalid hold/);
+  // A later change of bits cannot redraw or extend a selected position.
+  for (const t of [165, 200, 230]) assert.equal(attempt(t, 0).event.outcome, "shed");
+  assert.equal(attempt(250, 0xffff_ffff).event.held, true);
+  assert.equal(attempt(251, 0).event.held, true);
+  assert.equal(attempt(252, 0).event.held, true);
+  assert.equal(attempt(253, 0).event.outcome, "admitted");
+});
+
+test("a held permit spends no use, survives verdict discard, and is independently checked in bucket replay", async () => {
+  for (const discard of [false, true]) {
+    const { lanes, journey, at } = fixture(0);
+    const events = Array.from({ length: 16 }, () => entry(lanes.decide(journey())));
+    at(80);
+    events.push(entry(lanes.decide(journey())));
+    const stage = new L2Stage(lanes, {
+      maxResponseBytes: 1024,
+      wrapLayer: inner => ({
+        id: inner.id,
+        evaluate(request) {
+          const result = inner.evaluate(request);
+          if (discard) throw new Error("discard after evaluation");
+          return result;
+        },
+      }),
+    });
+    at(125);
+    const request = journey();
+    const decision = await stage.decide(request);
+    assert.equal(decision.held, true);
+    assert.equal(decision.outcome, discard ? "error" : "shed");
+    assert.equal(decision.touched, discard ? "credited" : undefined);
+    assert.ok(isValidDecision(decision));
+    assert.ok(!isValidDecision({ ...decision, class: "unknown" }));
+    if (discard) assert.ok(!isValidDecision({ ...decision, errorKind: "ledger_full" }));
+    assert.equal(lanes.snapshot().ledger.allocated, 16);
+    events.push(entry(decision));
+    const next = lanes.decide(request);
+    assert.equal(next.outcome, "admitted");
+    events.push(entry(next));
+    const audit = () => auditBucket(events, "credited", credited).mismatches;
+    assert.equal(audit(), 0);
+    events[17].event.held = undefined;
+    assert.ok(audit() > 0, "available permit cannot silently disappear");
+    events[17].event.held = true;
+    events[16].event.held = true;
+    assert.ok(audit() > 0, "genuine shortage cannot be marked as a hold");
+    events[16].event.held = undefined;
+    events[18] = entry(decision);
+    events[18].event.lseq = 19;
+    assert.ok(audit() > 0, "consecutive holds must fail audit");
+    for (const ms of [500, 600]) {
+      at(ms);
+      assert.equal(lanes.decide(request).lane, "credited");
+    }
+    assert.equal(lanes.decide(request).lane, "unverified", "exactly K uses remain available after the shed");
+    assert.equal(lanes.snapshot().ledger.committedLive, 19);
+  }
+});
+
+test("a hold needs real contention: capacity one never holds, and replay rejects a forged hold or hold shape", () => {
+  let now = 0;
+  const single = new TokenBucket(1, 8, () => now);
+  assert.ok(single.take(0xffff_ffff).ok);
+  for (const ms of [40, 80, 120, 125, 126, 250, 260]) {
+    now = ms;
+    assert.equal(single.take(0xffff_ffff).held, undefined, `capacity one held at ${ms} ms`);
+  }
+  // A shed marked as a hold must not carry the discarded-decision marker, and a hold never spends.
+  const hold: LaneDecision = { class: "mutation", lane: "credited", outcome: "shed", shedReason: "lane_budget", held: true, dt: 0, lvl: UNIT, lseq: 2 };
+  assert.ok(isValidDecision(hold));
+  assert.ok(!isValidDecision({ ...hold, touched: "credited" }));
+  assert.ok(!isValidDecision({ ...hold, spent: "credited" }));
+  assert.ok(!isValidDecision({ ...hold, class: "open" }));
+  // A bucket that was never depleted cannot have a contested permit, whatever the evidence claims.
+  now = 0;
+  const bucket = new TokenBucket(2, 8, () => now);
+  const first = bucket.take(0xffff_ffff);
+  const { ok, ...step } = first;
+  assert.ok(ok);
+  const events = [entry({ ...step, class: "mutation", lane: "credited", outcome: "admitted" }), entry(hold)];
+  assert.match(auditBucket(events, "credited", { capacity: 2, refillPerSecond: 8 }).firstMismatch ?? "", /invalid hold/);
+});

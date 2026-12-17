@@ -77,6 +77,8 @@ export type PlaneEvent = {
   spent?: Lane2;
   /** L2_DECIDED (error, discarded verdict): the lane whose bucket the discarded decision took a (shed) decision from: nothing consumed. */
   touched?: Lane2;
+  /** L2_DECIDED: an otherwise available credited permit was left for a later arrival. */
+  held?: true;
   /** 16-character tag of the keyed credit digest: on a credited decision and on L2_ENROLLED. Never the token. */
   creditTag?: string;
   /** The consuming bucket's clock (ms), its level in micro-tokens after the decision, and its per-bucket decision number. */

@@ -59,6 +59,8 @@ export type LaneDecision = {
   spent?: Lane2;
   /** Set (by the stage) when a discarded decision had taken a bucket decision on this lane that was itself a shed: nothing was consumed, but the bucket's decision number advanced. */
   touched?: Lane2;
+  /** A contested credited permit was left in the bucket for a later arrival. No work was queued. */
+  held?: true;
   /** The consuming bucket's own clock (ms, floor), its level in micro-tokens after the decision, and its per-bucket decision number. */
   dt?: number;
   lvl?: number;
@@ -72,6 +74,11 @@ export const proceeds = (decision: LaneDecision): boolean => decision.outcome ==
 /** The closed validity matrix of (class, lane, outcome). Anything outside it is an invalid decision. */
 export function isValidDecision(decision: LaneDecision): boolean {
   const { lane, outcome } = decision;
+  if (decision.held !== undefined) {
+    const shed = lane === "credited" && outcome === "shed" && decision.touched === undefined;
+    const discarded = lane === null && outcome === "error" && decision.touched === "credited" && decision.errorKind !== "ledger_full";
+    if (decision.held !== true || decision.class !== "mutation" || decision.spent !== undefined || !(shed || discarded)) return false;
+  }
   if (decision.class === "open") return lane === "open" && (outcome === "admitted" || outcome === "degraded");
   if (lane === "credited" || lane === "unverified") return outcome === "admitted" || (outcome === "shed" && decision.shedReason === "lane_budget");
   if (lane === null) return (outcome === "shed" && decision.shedReason === "evaluator_saturation") || (outcome === "error" && decision.errorKind !== undefined);
@@ -106,6 +113,10 @@ export class TokenBucket {
   private takes = 0;
   private admittedCount = 0;
   private shedCount = 0;
+  private contested = false;
+  private fastGaps = 0;
+  private remainingHolds: number | null = null;
+  private lastAttempt = Number.NEGATIVE_INFINITY;
 
   constructor(readonly capacity: number, readonly refillPerSecond: number, private readonly mono: () => number) {
     if (!Number.isSafeInteger(capacity) || capacity < 1) throw new Error("bucket capacity must be a positive integer");
@@ -122,13 +133,34 @@ export class TokenBucket {
     return this.lastMs;
   }
 
-  /** Takes one token if there is one. The ONLY way a level goes down; nothing ever adds a token back except the passage of time. */
-  take(): { ok: boolean; dt: number; lvl: number; lseq: number } {
+  /**
+   * Only the credited lane supplies a tie-break. After actual exhaustion, always taking the first arrival
+   * after each refill systematically favours one phase of periodic arrivals. With one available permit,
+   * choose once between two arrivals. Four arrivals less than half a refill apart can systematically
+   * exclude the third and fourth. In this case use two bits for four choices instead. An existing draw
+   * can never be extended. Quiet or a second available permit always ends the contest.
+   * lastAttempt is separate from lastMs so inspecting a snapshot cannot change the choice.
+   */
+  take(tieBreak?: number): { ok: boolean; dt: number; lvl: number; lseq: number; held?: true } {
     const dt = this.refill();
+    const gap = (dt - this.lastAttempt) * this.refillPerMs;
+    this.lastAttempt = dt;
+    this.fastGaps = gap * 2 < UNIT ? Math.min(3, this.fastGaps + 1) : 0;
+    if (this.level >= 2 * UNIT || gap >= UNIT) this.contested = false;
+    const available = this.level >= UNIT;
+    if (!available) this.contested = true;
+    let skip = 0;
+    if (tieBreak !== undefined && this.capacity > 1 && available && this.contested) {
+      const bit = this.takes % 32;
+      const rotated = (tieBreak >>> bit) | (tieBreak << (32 - bit));
+      skip = this.remainingHolds ?? (rotated & (this.fastGaps === 3 ? 3 : 1));
+    }
+    const held = skip > 0;
+    this.remainingHolds = held ? skip - 1 : null;
     this.takes++;
-    const ok = this.level >= UNIT;
+    const ok = available && !held;
     if (ok) { this.level -= UNIT; this.admittedCount++; } else this.shedCount++;
-    return { ok, dt, lvl: this.level, lseq: this.takes };
+    return { ok, dt, lvl: this.level, lseq: this.takes, ...(held && { held: true as const }) };
   }
 
   levelUnits(): number { this.refill(); return this.level; }
@@ -322,9 +354,7 @@ export class JourneyLanes {
         else digest = null;
       }
     }
-    const credited = digest !== null && (used === undefined || used < this.config.maxUses);
-
-    if (!credited) {
+    if (digest === null || (used !== undefined && used >= this.config.maxUses)) {
       const taken = this.unverified.take();
       if (!taken.ok) return { class: cls, lane: "unverified", outcome: "shed", shedReason: "lane_budget", dt: taken.dt, lvl: taken.lvl, lseq: taken.lseq };
       return { class: cls, lane: "unverified", outcome: "admitted", dt: taken.dt, lvl: taken.lvl, lseq: taken.lseq };
@@ -332,10 +362,11 @@ export class JourneyLanes {
 
     // --- credited: a NEW record needs a free ledger slot BEFORE anything is consumed; full is fail-closed
     if (used === undefined && !this.ledger.canAllocate(epoch)) return { class: cls, lane: null, outcome: "error", errorKind: "ledger_full" };
-    const taken = this.credited.take();
-    if (!taken.ok) return { class: cls, lane: "credited", outcome: "shed", shedReason: "lane_budget", dt: taken.dt, lvl: taken.lvl, lseq: taken.lseq };
+    // Bits independent of the filter's two index words. Only the outcome is recorded.
+    const taken = this.credited.take(digest.readUInt32LE(8));
+    if (!taken.ok) return { class: cls, lane: "credited", outcome: "shed", shedReason: "lane_budget", dt: taken.dt, lvl: taken.lvl, lseq: taken.lseq, ...(taken.held && { held: true }) };
     this.ledger.commit(key, epoch);
-    return { class: cls, lane: "credited", outcome: "admitted", creditTag: creditTagOf(digest as Buffer), dt: taken.dt, lvl: taken.lvl, lseq: taken.lseq };
+    return { class: cls, lane: "credited", outcome: "admitted", creditTag: creditTagOf(digest), dt: taken.dt, lvl: taken.lvl, lseq: taken.lseq };
   }
 
   /**
