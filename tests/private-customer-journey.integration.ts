@@ -8,6 +8,7 @@ import { createServer } from "node:net";
 import { createInterface } from "node:readline";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { chromium, request as playwrightRequest, type Page } from "@playwright/test";
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
@@ -456,6 +457,8 @@ async function run(state: PgLabState, output: string) {
         await submit.click();
         await page.getByText("Lütfen işaretli alanları kontrol edin.").waitFor();
         await fillInquiry(page);
+        // A normal review pause outlives both generations of the compressed two-second profile.
+        await delay(5_302);
         const successful = page.waitForResponse(response => response.url().endsWith(MUTATION_TARGET));
         await submit.click();
         const saved = await successful;
@@ -545,6 +548,11 @@ async function run(state: PgLabState, output: string) {
       status: "reconciled", baseline: 0, created: 1, evidenced: 1, unattributed: [], unpersisted: [], repeated: [], unidentified: 0, removed: 0,
     });
     const records = [...profile.collector.allRecords()];
+    const documents = new Set(observations.filter(row => row.label === "document").map(row => row.receipt));
+    const enrollments = records.filter(row => documents.has(profile.runId + "." + row.rid))
+      .flatMap(row => row.plane.filter(event => event.kind === "L2_ENROLLED"));
+    assert.equal(enrollments.length, 1, "Only the customer's own form document supplies this credit");
+    assert(enrollments[0].creditTag);
     const matched = new Set<string>();
     let inquiryId: string | undefined;
     for (const observation of observations) {
@@ -564,8 +572,16 @@ async function run(state: PgLabState, output: string) {
       if (visitor === "independent") assert.equal(observation.status, 200);
       assert(audit.some(event => event.id === gate.id && event.kind === "visitor_authorized" && event.visitor === visitor));
       assert(audit.some(event => event.id === gate.id && event.kind === "delivery_finished"));
+      if (["customer-submit", "retry", "invalid-field"].includes(observation.label)) {
+        assert(row.plane.some(event => event.kind === "L2_DECIDED" && event.lane === "credited" && event.outcome === "admitted"
+          && event.creditTag === enrollments[0].creditTag && event.seq > enrollments[0].seq),
+          "The reviewed form and its first two retries consume the customer's three uses");
+      }
+      if (observation.label === "changed-retry") {
+        assert(row.plane.some(event => event.kind === "L2_DECIDED" && event.lane === "unverified" && event.outcome === "admitted"),
+          "Processing the fourth attempt must not grant a fourth credited use");
+      }
       if (observation.label === "customer-submit") {
-        assert(row.plane.some(event => event.kind === "L2_DECIDED" && event.lane === "credited" && event.outcome === "admitted"));
         inquiryId = row.app.find(event => event.kind === "APP_MUTATED")?.inquiryId;
         assert.equal(row.app.at(-1)?.status, 200);
       }

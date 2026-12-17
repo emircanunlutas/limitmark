@@ -13,6 +13,7 @@ import path from "node:path";
 import type { FenceRequest } from "../../../defense/core/finality";
 import { RETAIN_BA_MS, RETAIN_PB_MS } from "../../../defense/core/hop-admission";
 import { REPLAY_PURGE_MS } from "../../../defense/core/replay-guard";
+import { PRIVATE_INQUIRY_L2 } from "../../../defense/plane/inquiry-credit";
 import type { StagingInquiryConfig } from "../protected-inquiry";
 import type { CollectorSink } from "../collector";
 import { BA0_COLLAPSE_LOCAL_V1 } from "../collapse-thresholds";
@@ -54,7 +55,8 @@ export async function startDefenseChain(
 ): Promise<DefenseChain> {
   if (inquiry && (mode !== "finite" || appSlot)) throw new Error("Protected inquiry requires an isolated finite run");
   const trust = new HopTrustRoot();
-  const { hop, l2 } = BA0_COLLAPSE_LOCAL_V1;
+  const { hop } = BA0_COLLAPSE_LOCAL_V1;
+  const l2 = inquiry ? PRIVATE_INQUIRY_L2 : BA0_COLLAPSE_LOCAL_V1.l2;
   const limits = { replayCapacity: PRIVATE_REPLAY_CAPACITY, bodyDeadlineMs: hop.bodyDeadlineMs };
 
   let app: NextAppProcess | undefined;

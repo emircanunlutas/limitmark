@@ -8,6 +8,7 @@ import type { VerdictOverridePort } from "../defense/core/override-port";
 import type { Layer, LayerVerdict } from "../defense/core/types";
 import { createSyntheticOrigin } from "../defense/origin/synthetic-origin";
 import { createFront } from "../defense/plane/front";
+import { PRIVATE_INQUIRY_L2 } from "../defense/plane/inquiry-credit";
 import { L2Stage } from "../defense/plane/l2-stage";
 
 let counter = 0;
@@ -125,6 +126,45 @@ test("G2: for every legitimate render→POST, L2_ENROLLED precedes the POST's L2
       assert.ok(enrolled && enrolled.seq < decided.seq && decided.lane === "credited");
     }));
   } finally { stress = false; await r.close(); }
+});
+
+test("four delivered inquiries keep their credit through review and use only the unverified budget after expiry", async () => {
+  const { stage, ...policy } = PRIVATE_INQUIRY_L2;
+  for (const expired of [false, true]) {
+    let now = 0;
+    const r = await rig({ config: { ...policy, mono: () => now }, stageComposer: stage });
+    try {
+      // Deliver just before rotation. Only the injected L2 clock advances.
+      now = policy.epochMs - 1;
+      const forms = [];
+      for (let i = 0; i < 4; i++) {
+        const id = nonce();
+        const rendered = await send(r.port, "GET", "/test-talep-et", { "x-ba0-nonce": id });
+        cleanly(r, id, rendered);
+        const enrollment = r.eventsFor(id).find(event => event.kind === "L2_ENROLLED");
+        assert.ok(enrollment?.creditTag);
+        forms.push({ token: TOKEN.exec(rendered.body)![1], tag: enrollment.creditTag });
+      }
+      assert.equal(new Set(forms.map(item => item.tag)).size, 4);
+      now = expired ? 2 * policy.epochMs : now + 5_302;
+      for (const [i, item] of forms.entries()) {
+        const id = nonce();
+        const reply = await send(r.port, "POST", "/api/public-inquiries", postHeaders(r.port, id), form(item.token, r.port));
+        const decision = r.eventsFor(id).find(event => event.kind === "L2_DECIDED")!;
+        const shed = expired && i === 3;
+        assert.equal(reply.status, shed ? 503 : 200);
+        assert.equal(decision.lane, expired ? "unverified" : "credited");
+        assert.equal(decision.creditTag, expired ? undefined : item.tag);
+        assert.equal(decision.outcome, shed ? "shed" : "admitted");
+        assert.equal(decision.shedReason, shed ? "lane_budget" : undefined);
+        assert.equal(r.originEvents.some(event => event.nonce === id), !shed);
+        cleanly(r, id, reply);
+        now += 250;
+      }
+      const { credited, unverified } = r.lanes.snapshot();
+      assert.deepEqual([credited.takes, unverified.takes], expired ? [0, 4] : [4, 0]);
+    } finally { await r.close(); }
+  }
 });
 
 test("a fabricated-token flood is bounded by the unverified bucket; the shed is a 503 `l2_shed`, never reaches the origin, and validates", async () => {
