@@ -34,7 +34,7 @@ export type ReplayStats = {
   stateViolations: number;
 };
 
-type Entry = { state: ReplayEntryState; retainUntil: number };
+type Entry = { readonly key: string; state: ReplayEntryState; readonly retainUntil: number };
 
 export class ReplayTicket {
   private settled = false;
@@ -51,6 +51,9 @@ export class ReplayTicket {
 
 export class ReplayGuard {
   private readonly entries = new Map<string, Entry>();
+  // A min-heap of references to settled entries only. One reference per key,
+  // bounded by capacity. Reservation order need not match expiry or settlement.
+  private readonly expiry: Entry[] = [];
   private lastPurge = Number.NEGATIVE_INFINITY;
   private counters = { reserved: 0, committed: 0, burned: 0, replayRejected: 0, capacityRejected: 0, purged: 0, open: 0, highWater: 0, stateViolations: 0 };
 
@@ -62,16 +65,21 @@ export class ReplayGuard {
   reserve(requests: readonly ReserveRequest[]): ReserveResult {
     const now = this.mono();
     if (now - this.lastPurge >= 250 || this.entries.size + requests.length > this.capacity) this.purge(now);
-    for (const request of requests) {
-      if (this.entries.has(request.key)) { this.counters.replayRejected++; return { ok: false, reason: "replayed" }; }
+    // The duplicate check, ticket and expiry index must all refer to the same keys.
+    const keys = requests.map((request) => request.key);
+    for (const key of keys) {
+      if (this.entries.has(key)) { this.counters.replayRejected++; return { ok: false, reason: "replayed" }; }
     }
-    if (new Set(requests.map((request) => request.key)).size !== requests.length) { this.counters.replayRejected++; return { ok: false, reason: "replayed" }; }
+    if (new Set(keys).size !== requests.length) { this.counters.replayRejected++; return { ok: false, reason: "replayed" }; }
     if (this.entries.size + requests.length > this.capacity) { this.counters.capacityRejected++; return { ok: false, reason: "full" }; }
-    for (const request of requests) this.entries.set(request.key, { state: "RESERVED", retainUntil: now + request.retainMs });
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      this.entries.set(key, { key, state: "RESERVED", retainUntil: now + requests[i].retainMs });
+    }
     this.counters.reserved += requests.length;
     this.counters.open += requests.length;
     if (this.entries.size > this.counters.highWater) this.counters.highWater = this.entries.size;
-    return { ok: true, ticket: new ReplayTicket(this, requests.map((request) => request.key)) };
+    return { ok: true, ticket: new ReplayTicket(this, keys) };
   }
 
   /** Internal to ReplayTicket. */
@@ -80,6 +88,7 @@ export class ReplayGuard {
       const entry = this.entries.get(key);
       if (!entry || entry.state !== "RESERVED") { this.counters.stateViolations++; continue; }
       entry.state = next;
+      this.trackExpiry(entry);
       this.counters.open--;
       if (next === "COMMITTED") this.counters.committed++; else this.counters.burned++;
     }
@@ -99,16 +108,37 @@ export class ReplayGuard {
 
   stats(): ReplayStats { return { ...this.counters, size: this.entries.size }; }
 
-  /**
-   * Removes only entries whose retention elapsed, and never a RESERVED one. Retention differs per namespace, so insertion order is not
-   * expiry order and the whole set is scanned; it is bounded by `capacity` and scanned at most every 250 ms unless the set is full.
-   */
+  private trackExpiry(entry: Entry): void {
+    const heap = this.expiry;
+    let at = heap.length;
+    while (at > 0) {
+      const parent = (at - 1) >>> 1;
+      if (heap[parent].retainUntil <= entry.retainUntil) break;
+      heap[at] = heap[parent];
+      at = parent;
+    }
+    heap[at] = entry;
+  }
+
+  /** Keep the existing periodic and capacity triggers. A full guard with no
+   * expired keys checks just the root, even on repeated refusals. */
   private purge(now: number): void {
     this.lastPurge = now;
-    for (const [key, entry] of this.entries) {
-      if (entry.retainUntil > now || entry.state === "RESERVED") continue;
-      this.entries.delete(key);
+    const heap = this.expiry;
+    while (heap.length && heap[0].retainUntil <= now) {
+      this.entries.delete(heap[0].key);
       this.counters.purged++;
+      const tail = heap.pop()!;
+      if (!heap.length) break;
+      let at = 0;
+      while (2 * at + 1 < heap.length) {
+        let child = 2 * at + 1;
+        if (child + 1 < heap.length && heap[child + 1].retainUntil < heap[child].retainUntil) child++;
+        if (tail.retainUntil <= heap[child].retainUntil) break;
+        heap[at] = heap[child];
+        at = child;
+      }
+      heap[at] = tail;
     }
   }
 }

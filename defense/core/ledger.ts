@@ -565,6 +565,8 @@ export class BoundedEventChannel<E extends StreamEvent = PlaneEvent> {
     if (this.queue.length >= this.queueCap) { this.droppedCount++; return seq; }
     this.queue.push({ ...event, seq, t: event.t ?? performance.now() } as unknown as E);
     if (this.queue.length > this.highWater) this.highWater = this.queue.length;
+    // Only a cumulative acknowledgement can create room. It flushes synchronously.
+    if (this.sentCount - this.receivedCount >= this.windowCap) return seq;
     if (this.queue.length >= this.maxFrameEvents) this.flush(); else this.schedule();
     return seq;
   }
@@ -584,7 +586,7 @@ export class BoundedEventChannel<E extends StreamEvent = PlaneEvent> {
       this.sentCount += events.length;
       this.transport.send({ type: "events", events, dropped: this.droppedCount });
     }
-    if (this.queue.length > 0) this.schedule();
+    // A nonempty queue now implies a full window. Wait for acknowledge().
   }
 
   private schedule(): void {
