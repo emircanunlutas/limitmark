@@ -22,8 +22,11 @@ export class SemanticGate implements Layer {
   }
 
   private refine(request: LayerRequest, verdict: LayerVerdict): LayerVerdict {
-    if (verdict.kind !== "pass") return verdict;
+    // Do not return the mutable inner verdict for a second decision at the composer.
+    const kind = verdict.kind;
+    if (kind === "reject") return { kind, reason: verdict.reason };
+    if (kind !== "pass") throw new Error("invalid shape verdict");
     const built = buildApprovedRequest(request);
-    return built.ok ? verdict : { kind: "reject", reason: built.reason };
+    return built.ok ? { kind } : { kind: "reject", reason: built.reason };
   }
 }

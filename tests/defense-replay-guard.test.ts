@@ -133,3 +133,82 @@ test("the verifier-start fence is the verifier's own start, and a wall-clock ste
   wall -= 600;
   assert.equal(fence.stepDetected(), true, "a backward step is detected too");
 });
+
+test("a late settlement becomes eligible immediately under pressure, without refreshing retention", () => {
+  for (const settle of ["commit", "burn"] as const) {
+    const { guard, advance } = rig(3);
+    const held = guard.reserve([want(1, 2), want(2, 10)]);
+    const live = guard.reserve([want(3, 20)]);
+    assert.ok(held.ok && live.ok);
+    live.ticket.commit();
+    advance(5);
+    assert.deepEqual(guard.reserve([want(4)]), { ok: false, reason: "full" });
+    held.ticket[settle]();
+    assert.deepEqual(guard.reserve([want(2)]), { ok: false, reason: "replayed" });
+    assert.equal(guard.stateOf(key(1)), "UNSEEN");
+    assert.deepEqual(guard.reserve([want(4), want(5)]), { ok: false, reason: "full" });
+    assert.equal(guard.stateOf(key(4)), "UNSEEN");
+    advance(5);
+    const next = guard.reserve([want(4), want(5)]);
+    assert.ok(next.ok);
+    next.ticket.burn();
+    assert.equal(guard.stateOf(key(3)), "COMMITTED");
+    assert.equal(guard.stats().purged, 2);
+    assert.equal(guard.stats().open, 0);
+  }
+});
+
+test("mixed retention and settlement order match a full-scan reference across repeated saturation", () => {
+  const { guard, advance, now } = rig(37);
+  const retained = new Map<number, number>();
+  let last = -Infinity, purged = 0;
+  const held: (() => void)[] = [];
+  for (let i = 0; i < 3000; i++) {
+    advance(i % 41 === 0 ? 270 : i % 3);
+    if (held.length && i % 3 === 0) held.shift()!();
+    const ids = i % 2 ? [i % 53] : [i % 53, 53 + i % 19];
+    if (now() - last >= 250 || retained.size + ids.length > 37) {
+      for (const [id, until] of retained) if (until <= now()) { retained.delete(id); purged++; }
+      last = now();
+    }
+    const expected = ids.some(id => retained.has(id)) ? "replayed" : retained.size + ids.length > 37 ? "full" : "ok";
+    const requests = ids.map(id => want(id, [17, 500, 80, 80, 250][id % 5]));
+    const result = guard.reserve(requests);
+    assert.equal(result.ok ? "ok" : result.reason, expected);
+    if (result.ok) {
+      const reservedAt = now();
+      for (const id of ids) retained.set(id, Infinity);
+      const settle = () => {
+        if (i % 3) result.ticket.commit(); else result.ticket.burn();
+        ids.forEach((id, index) => retained.set(id, reservedAt + requests[index].retainMs));
+      };
+      if (i % 5 === 0) held.push(settle); else settle();
+    }
+    assert.equal(guard.stats().size, retained.size);
+    assert.equal(guard.stats().purged, purged);
+  }
+  for (const settle of held) settle();
+  advance(1000);
+  guard.reserve([]);
+  assert.equal(guard.stats().size, 0);
+  assert.equal(guard.stats().open, 0);
+  assert.equal(guard.stats().stateViolations, 0);
+  assert.ok(guard.stats().capacityRejected > 0);
+});
+
+test("reservation, settlement and expiry use the same inspected key", () => {
+  const { guard, advance } = rig(2);
+  const existing = guard.reserve([want(1)]);
+  assert.ok(existing.ok);
+  existing.ticket.burn();
+  let reads = 0;
+  const fresh = guard.reserve([{ get key() { return ++reads === 1 ? key(2) : key(1); }, retainMs: 10 }]);
+  assert.ok(fresh.ok);
+  fresh.ticket.commit();
+  assert.equal(guard.stateOf(key(2)), "COMMITTED");
+  advance(10);
+  assert.deepEqual(guard.reserve([want(1)]), { ok: false, reason: "replayed" });
+  assert.equal(guard.stateOf(key(1)), "BURNED");
+  assert.equal(guard.stateOf(key(2)), "UNSEEN");
+  assert.equal(reads, 1);
+});

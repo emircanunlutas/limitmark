@@ -170,3 +170,25 @@ test("emit never throws or blocks even when the transport is unusable", () => {
   const bounded = new BoundedEventChannel({ send: () => undefined }, { queueCap: 2, windowCap: 1, flushIntervalMs: 1_000 });
   for (let index = 0; index < 50; index++) assert.doesNotThrow(() => bounded.emit({ nonce: "n", kind: "INGRESS_ACCEPTED" }));
 });
+
+test("a full event window waits for real credit without polling or losing overflow accounting", async (t) => {
+  const timer = t.mock.method(globalThis, "setTimeout");
+  const { channel: bounded, frames } = channel({ queueCap: 6, maxFrameEvents: 2, windowCap: 2 });
+  for (let i = 0; i < 2; i++) bounded.emit({ nonce: "n", kind: "L1_ENTERED" });
+  const before = timer.mock.callCount();
+  for (let i = 0; i < 7; i++) bounded.emit({ nonce: "n", kind: "L1_ENTERED" });
+  bounded.acknowledge(0);
+  bounded.acknowledge(99);
+  assert.equal(timer.mock.callCount(), before);
+  assert.equal(bounded.stats().queued, 6);
+  assert.equal(bounded.stats().dropped, 1);
+  assert.equal(frames.length, 1);
+  bounded.acknowledge(1);
+  assert.equal(frames[1].events.length, 1);
+  assert.equal(frames[1].dropped, 1);
+  assert.equal(timer.mock.callCount(), before);
+  for (const ack of [3, 5, 7, 8]) bounded.acknowledge(ack);
+  assert.equal(await bounded.drain(100), true);
+  assert.deepEqual(frames.flatMap(frame => frame.events.map(event => event.seq)), [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.equal(bounded.stats().lastSeq, 9);
+});

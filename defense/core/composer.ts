@@ -41,13 +41,6 @@ export type ComposerStats = {
 
 const REJECT_SET: ReadonlySet<string> = new Set(ALL_REJECT_REASONS);
 
-function validVerdict(value: unknown): value is LayerVerdict {
-  if (typeof value !== "object" || value === null) return false;
-  const kind = (value as { kind?: unknown }).kind;
-  if (kind === "pass") return true;
-  return kind === "reject" && typeof (value as { reason?: unknown }).reason === "string" && REJECT_SET.has((value as { reason: string }).reason);
-}
-
 export class LayerComposer {
   private readonly options: Required<ComposerOptions>;
   private inFlight = 0;
@@ -75,6 +68,26 @@ export class LayerComposer {
     return { ...this.counters, error: { ...this.counters.error }, inFlight: this.inFlight };
   }
 
+  /** Read each layer-controlled field once. Validate and return the same decision, even for accessors. */
+  private outcome(verdict: LayerVerdict, startedAt: number): LayerOutcome {
+    if (typeof verdict !== "object" || verdict === null) return { kind: "error", errorKind: "invalid_verdict" };
+    const kind = verdict.kind;
+    let decision: LayerVerdict;
+    if (kind === "pass") decision = { kind };
+    else if (kind === "reject") {
+      const reason = verdict.reason;
+      if (!REJECT_SET.has(reason)) return { kind: "error", errorKind: "invalid_verdict" };
+      decision = { kind, reason };
+    } else return { kind: "error", errorKind: "invalid_verdict" };
+
+    // Include synchronous work and reading the fields in the verdict deadline.
+    if (performance.now() - startedAt > this.options.timeoutMs) {
+      this.counters.lateVerdictsDiscarded++;
+      return { kind: "error", errorKind: "timeout" };
+    }
+    return decision;
+  }
+
   async run(request: LayerRequest): Promise<LayerOutcome> {
     this.counters.evaluated++;
     if (this.occupancy >= this.options.maxConcurrent) { this.counters.shed++; return { kind: "shed" }; }
@@ -87,36 +100,37 @@ export class LayerComposer {
     let timer: NodeJS.Timeout | undefined;
     let reclaimTimer: NodeJS.Timeout | undefined;
 
-    const evaluation = new Promise<LayerVerdict>((resolve, reject) => {
-      try { Promise.resolve(this.layer.evaluate(request)).then(resolve, reject); } catch (error) { reject(error); }
-    });
-    evaluation.then(() => undefined, () => undefined).finally(() => {
-      settled = true;
-      if (abandonedCounted) { abandonedCounted = false; this.abandonedLive--; }
-      if (reclaimTimer) clearTimeout(reclaimTimer);
-    });
-
-    const deadline = new Promise<"deadline">((resolve) => {
-      timer = setTimeout(() => resolve("deadline"), this.options.timeoutMs);
-    });
-
     let outcome: LayerOutcome;
     try {
-      const winner = await Promise.race([evaluation.then((verdict) => ({ verdict }), (error: unknown) => ({ error })), deadline]);
-      if (winner === "deadline") {
-        timedOut = true;
-        outcome = { kind: "error", errorKind: "timeout" };
-      } else if ("error" in winner) {
-        outcome = { kind: "error", errorKind: "throw" };
-      } else if (!validVerdict(winner.verdict)) {
-        outcome = { kind: "error", errorKind: "invalid_verdict" };
-      } else if (performance.now() - startedAt > this.options.timeoutMs) {
-        // A synchronous overrun cannot be interrupted, but its verdict arrived after the deadline: it is not used.
-        this.counters.lateVerdictsDiscarded++;
-        outcome = { kind: "error", errorKind: "timeout" };
-      } else {
-        outcome = winner.verdict.kind === "pass" ? { kind: "pass" } : { kind: "reject", reason: winner.verdict.reason };
-      }
+      const result = this.layer.evaluate(request);
+      // Hold the slot during evaluation (including re-entry), but do not defer a
+      // completed synchronous decision to the next turn of the promise queue.
+      if (typeof result === "object" && result !== null && "then" in result) {
+        // Assimilate thenables exactly once. Neither rejection nor a late result
+        // may escape the composer or leave an abandoned slot counted twice.
+        const evaluation = new Promise<LayerVerdict>((resolve) => resolve(result));
+        const settle = () => {
+          settled = true;
+          if (abandonedCounted) { abandonedCounted = false; this.abandonedLive--; }
+          if (reclaimTimer) clearTimeout(reclaimTimer);
+        };
+        const completed = evaluation.then(
+          (verdict) => { settle(); return { verdict }; },
+          () => { settle(); return { error: true }; },
+        );
+        const deadline = new Promise<"deadline">((resolve) => {
+          timer = setTimeout(() => resolve("deadline"), this.options.timeoutMs);
+        });
+        const winner = await Promise.race([completed, deadline]);
+        if (winner === "deadline") {
+          timedOut = true;
+          outcome = { kind: "error", errorKind: "timeout" };
+        } else if ("error" in winner) {
+          outcome = { kind: "error", errorKind: "throw" };
+        } else outcome = this.outcome(winner.verdict, startedAt);
+      } else outcome = this.outcome(result, startedAt);
+    } catch {
+      outcome = { kind: "error", errorKind: "throw" };
     } finally {
       if (timer) clearTimeout(timer);
       this.inFlight--;

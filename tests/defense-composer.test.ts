@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { ShapeGate } from "../defense/layers/a7-shape-gate";
+import { SemanticGate } from "../defense/plane/semantic-gate";
 import { LayerComposer } from "../defense/core/composer";
 import type { Layer, LayerRequest, LayerVerdict } from "../defense/core/types";
 import { FAILURE_POLICIES, RESERVED_OUTCOMES } from "../defense/core/types";
@@ -109,4 +111,60 @@ test("mixed concurrent faults never produce an unexplained disappearance", async
   const stats = composer.stats();
   assert.equal(stats.evaluated, 60);
   assert.equal(stats.pass + stats.reject + stats.shed + stats.error.throw + stats.error.timeout + stats.error.invalid_verdict, 60);
+});
+
+test("completed synchronous shape decisions do not occupy slots or arm timers", async (t) => {
+  const timer = t.mock.method(globalThis, "setTimeout");
+  const composer = new LayerComposer(new SemanticGate(new ShapeGate()), { ...options, timeoutMs: 250, maxConcurrent: 64 });
+  const calls = Array.from({ length: 65 }, () => composer.run(request));
+  assert.equal(composer.occupancy, 0);
+  assert.equal(timer.mock.callCount(), 0);
+  for (const result of await Promise.all(calls)) assert.deepEqual(result, { kind: "pass" });
+  assert.equal(composer.stats().inFlightHighWater, 1);
+});
+
+test("synchronous re-entry still sees the slot, and a pending thenable holds it", async () => {
+  let nested: Promise<unknown> | undefined;
+  const composer = new LayerComposer(layer(() => {
+    nested = composer.run(request);
+    return { kind: "pass" };
+  }), { ...options, maxConcurrent: 1 });
+  assert.deepEqual(await composer.run(request), { kind: "pass" });
+  assert.deepEqual(await nested, { kind: "shed" });
+  let reads = 0;
+  const result = {
+    get then() { reads++; return (resolve: (v: LayerVerdict) => void) => resolve({ kind: "pass" }); },
+  } as unknown as Promise<LayerVerdict>;
+  const pending = new LayerComposer(layer(() => result), { ...options, maxConcurrent: 1 });
+  const first = pending.run(request);
+  assert.equal(pending.occupancy, 1);
+  assert.deepEqual(await pending.run(request), { kind: "shed" });
+  assert.deepEqual(await first, { kind: "pass" });
+  assert.equal(reads, 1);
+  assert.equal(pending.occupancy, 0);
+});
+
+test("the validated decision and reason are consumed once across both layer boundaries", async () => {
+  for (const wrap of ["direct", "semantic", "async"]) {
+    let kinds = 0, reasons = 0;
+    const verdict = {
+      get kind() { return ++kinds === 1 ? "reject" : "pass"; },
+      get reason() { return ++reasons === 1 ? "a7.path_not_allowed" : "not-a-reason"; },
+    } as LayerVerdict;
+    const inner = layer(() => wrap === "async" ? Promise.resolve(verdict) : verdict);
+    const composer = new LayerComposer(wrap === "semantic" ? new SemanticGate(inner) : inner, options);
+    assert.deepEqual(await composer.run(request), { kind: "reject", reason: "a7.path_not_allowed" });
+    assert.deepEqual([kinds, reasons, composer.stats().pass], [1, 1, 0]);
+  }
+});
+
+test("a throwing verdict field produces one closed error and frees its slot", async () => {
+  for (const field of ["kind", "reason", "then"]) {
+    const bad = Object.defineProperty({ kind: "reject" }, field, { get() { throw new Error(field); } });
+    const composer = new LayerComposer(layer(() => bad as LayerVerdict), options);
+    assert.deepEqual(await composer.run(request), { kind: "error", errorKind: "throw" });
+    assert.equal(composer.occupancy, 0);
+    assert.equal(composer.stats().error.throw, 1);
+    assert.equal(composer.stats().pass, 0);
+  }
 });
