@@ -420,6 +420,7 @@ export function createFront(options: FrontOptions): Front {
       ...(decision.errorKind !== undefined ? { l2ErrorKind: decision.errorKind } : {}),
       ...(decision.spent !== undefined ? { spent: decision.spent } : {}),
       ...(decision.touched !== undefined ? { touched: decision.touched } : {}),
+      ...(decision.held && { held: true }),
       ...(decision.creditTag !== undefined ? { creditTag: decision.creditTag } : {}),
       ...(decision.dt !== undefined ? { dt: decision.dt, lvl: decision.lvl, lseq: decision.lseq } : {}),
       ...(decision.basis !== undefined ? { basis: decision.basis, shadow: decision.shadow } : {}),

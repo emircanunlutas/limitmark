@@ -105,7 +105,7 @@ export class L2Stage implements L2Port {
         const lane = made?.lane;
         if (lane === "credited" || lane === "unverified") {
           if (made?.outcome === "admitted") decision = { ...decision, spent: lane, dt: made.dt, lvl: made.lvl, lseq: made.lseq };
-          else if (made?.outcome === "shed") decision = { ...decision, touched: lane, dt: made.dt, lvl: made.lvl, lseq: made.lseq };
+          else if (made?.outcome === "shed") decision = { ...decision, touched: lane, dt: made.dt, lvl: made.lvl, lseq: made.lseq, ...(made.held && { held: true }) };
         }
       }
     } catch {

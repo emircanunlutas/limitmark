@@ -253,6 +253,7 @@ export class Collector implements CollectorSink {
       ...(event.l2ErrorKind !== undefined ? { l2err: event.l2ErrorKind } : {}),
       ...(event.spent !== undefined ? { spent: event.spent } : {}),
       ...(event.touched !== undefined ? { touched: event.touched } : {}),
+      ...(event.held && { held: true }),
       ...(event.creditTag !== undefined ? { ctag: event.creditTag } : {}),
       ...(event.dt !== undefined ? { dt: event.dt, lvl: event.lvl ?? null, lseq: event.lseq ?? null } : {}),
       ...(event.basis !== undefined ? { basis: event.basis, shadow: event.shadow ?? null } : {}),

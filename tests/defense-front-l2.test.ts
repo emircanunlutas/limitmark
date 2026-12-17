@@ -166,6 +166,33 @@ test("P1 at the front: a credited shed answers 503 and the unverified lane is un
   } finally { await r.close(); }
 });
 
+test("a credited hold is an evidenced 503 with no forwarding and the next request can spend the permit", async () => {
+  let now = 0;
+  const r = await rig({ config: { credited: { capacity: 2, refillPerSecond: 8 }, mono: () => now } });
+  try {
+    const token = Buffer.alloc(32, 2).toString("base64url");
+    assert.ok(r.lanes.enroll(token).ok);
+    const submit = async (status: number) => {
+      const id = nonce();
+      const reply = await send(r.port, "POST", "/api/public-inquiries", postHeaders(r.port, id), form(token, r.port));
+      assert.equal(reply.status, status);
+      cleanly(r, id, reply);
+      const events = r.eventsFor(id);
+      assert.equal(events.some(e => e.kind === "EGRESS_ATTEMPTED"), status === 200);
+      return events.find(e => e.kind === "L2_DECIDED")!;
+    };
+    await submit(200);
+    await submit(200);
+    now = 80;
+    assert.equal((await submit(503)).held, undefined);
+    now = 125;
+    const hold = await submit(503);
+    assert.deepEqual([hold.lane, hold.held, hold.lseq, hold.lvl], ["credited", true, 4, 1_000_000]);
+    assert.equal((await submit(200)).lane, "credited");
+    assert.equal(r.lanes.snapshot().unverified.takes, 0);
+  } finally { await r.close(); }
+});
+
 test("failure matrix at the front: mutation fails CLOSED on L2 error, timeout and saturation; an open GET degrades, is explicit, enrolls nothing, and is never `admitted`", async () => {
   const throwing: Layer = { id: "a7.journey-lanes", evaluate: () => { throw new Error("boom"); } };
   const r = await rig({ wrapLayer: () => throwing });

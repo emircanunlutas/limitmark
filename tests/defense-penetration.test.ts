@@ -109,6 +109,8 @@ test("L2 decision rules: the matrix, refused-but-egressed, credit tags, bucket f
   assert.ok(codes([...base(), p("L2_DECIDED", { class: "mutation", lane: "unverified", outcome: "shed", shedReason: "lane_budget", dt: 1, lvl: 0, lseq: 1 }), ...tail]).some((c) => c.startsWith("l2_refused_but_egressed")), "a shed request never goes to egress");
   assert.ok(codes([...base(), p("L2_DECIDED", { class: "mutation", lane: null, outcome: "error", l2ErrorKind: "throw" }), ...tail]).some((c) => c.startsWith("l2_refused_but_egressed")));
   assert.ok(codes([...base(), unverifiedAdmitted({ spent: "unverified" }), ...tail]).some((c) => c.includes("spent or touched")), "spent/touched only on a discarded decision");
+  const discarded = p("L2_DECIDED", { class: "mutation", lane: null, outcome: "error", l2ErrorKind: "timeout", touched: "credited", held: true });
+  assert.ok(codes([...base(), discarded]).some(c => c.includes("bucket decision without clock")), "even the final discarded hold must enter bucket replay");
   assert.ok(codes([...base(), unverifiedAdmitted({ basis: "simulated" }), ...tail]).some((c) => c.includes("basis and shadow")), "a simulated label always carries the shadow");
 
   const open = (extra: Partial<PlaneEvent> = {}) => p("L2_DECIDED", { class: "open", lane: "open", outcome: "admitted", ...extra });
