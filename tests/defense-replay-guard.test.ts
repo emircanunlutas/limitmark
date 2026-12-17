@@ -119,6 +119,86 @@ test("constructing a guard with a non-positive capacity is refused", () => {
   for (const bad of [0, -1, 1.5, Number.NaN]) assert.throws(() => new ReplayGuard(bad, () => 0));
 });
 
+test("a failure reading the second deadline cannot strand the first reservation", () => {
+  const { guard } = rig(2);
+  const bad = { key: key(2), get retainMs(): number { throw new Error("deadline unavailable"); } };
+  assert.throws(() => guard.reserve([want(1), bad]), /deadline unavailable/);
+  assert.equal(guard.stateOf(key(1)), "UNSEEN");
+  assert.equal(guard.stats().size, 0);
+  assert.equal(guard.stats().open, 0);
+});
+
+test("malformed deadlines cannot poison the expiry ordering or partially reserve a pair", () => {
+  const { guard } = rig(2);
+  for (const bad of [-1, Number.NaN, Infinity]) {
+    assert.throws(() => guard.reserve([want(1), want(2, bad)]), /deadline/);
+    assert.equal(guard.stats().size, 0);
+  }
+});
+
+test("a nonfinite clock cannot flush retained ids, even on an empty maintenance call", () => {
+  let now = 0;
+  const guard = new ReplayGuard(1, () => now);
+  const first = guard.reserve([want(1)]);
+  assert.ok(first.ok);
+  first.ticket.burn();
+  now = Infinity;
+  assert.throws(() => guard.reserve([]), /clock/);
+  now = 1;
+  assert.deepEqual(guard.reserve([want(1)]), { ok: false, reason: "replayed" });
+});
+
+test("the index preserves exact id text and namespaces, including distinct noncanonical tail bits", () => {
+  const { guard } = rig(4);
+  const a = "A".repeat(22), b = "A".repeat(21) + "B";
+  assert.deepEqual(Buffer.from(a, "base64url"), Buffer.from(b, "base64url"));
+  const keys = ["ba:" + a, "ln:" + a, "ba:" + b, "ln:" + b];
+  const batch = keys.map(key => ({ key, retainMs: 5000 }));
+  const first = guard.reserve(batch);
+  assert.ok(first.ok);
+  first.ticket.commit();
+  for (const id of batch) assert.deepEqual(guard.reserve([id]), { ok: false, reason: "replayed" });
+});
+
+test("a stale double settlement cannot burn a newer reservation of the same id", () => {
+  const { guard, advance } = rig(1);
+  const old = guard.reserve([want(1)]);
+  assert.ok(old.ok);
+  old.ticket.commit();
+  advance(8_000);
+  const next = guard.reserve([want(1)]);
+  assert.ok(next.ok);
+  next.ticket.commit();
+  old.ticket.burn();
+  assert.equal(guard.stats().stateViolations, 1);
+  assert.equal(guard.stateOf(key(1)), "COMMITTED");
+  assert.equal(guard.stats().committed, 2);
+  assert.deepEqual(guard.reserve([want(1)]), { ok: false, reason: "replayed" });
+});
+
+test("bulk expiry retains an unsettled id and releases both burned and committed ids", () => {
+  const { guard, advance } = rig(3);
+  const open = guard.reserve([want(1, 5)]);
+  const burn = guard.reserve([want(2, 10)]);
+  const commit = guard.reserve([want(3, 30)]);
+  assert.ok(open.ok && burn.ok && commit.ok);
+  commit.ticket.commit();
+  burn.ticket.burn();
+  advance(30);
+  assert.deepEqual(guard.reserve([want(1)]), { ok: false, reason: "replayed" });
+  assert.equal(guard.stats().purged, 2);
+  assert.equal(guard.stateOf(key(1)), "RESERVED");
+  const pair = guard.reserve([want(2), want(3)]);
+  assert.ok(pair.ok);
+  pair.ticket.commit();
+  open.ticket.burn();
+  const fresh = guard.reserve([want(1)]);
+  assert.ok(fresh.ok);
+  fresh.ticket.commit();
+  assert.equal(guard.stats().purged, 3);
+  assert.equal(guard.stats().open, 0);
+});
+
 test("the verifier-start fence is the verifier's own start, and a wall-clock step against the monotonic clock is detected", () => {
   let wall = 1_700_000_000_000;
   let mono = 500;
