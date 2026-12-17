@@ -61,6 +61,27 @@ function comparePhases(otherPeriod: 50 | 100) {
 test("recurring credited arrivals compete across refill phases without raising the budget", () => comparePhases(100));
 test("credited arrivals beyond the second position can still compete during sustained pressure", () => comparePhases(50));
 
+test("when four arrivals fit every refill, no position is systematically favoured", t => {
+  for (const offsets of [[0, 31, 62, 93], [0, 20, 70, 90], [0, 10, 20, 30]]) {
+    const counts = [0, 0, 0, 0];
+    for (let seed = 0; seed < 32; seed++) {
+      const { lanes, at, journey } = fixture(seed);
+      for (let round = 0; round < 80; round++) {
+        for (const [index, offset] of offsets.entries()) {
+          at(round * 125 + offset);
+          const decision = lanes.decide(journey());
+          assert.equal(decision.lane, "credited");
+          if (round >= 8 && decision.outcome === "admitted") counts[index]++;
+        }
+      }
+      assert.equal(lanes.snapshot().credited.admitted, 95);
+    }
+    t.diagnostic(`offsets ${offsets} ms, post-burst admissions by position ${counts}`);
+    assert.equal(counts.reduce((a, b) => a + b), 32 * 72);
+    for (const n of counts) assert.ok(Math.abs(n / (32 * 72) - 0.25) < 0.05, `offsets ${offsets}, counts ${counts}`);
+  }
+});
+
 test("no tie-break on initial burst, after quiet, with two permits, or twice in a two-way contest", () => {
   let now = 0;
   const bucket = new TokenBucket(2, 8, () => now);
@@ -91,6 +112,39 @@ function entry(d: LaneDecision) {
     shedReason: d.shedReason, l2ErrorKind: d.errorKind, touched: d.touched, held: d.held, dt: d.dt, lvl: d.lvl, lseq: d.lseq };
   return { event, bucketLane: bucketLaneOf(event) };
 }
+
+function recordedBucket(capacity = 2, refillPerSecond = 8) {
+  let now = 0;
+  const bucket = new TokenBucket(capacity, refillPerSecond, () => now);
+  const events: ReturnType<typeof entry>[] = [];
+  function attempt(ms: number, bits = 0xffff_ffff) {
+    now = ms;
+    const { ok, ...step } = bucket.take(bits);
+    events.push(entry({ ...step, class: "mutation", lane: "credited", outcome: ok ? "admitted" : "shed", shedReason: ok ? undefined : "lane_budget" }));
+    return { ok, ...step };
+  }
+  return { attempt, events, audit: () => auditBucket(events, "credited", { capacity, refillPerSecond }) };
+}
+
+test("replay requires two full clusters before widening a draw across a longer gap", () => {
+  for (const full of [false, true]) {
+    const { attempt, events, audit } = recordedBucket();
+    assert.ok(attempt(0).ok && attempt(0).ok);
+    assert.equal(attempt(80).ok, false);
+    assert.ok(attempt(125, 0).ok);
+    for (const t of [135, 145, 155]) assert.equal(attempt(t).ok, false);
+    assert.ok(attempt(250).held && attempt(260).ok, "a single cluster does not widen the draw");
+    assert.equal(attempt(270).ok, false);
+    if (full) assert.equal(attempt(280).ok, false);
+    assert.ok(attempt(376).held);
+    assert.equal(attempt(386).ok, !full);
+    if (full) assert.ok(attempt(396).held && attempt(406).ok);
+    assert.equal(audit().mismatches, 0);
+    const end = events.at(-1)!.event;
+    Object.assign(end, { held: true, outcome: "shed", shedReason: "lane_budget", lvl: end.lvl! + UNIT });
+    assert.match(audit().firstMismatch!, /invalid hold/);
+  }
+});
 
 test("four closely spaced arrivals permit at most three holds, even if all subsequent bits ask for more", () => {
   let now = 0;

@@ -116,6 +116,8 @@ export class TokenBucket {
   private contested = false;
   private fastGaps = 0;
   private remainingHolds: number | null = null;
+  private lastDrawTake: number | null = null;
+  private priorFull = false;
   private lastAttempt = Number.NEGATIVE_INFINITY;
 
   constructor(readonly capacity: number, readonly refillPerSecond: number, private readonly mono: () => number) {
@@ -137,8 +139,9 @@ export class TokenBucket {
    * Only the credited lane supplies a tie-break. After actual exhaustion, always taking the first arrival
    * after each refill systematically favours one phase of periodic arrivals. With one available permit,
    * choose once between two arrivals. Four arrivals less than half a refill apart can systematically
-   * exclude the third and fourth. In this case use two bits for four choices instead. An existing draw
-   * can never be extended. Quiet or a second available permit always ends the contest.
+   * exclude the third and fourth. A recurring cluster may have a longer gap between groups, so also
+   * check whether four attempts fit between successive draws twice in a row. In either case use two bits
+   * for four choices. The current draw never extends. Quiet or two permits end the contest.
    * lastAttempt is separate from lastMs so inspecting a snapshot cannot change the choice.
    */
   take(tieBreak?: number): { ok: boolean; dt: number; lvl: number; lseq: number; held?: true } {
@@ -146,14 +149,27 @@ export class TokenBucket {
     const gap = (dt - this.lastAttempt) * this.refillPerMs;
     this.lastAttempt = dt;
     this.fastGaps = gap * 2 < UNIT ? Math.min(3, this.fastGaps + 1) : 0;
-    if (this.level >= 2 * UNIT || gap >= UNIT) this.contested = false;
+    if (this.level >= 2 * UNIT || gap >= UNIT) {
+      this.contested = false;
+      this.lastDrawTake = null;
+      this.priorFull = false;
+    }
     const available = this.level >= UNIT;
     if (!available) this.contested = true;
     let skip = 0;
     if (tieBreak !== undefined && this.capacity > 1 && available && this.contested) {
-      const bit = this.takes % 32;
-      const rotated = (tieBreak >>> bit) | (tieBreak << (32 - bit));
-      skip = this.remainingHolds ?? (rotated & (this.fastGaps === 3 ? 3 : 1));
+      if (this.remainingHolds !== null) skip = this.remainingHolds;
+      else {
+        // A second permit or a quiet gap breaks the sequence. Count the first contender
+        // through the last attempt before the next draw, even if the first won immediately.
+        const full = this.lastDrawTake !== null && this.takes - this.lastDrawTake >= 4;
+        const recurring = full && this.priorFull;
+        this.priorFull = full;
+        this.lastDrawTake = this.takes;
+        const bit = this.takes % 32;
+        const rotated = (tieBreak >>> bit) | (tieBreak << (32 - bit));
+        skip = rotated & (this.fastGaps === 3 || recurring ? 3 : 1);
+      }
     }
     const held = skip > 0;
     this.remainingHolds = held ? skip - 1 : null;

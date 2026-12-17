@@ -57,6 +57,8 @@ export function auditBucket(decisions: readonly { event: PlaneEvent; bucketLane:
   let previousDt = mine.length > 0 ? (mine[0].dt ?? 0) : 0;
   let contested = false;
   let fastGaps = 0;
+  let lastDrawSeq: number | undefined;
+  let priorFull = false;
   let holdsLeft: number | null = null;
   let expectedSeq = 1;
   const flag = (detail: string) => { audit.mismatches++; if (audit.firstMismatch === null) audit.firstMismatch = detail; };
@@ -68,11 +70,23 @@ export function auditBucket(decisions: readonly { event: PlaneEvent; bucketLane:
     const refill = (dt - previousDt) * perMs;
     const before = Math.min(capacityUnits, previousLevel + refill);
     fastGaps = event.lseq !== 1 && refill * 2 < UNIT ? Math.min(3, fastGaps + 1) : 0;
-    if (before >= 2 * UNIT || refill >= UNIT) contested = false;
+    if (before >= 2 * UNIT || refill >= UNIT) {
+      contested = false;
+      lastDrawSeq = undefined;
+      priorFull = false;
+    }
+    // Count from the first contender, including draws that spent immediately.
+    let recurring = false;
+    if (lane === "credited" && contested && before >= UNIT && holdsLeft === null) {
+      const full = lastDrawSeq !== undefined && (event.lseq ?? 0) - lastDrawSeq >= 4;
+      recurring = priorFull && full;
+      priorFull = full;
+      lastDrawSeq = event.lseq;
+    }
     const consumed = event.spent !== undefined || (event.touched === undefined && realDecision(event).outcome === "admitted");
     if (event.held !== undefined) {
       // Only the first hold selects a window. A later burst cannot extend it.
-      holdsLeft ??= fastGaps === 3 ? 3 : 1;
+      holdsLeft ??= fastGaps === 3 || recurring ? 3 : 1;
       const shed = event.touched === "credited" ? event.lane === null && event.outcome === "error" && event.l2ErrorKind !== "ledger_full" :
         event.touched === undefined && event.lane === "credited" && realDecision(event).outcome === "shed" && event.shedReason === "lane_budget";
       if (event.held !== true || lane !== "credited" || event.class !== "mutation" || !shed || consumed ||
