@@ -525,3 +525,19 @@ test("loss of a waiting connection independently latches transport failure and p
   assert.deepEqual(f.documents.counts, { charged: 13, consumed: 13, reserved: 12, delivered: 0 });
   assert.equal(f.seen.length, 12);
 });
+
+test("a same-length altered document that still carries the marker is never released", async t => {
+  // Only the digest distinguishes this body: length, content type, status, receipt and marker all match the plan.
+  const altered = Buffer.from(body);
+  altered[altered.length - 1] = 0x21;
+  assert.equal(altered.length, body.length);
+  assert.notEqual(sha(altered), sha(body));
+  const f = await setup(t, { response(res) { res.end(altered); } });
+  const outcome = await f.visit(0).then(result => result.data, () => undefined);
+  await f.gateway.drainAudit();
+  assert.ok(outcome === undefined || !outcome.equals(altered));
+  assert.equal(f.documents.signal.reason, "response");
+  assert.equal(f.audit.at(-1)?.kind, "delivery_reset");
+  assert.equal(f.documents.counts.delivered, 0);
+  await assert.rejects(f.visit(1));
+});
