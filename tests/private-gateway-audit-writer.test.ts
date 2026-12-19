@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { fork, spawnSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { closeSync, fstatSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, fstatSync, fsyncSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { get } from "node:https";
 import { createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -152,6 +152,151 @@ test("CR1 audit holds FIFO acknowledgements behind fsync and drains before closi
   assert.equal(readFileSync(path, "utf8"), '"first"\n"second"\n');
   assert.equal(writer.status.records, 0);
   assert.equal(writer.status.bytes, 0);
+});
+
+test("group commit snapshots a bounded FIFO prefix and charges it until its own fsync", async t => {
+  const path = auditPath(t);
+  const trace = controlledIo();
+  const writer = openGatewayAudit(path, encodeLine, { io: trace.io, groupCommit: true });
+  const acked: string[] = [];
+  const append = (s: string) => writer.append(s).then(() => { acked.push(s); });
+  const rows = Array.from({ length: 18 }, (_, i) => "row-" + i);
+  const pending = rows.map(append);
+  const first = await trace.write();
+  assert.equal(first.data.toString(), encodeLine(rows[0]));
+  first.complete();
+  (await trace.sync()).complete();
+  await pending[0];
+  const group = await trace.write();
+  assert.equal(group.data.toString(), rows.slice(1, 17).map(encodeLine).join(""));
+  group.complete();
+  const barrier = await trace.sync();
+  rows.push("late");
+  pending.push(append("late"));
+  const closing = writer.close();
+  await setImmediate();
+  assert.deepEqual(acked, rows.slice(0, 1));
+  assert.equal(writer.status.records, 18);
+  assert.equal(writer.status.bytes, Buffer.byteLength(rows.slice(1).map(encodeLine).join("")));
+  barrier.complete();
+  const tail = await trace.write();
+  assert.deepEqual(acked, rows.slice(0, 17));
+  assert.equal(tail.data.toString(), rows.slice(17).map(encodeLine).join(""));
+  tail.complete();
+  (await trace.sync()).complete();
+  await Promise.all([...pending, closing]);
+  assert.deepEqual(acked, rows);
+  assert.deepEqual(trace.calls, ["write", "fsync", "write", "fsync", "write", "fsync", "close"]);
+  assert.equal(readFileSync(path, "utf8"), rows.map(encodeLine).join(""));
+  assert.deepEqual(writer.status, { records: 0, bytes: 0, failure: undefined });
+});
+
+test("without group commit, queued rows keep one write and one fsync each, and only the inquiry launcher opts in", async t => {
+  const path = auditPath(t);
+  const trace = controlledIo();
+  const writer = openGatewayAudit(path, encodeLine, { io: trace.io });
+  const rows = ["a", "b", "c"];
+  const pending = rows.map(s => writer.append(s));
+  for (const row of rows) {
+    const next = await trace.write();
+    assert.equal(next.data.toString(), encodeLine(row));
+    next.complete();
+    (await trace.sync()).complete();
+  }
+  await Promise.all([...pending, writer.close()]);
+  assert.deepEqual(trace.calls, ["write", "fsync", "write", "fsync", "write", "fsync", "close"]);
+  const source = (file: string) => readFileSync(join(__dirname, "../lab/defense/private-browser", file), "utf8");
+  const sinks = (file: string) => source(file).match(/openGatewayAudit\([^;]*?\{[\s\S]*?\}\);/g) ?? [];
+  assert.deepEqual(sinks("staging-gateway.ts").map(call => call.includes("groupCommit")), [false], "the read-only CLI keeps per-row syncs");
+  assert.deepEqual(sinks("run-customer-journey.ts").map(call => /groupCommit: true/.test(call)), [true], "the finite inquiry launcher opts in");
+});
+
+for (const fault of ["write", "short-write", "fsync", "deadline", "bound"] as const) {
+  test("group " + fault + " rejects every unacknowledged row and preserves the prior file on restart", async t => {
+    const path = auditPath(t);
+    const trace = controlledIo();
+    const failures: string[] = [];
+    const writer = openGatewayAudit(path, encodeLine, {
+      io: trace.io, groupCommit: true, deadlineMs: fault === "deadline" ? 500 : undefined,
+      onFailure: reason => failures.push(reason),
+    });
+    const prior = writer.append("prior");
+    const rejected = ["second", "third"].map(s => assert.rejects(writer.append(s), new RegExp(fault)));
+    (await trace.write()).complete();
+    const prefix = await trace.sync();
+    fsyncSync(prefix.fd);
+    prefix.complete();
+    await prior;
+    const group = await trace.write();
+    assert.equal(group.data.toString(), '"second"\n"third"\n');
+    rejected.push(assert.rejects(writer.append("later"), new RegExp(fault)));
+    let tail = group.data.toString();
+    if (fault === "write") {
+      group.complete(Object.assign(new Error("disk full"), { code: "ENOSPC" }));
+      tail = "";
+    } else if (fault === "short-write") {
+      tail = '"second"\n"th';
+      group.complete(null, tail.length);
+    } else {
+      group.complete();
+      const sync = await trace.sync();
+      if (fault === "fsync") sync.complete(Object.assign(new Error("sync error"), { code: "EIO" }));
+      else {
+        if (fault === "bound") rejected.push(assert.rejects(writer.append("x".repeat(32768 - 3)), /bound/));
+        await Promise.all(rejected);
+        const closing = writer.close();
+        assert.deepEqual(trace.closed, []);
+        sync.complete();
+        await closing;
+      }
+    }
+    await Promise.all(rejected);
+    await assert.rejects(writer.append("retry"), new RegExp(fault));
+    await writer.close();
+    assert.deepEqual(failures, [fault]);
+    assert.deepEqual(writer.status, { records: 0, bytes: 0, failure: fault });
+    assert.deepEqual(trace.calls, ["write", "fsync", "write", ...(["write", "short-write"].includes(fault) ? [] : ["fsync"]), "close"]);
+    // Even a complete line in a failed group is not an acknowledgement.
+    assert.throws(() => openGatewayAudit(path, encodeLine, { groupCommit: true }), { code: "EEXIST" });
+    assert.equal(readFileSync(path, "utf8"), encodeLine("prior") + tail);
+    const next = auditPath(t);
+    const recovered = openGatewayAudit(next, encodeLine, { groupCommit: true });
+    await Promise.all(["a", "b", "c"].map(s => recovered.append(s)));
+    await recovered.close();
+    assert.equal(readFileSync(next, "utf8"), '"a"\n"b"\n"c"\n');
+  });
+}
+
+for (const phase of ["write", "fsync"] as const) {
+  test("a synchronous " + phase + " exception latches the writer and releases the descriptor", async t => {
+    const trace = controlledIo();
+    const writer = openGatewayAudit(auditPath(t), encodeLine, {
+      groupCommit: true,
+      io: { ...trace.io, [phase]() { throw new Error("injected " + phase); } },
+    });
+    const failed = assert.rejects(writer.append("failed"), new RegExp(phase));
+    if (phase === "fsync") (await trace.write()).complete();
+    await failed;
+    await assert.rejects(writer.append("later"), new RegExp(phase));
+    await writer.close();
+    assert.equal(trace.closed.length, 1);
+  });
+}
+
+test("a failed enqueue from an acknowledgement continuation stops the rest of a synced group", async t => {
+  const trace = controlledIo();
+  const writer = openGatewayAudit(auditPath(t), encodeLine, { io: trace.io, groupCommit: true });
+  const first = writer.append("first");
+  const second = writer.append("second").then(() => assert.rejects(writer.append("x".repeat(32768)), /bound/));
+  const third = assert.rejects(writer.append("third"), /bound/);
+  (await trace.write()).complete();
+  (await trace.sync()).complete();
+  await first;
+  (await trace.write()).complete();
+  (await trace.sync()).complete();
+  await Promise.all([second, third]);
+  await writer.close();
+  assert.deepEqual(trace.calls, ["write", "fsync", "write", "fsync", "close"]);
 });
 
 for (const [failure, errorCode] of [["write", "ENOSPC"], ["write", "EFBIG"], ["short-write"], ["fsync", "EIO"]] as const) {

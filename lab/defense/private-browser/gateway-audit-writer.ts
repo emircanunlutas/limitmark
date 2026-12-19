@@ -9,6 +9,7 @@ const auditWriterState = channel("limitmark.gateway.audit.writer");
 const ACK_DEADLINE_MS = 10_000;
 const MAX_RECORDS = 88;
 const MAX_BYTES = 32 * 1024;
+const MAX_GROUP = 16;
 
 type Failure = "write" | "short-write" | "fsync" | "deadline" | "closed" | "encode" | "bound" | "close";
 type Callbacks = {
@@ -42,10 +43,12 @@ export function encodeInquiryAudit({ id, receipt, ...event }: AuditEvent, at: st
 
 export function openGatewayAudit<Event>(path: string, encode: (event: Event, at: string) => string, options: {
   io?: Callbacks;
+  groupCommit?: boolean;
   deadlineMs?: number;
   onFailure?: (reason: Failure) => void;
 } = {}) {
   const { io = file, deadlineMs = ACK_DEADLINE_MS, onFailure } = options;
+  const groupLimit = options.groupCommit ? MAX_GROUP : 1;
   const fd = openSync(path, "wx", 0o600);
   const queue: Pending[] = [];
   let bytes = 0;
@@ -98,29 +101,52 @@ export function openGatewayAudit<Event>(path: string, encode: (event: Event, at:
     busy = true;
     timer = setTimeout(() => fail("deadline"), Math.ceil(remaining));
 
-    function done(reason?: Failure) {
-      clearTimeout(timer);
-      busy = false;
-      if (!failure) {
-        if (reason || performance.now() >= head.deadline) fail(reason ?? "deadline");
-        else {
-          queue.shift();
-          bytes -= head.data.length;
-          report(performance.now() - head.enqueuedAt);
-          head.resolve();
-        }
+    // Snapshot only the prefix already waiting. Keep it charged to both bounds
+    // through fsync. Later arrivals can never share this acknowledgement.
+    let outstanding = Math.min(groupLimit, queue.length);
+    const data = outstanding === 1 ? head.data : Buffer.concat(queue.slice(0, outstanding).map(row => row.data));
+
+    function acknowledge(reason?: Failure) {
+      const pending = queue[0];
+      const now = performance.now();
+      if (failure || reason || now >= pending.deadline) {
+        busy = false;
+        if (!failure) fail(reason ?? "deadline");
+        return queueMicrotask(pump);
       }
-      // Let the acknowledged HTTP state transition run before beginning another record.
-      queueMicrotask(pump);
+      queue.shift();
+      bytes -= pending.data.length;
+      outstanding--;
+      busy = outstanding > 0;
+      pending.resolve();
+      report(now - pending.enqueuedAt);
+      // Let each HTTP continuation run first. It may enqueue more evidence
+      // or latch a failure before the next acknowledgement in this group.
+      queueMicrotask(outstanding ? acknowledge : pump);
     }
 
-    io.write(fd, head.data, (error, written) => {
+    function done(reason?: Failure) {
+      clearTimeout(timer);
+      acknowledge(reason);
+    }
+
+    function afterWrite(error: Error | null, written: number) {
       if (failure) return done();
       if (error) return done("write");
-      if (written !== head.data.length) return done("short-write");
+      if (written !== data.length) return done("short-write");
       if (performance.now() >= head.deadline) return done("deadline");
-      io.fsync(fd, syncError => done(syncError ? "fsync" : undefined));
-    });
+      try {
+        io.fsync(fd, syncError => done(syncError ? "fsync" : undefined));
+      } catch {
+        done("fsync");
+      }
+    }
+
+    try {
+      io.write(fd, data, afterWrite);
+    } catch {
+      done("write");
+    }
   }
 
   return {

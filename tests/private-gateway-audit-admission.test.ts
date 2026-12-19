@@ -4,7 +4,8 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { closeSync, fsync, mkdtempSync, rmSync, write } from "node:fs";
+import { fork } from "node:child_process";
+import { closeSync, existsSync, fsync, mkdtempSync, readFileSync, rmSync, write, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
@@ -29,13 +30,14 @@ async function until(check: () => boolean, what: string, ms = 5000) {
 }
 
 /** The production writer on a real file, with an fsync gate and an fsync fault injector. */
-function gatedWriter(t: TestContext) {
+function gatedWriter(t: TestContext, groupCommit = false) {
   const directory = mkdtempSync(join(tmpdir(), "cr1-r2-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   let paused = false;
   let failNext = false;
   let held: (() => void) | undefined;
   const writer = openGatewayAudit(join(directory, "gateway.jsonl"), encodeReadAudit, {
+    groupCommit,
     io: {
       write: (fd, bytes, done) => write(fd, bytes, 0, bytes.length, null, done),
       fsync(fd, done) {
@@ -59,6 +61,7 @@ function gatedWriter(t: TestContext) {
       return pending;
     },
     pause() { paused = true; },
+    isHeld() { return held !== undefined; },
     resume() {
       paused = false;
       const run = held;
@@ -157,6 +160,45 @@ async function saturate(staging: Awaited<ReturnType<typeof startStaging>>, ingre
   const clients = paths.map(path => staging.exchange(staging.get(path)));
   await until(() => paths.every(path => ingress.held.has(path)), "every admission slot held");
   return { paths, clients };
+}
+
+for (const fail of [false, true]) {
+  test("grouped authorizations wait for their own fsync before " + (fail ? "503" : "dispatch"), { timeout: 20_000 }, async t => {
+    const fifo = gatedWriter(t, true);
+    const staging = await startStaging({ handler: holding().handler, onAudit: fifo.append });
+    try {
+      fifo.pause();
+      // An unrelated denial holds the writer while both authorizations arrive.
+      const denial = staging.exchange("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      await until(fifo.isHeld, "the denial fsync");
+      const clients = ["/one", "/two"].map(path => staging.exchange(staging.get(path)));
+      await until(() => staging.count("visitor_authorized") === 2, "both authorizations");
+      fifo.resume();
+      fifo.pause();
+      await until(fifo.isHeld, "the shared authorization fsync");
+      assert.deepEqual(staging.statuses(await denial.response), [401]);
+      assert.equal(fifo.acked.length, 1);
+      assert.equal(staging.forwarded.length, 0);
+      assert(clients.every(c => !c.received()));
+      if (fail) fifo.failNext();
+      fifo.resume();
+      for (const client of clients) assert.deepEqual(staging.statuses(await client.response), [fail ? 503 : 200]);
+      await until(() => staging.samples.at(-1)?.tokens === 0, "all tokens returned");
+      assert.deepEqual(staging.forwarded.sort(), fail ? [] : ["/one", "/two"]);
+      assert.equal(fifo.writer.status.failure, fail ? "fsync" : undefined);
+      if (fail) assert.equal(fifo.acked.length, 1);
+      else {
+        assert.deepEqual(fifo.acked, staging.audit);
+        for (const { id } of staging.audit.filter(row => row.kind === "visitor_authorized")) {
+          assert.deepEqual(staging.kinds(id), ["visitor_authorized", "ingress_response", "delivery_finished"]);
+        }
+      }
+    } finally {
+      fifo.resume();
+      await staging.close();
+      await fifo.writer.close();
+    }
+  });
 }
 
 // Kills G23: a gateway_queued record still awaiting its acknowledgement must count toward MAX_WAITING (C-3).
@@ -586,4 +628,191 @@ test("CR1 acceptance K6: baseline synchronous-stall test: a read started after i
   } finally {
     await staging.close();
   }
+});
+
+// ---------------------------------------------------------------------------
+// Group commit acceptance: mixed deadlines, termination midway through a group, independent reconciliation.
+// ---------------------------------------------------------------------------
+
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+/** Real file, group commit, a manual fsync gate, an fsync fault on demand and an injectable deadline. */
+function writerUnderTest(t: TestContext, deadlineMs?: number, failSyncNo?: number) {
+  const directory = mkdtempSync(join(tmpdir(), "acc-gc-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, "gateway.jsonl");
+  let paused = false;
+  let held: (() => void) | undefined;
+  let syncs = 0;
+  const writer = openGatewayAudit(path, encodeReadAudit, {
+    groupCommit: true, deadlineMs,
+    io: {
+      write: (fd, bytes, done) => write(fd, bytes, 0, bytes.length, null, done),
+      fsync(fd, done) {
+        const n = ++syncs;
+        const run = () => n === failSyncNo ? done(Object.assign(new Error("injected"), { code: "EIO" })) : fsync(fd, done);
+        if (paused) held = run; else run();
+      },
+      close: closeSync,
+    },
+  });
+  const acked: Audit[] = [];
+  const rejected: Audit[] = [];
+  return {
+    writer, acked, rejected, path,
+    append(event: Audit) {
+      const pending = writer.append(event);
+      pending.then(() => { acked.push(event); }, () => { rejected.push(event); });
+      return pending;
+    },
+    pause() { paused = true; },
+    isHeld: () => held !== undefined,
+    resume() { paused = false; const run = held; held = undefined; run?.(); },
+    lines: () => readFileSync(path, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line) as Audit & { at: string }),
+  };
+}
+
+test("group commit: mixed deadlines: a group whose head expires during fsync authorizes nobody, even after a late successful sync", { timeout: 20_000 }, async t => {
+  const w = writerUnderTest(t, 600);
+  const staging = await startStaging({ handler: holding().handler, visitors: ["a", "b"], onAudit: w.append });
+  try {
+    w.pause();
+    const denial = staging.exchange("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    await until(w.isHeld, "denial fsync held");
+    const first = staging.exchange(staging.get("/one", "a"));
+    await until(() => staging.count("visitor_authorized") === 1, "first authorization queued");
+    await sleep(300); // the second row gets a deadline ~300 ms later than the first
+    const second = staging.exchange(staging.get("/two", "b"));
+    await until(() => staging.count("visitor_authorized") === 2, "second authorization queued");
+    w.resume();
+    w.pause();
+    await until(w.isHeld, "shared group fsync held");
+    assert.equal(w.acked.length, 1, "only the denial");
+    // Wait past the head's deadline but well inside the second row's.
+    await until(() => w.writer.status.failure === "deadline", "head deadline latch", 2_000);
+    w.resume(); // the physical sync now completes successfully, late
+    for (const client of [first, second]) assert.deepEqual(staging.statuses(await client.response), [503]);
+    assert.deepEqual(staging.statuses(await denial.response), [401]);
+    assert.deepEqual(staging.forwarded, []);
+    assert.deepEqual(w.acked.map(e => e.kind), ["visitor_denied"]);
+    // Both authorization rows are durable in the file yet unacknowledged: file content is not authorization.
+    assert.deepEqual(w.lines().map(e => e.kind), ["visitor_denied", "visitor_authorized", "visitor_authorized"]);
+    // No recovery or retry path: the gateway stays latched for new requests.
+    const after = staging.exchange(staging.get("/three", "a"));
+    assert.deepEqual(staging.statuses(await after.response), [503]);
+    assert.deepEqual(staging.forwarded, []);
+    assert.equal(staging.gateway.auditHealthy(), false);
+    await assert.rejects(w.writer.append({ id: "retry", kind: "visitor_denied", status: 401 } as Audit), /deadline/);
+  } finally {
+    w.resume();
+    await staging.close();
+    await w.writer.close().catch(() => {});
+  }
+});
+
+test("group commit: mixed deadlines: a continuation stall past a later row's deadline rejects that durable row and latches", async t => {
+  const w = writerUnderTest(t, 120);
+  const ev = (id: string) => ({ id, kind: "visitor_denied", status: 401 }) as Audit;
+  const head = w.append(ev("r0"));
+  const rows = ["r1", "r2", "r3"].map(id => w.append(ev(id)));
+  await head;
+  // r1's continuation runs before r2's acknowledgement and blocks past r2's deadline.
+  const stalled = rows[0].then(() => { const end = performance.now() + 200; while (performance.now() < end); });
+  await stalled;
+  await Promise.allSettled(rows);
+  assert.deepEqual(w.acked.map(e => e.id), ["r0", "r1"]);
+  assert.deepEqual(w.rejected.map(e => e.id), ["r2", "r3"]);
+  assert.equal(w.writer.status.failure, "deadline");
+  await w.writer.close();
+  assert.deepEqual(w.lines().map(e => e.id), ["r0", "r1", "r2", "r3"], "r2 and r3 durable but never acknowledged");
+});
+
+test("group commit: termination after group fsync, midway through acknowledgements: decisions are exactly the acknowledged FIFO prefix", { timeout: 20_000 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), "acc-kill-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const child = join(directory, "child.cjs");
+  const writerModule = join(__dirname, "../lab/defense/private-browser/gateway-audit-writer.ts");
+  writeFileSync(child, `
+    const { appendFileSync } = require("node:fs");
+    const { join } = require("node:path");
+    const { openGatewayAudit, encodeReadAudit } = require(${JSON.stringify(writerModule)});
+    const [dir, killAfter] = process.argv.slice(2);
+    let syncs = 0;
+    const fs = require("node:fs");
+    const w = openGatewayAudit(join(dir, "gateway.jsonl"), encodeReadAudit, { groupCommit: true, io: {
+      write: (fd, b, done) => fs.write(fd, b, 0, b.length, null, done),
+      fsync: (fd, done) => fs.fsync(fd, e => { syncs++; appendFileSync(join(dir, "syncs"), syncs + "\\n"); done(e); }),
+      close: fs.closeSync,
+    }});
+    let acks = 0;
+    const ids = Array.from({ length: 9 }, (_, i) => "r" + i);
+    for (const id of ids) w.append({ id, kind: "visitor_authorized", visitor: "v" }).then(() => {
+      // The authorization decision is taken only in the acknowledgement continuation.
+      appendFileSync(join(dir, "decisions"), id + "\\n");
+      if (++acks === Number(killAfter)) process.kill(process.pid, "SIGKILL");
+    });
+  `);
+  for (const killAfter of [3, 5]) {
+    const dir = mkdtempSync(join(directory, "run-"));
+    const proc = fork(child, [dir, String(killAfter)], { execArgv: ["--require", "tsx/cjs"], stdio: "ignore" });
+    const [code, signal] = await once(proc, "exit");
+    assert.ok(signal === "SIGKILL" || code !== 0, "terminated abruptly");
+    const durable = readFileSync(join(dir, "gateway.jsonl"), "utf8").split("\n").filter(Boolean).map(l => JSON.parse(l).id);
+    const decisions = readFileSync(join(dir, "decisions"), "utf8").split("\n").filter(Boolean);
+    const syncs = readFileSync(join(dir, "syncs"), "utf8").split("\n").filter(Boolean).length;
+    // r0 alone, then r1..r8 as one group behind one fsync.
+    assert.equal(syncs, 2);
+    assert.deepEqual(durable, Array.from({ length: 9 }, (_, i) => "r" + i));
+    assert.deepEqual(decisions, durable.slice(0, killAfter), "decisions are the acknowledged prefix only");
+    assert.ok(durable.length > decisions.length, "durable rows exist without an authorization");
+    assert.throws(() => openGatewayAudit(join(dir, "gateway.jsonl"), encodeReadAudit, { groupCommit: true }), { code: "EEXIST" });
+    assert.ok(!existsSync(join(dir, "gateway.jsonl.1")));
+  }
+});
+
+test("group commit: independent reconciliation under a mid-run fsync fault: file, acknowledgements, forwards and statuses agree", { timeout: 30_000 }, async t => {
+  const visitors = Array.from({ length: 24 }, (_, i) => "v" + i);
+  const w = writerUnderTest(t, undefined, 6);
+  const staging = await startStaging({ handler: holding().handler, visitors, onAudit: w.append });
+  const results: { path: string; visitor: string; statuses: number[] }[] = [];
+  try {
+    await Promise.all(visitors.map(async (visitor, i) => {
+      await sleep((i % 6) * 3);
+      const path = "/p-" + i;
+      const client = staging.exchange(i % 5 === 4 ? "GET " + path + " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" : staging.get(path, visitor));
+      results.push({ path, visitor, statuses: staging.statuses(await client.response) });
+    }));
+  } finally {
+    await staging.close();
+    await w.writer.close().catch(() => {});
+  }
+  const file = w.lines();
+  const ackKeys = w.acked.map(e => JSON.stringify(e));
+  // 1. Acknowledged rows are exactly a prefix of the file, in order; everything after is unacknowledged.
+  assert.deepEqual(file.slice(0, ackKeys.length).map(row => { const e: Partial<typeof row> = { ...row }; delete e.at; return JSON.stringify(e); }), ackKeys);
+  assert.ok(w.writer.status.failure === "fsync", "the fault latched");
+  assert.ok(file.length >= ackKeys.length);
+  // 2. Every forwarded request has an acknowledged, durable authorization for its own visitor.
+  const ackedAuth = new Map(w.acked.filter(e => e.kind === "visitor_authorized").map(e => [(e as { visitor: string }).visitor, e.id]));
+  for (const path of staging.forwarded) {
+    const r = results.find(x => x.path === path)!;
+    assert.ok(ackedAuth.has(r.visitor), "forwarded " + path + " without acknowledged authorization");
+  }
+  // 3. Every 200 has an acknowledged ingress_response and delivery terminal for the same id.
+  for (const r of results.filter(x => x.statuses[0] === 200)) {
+    const id = ackedAuth.get(r.visitor)!;
+    assert.ok(id, "200 without acknowledged authorization");
+    assert.ok(w.acked.some(e => e.id === id && e.kind === "ingress_response"), "200 without acknowledged ingress_response");
+    assert.ok(staging.forwarded.includes(r.path));
+  }
+  // 4. Unacknowledged authorizations were never forwarded and never answered 200.
+  for (const e of staging.audit.filter(e => e.kind === "visitor_authorized" && !w.acked.includes(e))) {
+    const r = results.find(x => x.visitor === (e as { visitor: string }).visitor)!;
+    assert.ok(!staging.forwarded.includes(r.path) && r.statuses[0] !== 200, r.path);
+  }
+  // 5. Every response was one status from the closed set.
+  for (const r of results) assert.ok(r.statuses.length === 1 && [200, 401, 503].includes(r.statuses[0]), JSON.stringify(r));
+  const summary = { file: file.length, acked: w.acked.length, forwarded: staging.forwarded.length,
+    statuses: results.reduce((m, r) => ({ ...m, [r.statuses[0]]: (m[r.statuses[0]] ?? 0) + 1 }), {} as Record<number, number>) };
+  assert.ok(summary.acked > 0 && summary.statuses[503] > 0, "the fault fell inside the run: " + JSON.stringify(summary));
 });

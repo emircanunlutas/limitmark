@@ -47,6 +47,16 @@ The [inquiry credit policy](../../../defense/plane/inquiry-credit.ts) applies on
 
 The longer window also lets a visitor retain more unused forms. The two keyed Bloom arrays occupy 128 KiB in total. Membership remains probabilistic. The ledger can hold 1,937 first-use records, covering the burst of 16 plus eight admissions per second across 240 seconds with one spare. It refuses a new credited allocation on exhaustion. The read-only profiles and historical measurement settings keep their existing lifetimes.
 
+### Gateway audit group commit
+
+This profile's launcher departs from the original durable-writer contract (CR1 C-1: one append and one fsync per record, no batching). It opts into group commit. The read-only gateway CLI keeps one write and one fsync per record.
+
+- **What is grouped.** When a write starts, up to 16 records already queued, in FIFO order, share one contiguous write and one fsync. There is no collection timer, so a lone record waits no longer than before. Records that arrive after the write starts join a later group. Only one filesystem operation is outstanding at a time, and the 88-record and 32 KiB bounds still count every grouped record until its own acknowledgement.
+- **When a record is acknowledged.** Only after the write that contains it and the following fsync have both succeeded. Acknowledgements go out one record at a time, in FIFO order, one microtask apart, and each is checked against that record's own deadline. A gateway continuation therefore runs before the next acknowledgement and still decides on current state. A record whose deadline has passed is never acknowledged, even if its bytes are durable.
+- **What a failure does.** A write error, short write, fsync error, deadline, bound or invariant failure latches the writer for good and rejects every record not yet acknowledged, including records the failed group has already made durable. There are no retries. The gateway stays latched until restart and answers 503.
+- **What the file proves.** A shared fsync is not an atomic multi-record transaction. After a failure or a process kill, the file can hold several complete records that were never acknowledged, or a torn tail. File contents never prove that a record was acknowledged or authorized. A run counts only with a successful finalizer, a healthy writer, a drain and reconciliation. A failed file is never repaired, truncated or reused, because the writer opens with `wx`.
+- **Historical results.** CR1's per-record mechanism, its measurements and its qualification results, including failures, keep their original definitions. Grouping is a new mechanism, not a reinterpretation of them.
+
 ### Automated acceptance
 
 With the production build, Chromium and Docker available:
