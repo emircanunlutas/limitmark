@@ -14,6 +14,8 @@ import type { Collector, RequestMeta } from "../collector";
 
 export const RECEIPT_HEADER = "x-limitmark-receipt";
 export const EARLY_RECEIPT_HEADER = "x-limitmark-early-receipt";
+export const DOCUMENT_REF_HEADER = "x-limitmark-document-ref";
+const DOCUMENT_REF = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const LOOPBACK = "127.0.0.1";
 export const MAX_IN_FLIGHT = 16;
 const RESPONSE_DEADLINE_MS = 8_000;
@@ -39,6 +41,7 @@ export function runLedger(collector: Collector, runId: string): IngressLedger {
   };
 }
 
+type DocumentGrant = { step: number; bind: (receipt: string) => boolean };
 type Options = {
   port: number;
   planePort: number;
@@ -46,15 +49,27 @@ type Options = {
   ledger: IngressLedger;
   assets: ReadonlySet<string>;
   inquiry?: { origin: string; gatewayFingerprint: string; planeKey: string };
+  /** Restrict this listener to GET / from exactly the designated mTLS gateway leaf. */
+  documentGatewayFingerprint?: string;
+  /** Synchronously consume the gateway's one-use operation permit, even if ledger admission later fails. */
+  documentReservation?: (id: string) => DocumentGrant | null;
 };
 /**
  * `admitted` requests were recorded and forwarded to the Plane. The refusals never reach the Plane: `httpRefusals` (malformed, wrong
  * authority, non-GET, CONNECT or a parser error), `busyRefusals` (closing, the in-flight limit or a connection limit) and
- * `evidenceRefusals` (no evidence record could be reserved). `tlsErrors` counts failed handshakes, which carry no request.
+ * `evidenceRefusals` (no evidence record could be reserved or bound). `tlsErrors` counts failed handshakes, which carry no request.
  */
 export type IngressCounts = { tlsErrors: number; httpRefusals: number; busyRefusals: number; evidenceRefusals: number; admitted: number };
 
-export function createPrivateBrowserIngress({ port, planePort, tls, ledger, assets, inquiry }: Options) {
+export function createPrivateBrowserIngress(options: Options) {
+  const { port, planePort, tls, ledger, assets, inquiry, documentGatewayFingerprint, documentReservation } = options;
+  if ("documentGatewayFingerprint" in options || "documentReservation" in options) {
+    if (inquiry !== undefined) throw new Error("Document and inquiry ingress are mutually exclusive");
+    if (typeof documentGatewayFingerprint !== "string" || !/^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(documentGatewayFingerprint)) {
+      throw new Error("Expected a canonical SHA-256 document gateway fingerprint");
+    }
+    if (typeof documentReservation !== "function") throw new Error("Expected a document reservation check");
+  }
   for (const value of [port, planePort]) {
     if (!Number.isInteger(value) || value < 1 || value > 65_535) throw new Error("Expected a fixed listener port");
   }
@@ -141,20 +156,52 @@ export function createPrivateBrowserIngress({ port, planePort, tls, ledger, asse
     if (forbidden) return refuse(res, 403);
     if (wrongType) return refuse(res, 415);
     if (!post && req.method !== "GET") return refuse(res, 405);
+    if (documentGatewayFingerprint !== undefined) {
+      const peer = req.socket as TLSSocket;
+      if (target !== "/" || !peer.authorized || peer.getProtocol() !== "TLSv1.3"
+        || peer.getPeerCertificate()?.fingerprint256 !== documentGatewayFingerprint) return refuse(res, 403);
+    }
     if (closing || inFlight >= MAX_IN_FLIGHT || behind || (!post && !reads.available())) {
       counts.busyRefusals++;
       return empty(res, 503);
     }
+    let grant: DocumentGrant | null = null;
+    if (documentGatewayFingerprint !== undefined) {
+      const refs = req.headersDistinct[DOCUMENT_REF_HEADER];
+      if (refs?.length !== 1 || !DOCUMENT_REF.test(refs[0])) return refuse(res, 403);
+      try {
+        const value = documentReservation?.(refs[0]);
+        if (!value || typeof value !== "object" || Array.isArray(value) || "then" in value) return refuse(res, 403);
+        const { step, bind } = value;
+        if (!Number.isInteger(step) || step < 1 || step > 512 || typeof bind !== "function") return refuse(res, 403);
+        grant = { step, bind: receipt => bind.call(value, receipt) };
+      } catch {
+        return refuse(res, 403);
+      }
+    }
 
     const scenario = post ? "inquiry" : pages.has(target) ? "document" : assets.has(target) ? "static-asset" : "other-read";
-    const reserved = ledger.reserve({ lane: "protected", phase: "private-browser", cls: "canary", scenario, journey: null, step: null, method: post ? "POST" : "GET" });
+    const reserved = ledger.reserve({
+      lane: "protected", phase: "private-browser", cls: "canary", scenario,
+      journey: grant ? 1 : null, step: grant?.step ?? null, method: post ? "POST" : "GET",
+    });
     if (reserved === null) {
       counts.evidenceRefusals++;
       return empty(res, 503);
     }
     const { nonce, receipt } = reserved;
-    counts.admitted++;
     const started = performance.now();
+    if (grant) {
+      // A reservation already wrote SENT. Close it exactly once on failure, without publishing the receipt or dispatching.
+      let bound = false;
+      try { bound = grant.bind(receipt) === true; } catch { /* Deny on any binding error. */ }
+      if (!bound) {
+        counts.evidenceRefusals++;
+        ledger.completed(nonce, { result: "error", latencyMs: performance.now() - started });
+        return empty(res, 503);
+      }
+    }
+    counts.admitted++;
     inFlight++;
     let completed = false;
     let answer: { result: ClientResultKind; status: number; outcomeHeader?: string } | undefined;

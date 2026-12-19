@@ -4,11 +4,14 @@ import { readFileSync } from "node:fs";
 import { channel } from "node:diagnostics_channel";
 import type { IncomingMessage, OutgoingHttpHeaders, ServerResponse } from "node:http";
 import { Agent, createServer, request, type ServerOptions } from "node:https";
+import { Socket } from "node:net";
 import { resolve } from "node:path";
 import { pipeline, type Duplex } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { L1_LIMITS, MUTATION_TARGET, RESPONSE_RELAY_HEADERS } from "../../../defense/core/types";
-import { EARLY_RECEIPT_HEADER, RECEIPT_HEADER } from "./ingress";
+import { receiveRelayBody } from "../../../defense/transport/relay-body";
+import { DOCUMENT_REF_HEADER, EARLY_RECEIPT_HEADER, RECEIPT_HEADER } from "./ingress";
+import { DocumentPermits } from "./document-permits";
 import { encodeReadAudit, openGatewayAudit } from "./gateway-audit-writer";
 
 const auditState = channel("limitmark.gateway.audit.state");
@@ -73,10 +76,15 @@ export function createStagingGateway(options: {
   ingressTls: TLS;
   credentials: ReadonlyMap<string, Buffer>;
   inquiryOrigin?: string;
+  documents?: DocumentPermits;
   audit: (event: AuditEvent) => void | Promise<void>;
   observe?: (sample: { tokens: number; active: number; waiting: number }) => void;
 }) {
-  const { ingressPort, browserTls, ingressTls, credentials, inquiryOrigin, audit } = options;
+  const { ingressPort, browserTls, ingressTls, credentials, inquiryOrigin, audit, documents } = options;
+  if ("documents" in options && (!(documents instanceof DocumentPermits) || inquiryOrigin !== undefined
+    || credentials.size !== 1 || credentials.get(documents.visitor)?.length !== 32 || !documents.live())) {
+    throw new Error("Expected an isolated document window for one visitor");
+  }
   if (!Number.isInteger(ingressPort) || ingressPort < 1 || ingressPort > 65535 || !ingressTls.ca) {
     throw new Error("Expected a loopback ingress port and an explicit ingress CA");
   }
@@ -100,6 +108,7 @@ export function createStagingGateway(options: {
   const dropped = new WeakMap<Duplex, number>();
   const responseOrder = new WeakMap<ServerResponse, number>();
   let requestOrder = 0;
+  let denial: { address: string; port: number } | undefined;
 
   function closeAfter(res: ServerResponse) {
     const socket = res.req.socket;
@@ -131,10 +140,18 @@ export function createStagingGateway(options: {
   }
 
   function record(event: AuditEvent, next: (ok: boolean) => void) {
+    if (documents) {
+      if (event.kind === "visitor_denied") documents.fail("authorization");
+      if (event.kind === "gateway_refused" || event.kind === "gateway_cancelled" || event.kind === "delivery_reset"
+        || event.kind === "upstream_failure" || (event.kind === "ingress_response" && (event.status !== 200 || !event.receipt))) {
+        documents.fail("transport");
+      }
+    }
     if (!auditHealthy) return next(false);
     function failed() {
       if (auditHealthy) console.error("Staging authorization audit unavailable");
       auditHealthy = false;
+      documents?.fail("audit");
       next(false);
     }
     let pending: void | Promise<void>;
@@ -188,6 +205,11 @@ export function createStagingGateway(options: {
 
   function handle(req: IncomingMessage, res: ServerResponse) {
     const socket = req.socket;
+    if (documents && (!documents.charge() || closing.has(socket) || socket.destroyed)) {
+      documents.fail("transport");
+      socket.destroy();
+      return;
+    }
     if (socket.destroyed) return;
     // Node resumes the socket after every parsed request, so pause() cannot hold pipelined requests unparsed.
     // Undecided requests are never recorded; ending a connection that pipelines past the bound keeps what is
@@ -204,13 +226,18 @@ export function createStagingGateway(options: {
       state = { busy: false, paused: false, pending: [] };
       sockets.set(socket, state);
       const tracked = state;
-      watch(socket, () => { sockets.delete(socket); tracked.pending.length = 0; });
+      watch(socket, () => {
+        if (tracked.pending.length) documents?.fail("transport");
+        sockets.delete(socket);
+        tracked.pending.length = 0;
+      });
     }
     // The relay installs its own error handler once a body is being forwarded.
     req.on("error", () => {});
     if (!state.busy && !state.pending.length && tokens < MAX_TOKENS) {
       beginDecision(req, res, state);
     } else if (state.pending.length >= MAX_PIPELINED) {
+      documents?.fail("transport");
       socket.destroy();
     } else {
       // Keep the parsed batch in order; it is decided one request at a time.
@@ -232,7 +259,6 @@ export function createStagingGateway(options: {
       socket.pause();
     }
     if (!res.shouldKeepAlive) closeAfter(res);
-    const id = randomUUID();
     let returned = false;
     function releaseToken() {
       if (returned) return;
@@ -251,8 +277,15 @@ export function createStagingGateway(options: {
     }
 
     const visitor = authenticate(req, credentials);
-    if (!visitor) {
+    const operation = documents?.take(req, visitor);
+    const id = operation ?? randomUUID();
+    if (!visitor || (documents && !operation)) {
       closeAfter(res);
+      // Revoke first. Only this connection may drain its durable denial, with no further reads.
+      if (documents && !documents.signal.aborted && socket.remoteAddress && socket.remotePort) {
+        denial = { address: socket.remoteAddress, port: socket.remotePort };
+        socket.setTimeout(TIMEOUT_MS, () => socket.destroy());
+      }
       record({ id, kind: "visitor_denied", status: 401 }, ok => {
         empty(res, ok ? 401 : 503, ok);
         releaseToken();
@@ -286,7 +319,11 @@ export function createStagingGateway(options: {
       const refusal = invalid ? 400 : tooLarge ? 413 : forbidden ? 403 : wrongType ? 415 : !post && req.method !== "GET" ? 405 : 0;
       if (refusal) return refuse(refusal);
       if (!server.listening) return refuse(503, "shutdown");
-      const dispatch = () => relay(req, res, id, target, post, length?.[0], releaseToken);
+      const dispatch = () => {
+        // This is after the durable authorization and any queue ACK, even for a delayed waiter.
+        if (documents && !documents.dispatch(id)) return refuse(503, "shutdown");
+        relay(req, res, id, target, post, length?.[0], releaseToken);
+      };
       if (active < MAX_ACTIVE && (post ? !waiting.has(socket) : !waiting.size)) return dispatch();
       if (post) return refuse(503, "post-busy");
       if (waiting.has(socket)) return refuse(503, "socket-busy");
@@ -416,7 +453,8 @@ export function createStagingGateway(options: {
     }
     const upstream = request({
       hostname: LOOPBACK, port: ingressPort, path: target, method: req.method, agent: ingressAgent,
-      headers: { host: LOOPBACK + ":" + ingressPort, ...(!post && { [EARLY_RECEIPT_HEADER]: "1" }), ...(post && {
+      headers: { host: LOOPBACK + ":" + ingressPort, ...(documents && { [DOCUMENT_REF_HEADER]: id }),
+        ...(!post && { [EARLY_RECEIPT_HEADER]: "1" }), ...(post && {
         origin: inquiryOrigin, "content-type": FORM_CONTENT_TYPE, "content-length": length,
       }) },
     }, response => {
@@ -434,6 +472,10 @@ export function createStagingGateway(options: {
         response.destroy();
         closeAfter(res);
         return record({ id, kind: "upstream_failure", status: 502, receipt: reservation }, ok => failDelivery(ok ? 502 : 503));
+      }
+      if (documents && documents.receipt(id) !== receipt) {
+        response.destroy();
+        return record({ id, kind: "upstream_failure", status: 502, receipt: documents.receipt(id) }, () => failDelivery(502));
       }
       record({ id, kind: "ingress_response", status, receipt }, ok => {
         if (!ok) {
@@ -459,6 +501,22 @@ export function createStagingGateway(options: {
         if (!receipt) delete headers[RECEIPT_HEADER];
         streaming = true;
         res.once("finish", () => delivery("delivery_finished"));
+        if (documents) {
+          // Keep the visitor's integrity barrier. Invalid documents never stream to the caller.
+          const reset = () => {
+            documents.fail("response");
+            response.destroy();
+            delivery("delivery_reset");
+          };
+          if (status !== 200 || !receipt || response.headersDistinct[RECEIPT_HEADER]?.length !== 1
+            || !/^text\/html(?:;\s*charset=utf-8)?$/i.test(response.headers["content-type"] ?? "")
+            || response.headers.location !== undefined) return reset();
+          return receiveRelayBody(response, documents.expectedBody.bytes, body => {
+            if (left() || expired || !documents.accepts(id, receipt, body.contiguous())) return reset();
+            res.writeHead(200, { ...headers, "content-length": body.length });
+            body.end(res);
+          }, reset);
+        }
         res.writeHead(status, headers);
         pipeline(response, res, () => {});
       });
@@ -474,7 +532,8 @@ export function createStagingGateway(options: {
       if (settled) return;
       settled = true;
       closeAfter(res);
-      record({ id, kind: "upstream_failure", status: 502, ...(reservation && { receipt: reservation }) }, ok => failDelivery(ok ? 502 : 503));
+      const issued = documents?.receipt(id) ?? reservation;
+      record({ id, kind: "upstream_failure", status: 502, ...(issued && { receipt: issued }) }, ok => failDelivery(ok ? 502 : 503));
     });
     const timer = setTimeout(() => {
       expired = true;
@@ -490,12 +549,37 @@ export function createStagingGateway(options: {
   }
 
   const server = createServer({
-    ...browserTls, minVersion: "TLSv1.2", requestCert: false, maxHeaderSize: 8192, handshakeTimeout: 3000,
+    ...browserTls, minVersion: documents ? "TLSv1.3" : "TLSv1.2", requestCert: false, maxHeaderSize: 8192, handshakeTimeout: 3000,
+    ...(documents && { requireHostHeader: false }), // Count missing Host as a denial in handle().
     headersTimeout: 5000, requestTimeout: 5000, keepAliveTimeout: KEEP_ALIVE_MS, connectionsCheckingInterval: 1000,
   }, handle);
   server.on("checkContinue", handle);
   server.on("checkExpectation", handle);
   server.maxConnections = MAX_CONNECTIONS;
+  if (documents) {
+    const connections = new Set<Duplex>();
+    const cut = () => {
+      if (server.listening) server.close();
+      for (const socket of connections) {
+        if (denial && socket instanceof Socket && socket.remoteAddress === denial.address && socket.remotePort === denial.port) continue;
+        socket.destroy();
+      }
+      ingressAgent.destroy();
+    };
+    server.on("connection", socket => {
+      if (!documents.live()) { socket.destroy(); return; }
+      connections.add(socket);
+      socket.once("close", () => connections.delete(socket));
+    });
+    documents.signal.addEventListener("abort", cut, { once: true });
+    server.on("listening", () => { if (!documents.live()) cut(); });
+    server.on("error", () => documents.fail("transport"));
+    server.on("drop", () => documents.fail("budget"));
+    server.on("tlsClientError", () => documents.fail("transport"));
+    server.on("clientError", (_error, socket) => { documents.fail("transport"); socket.destroy(); });
+    server.on("connect", (_req, socket) => { documents.fail("transport"); socket.destroy(); });
+    server.on("upgrade", (_req, socket) => { documents.fail("transport"); socket.destroy(); });
+  }
   const drainAudit = () => tokens ? new Promise<void>(resolve => { drained.add(resolve); }) : Promise.resolve();
   server.once("close", () => { void drainAudit().then(() => ingressAgent.destroy()); });
   return Object.assign(server, { drainAudit, auditHealthy: () => auditHealthy });
