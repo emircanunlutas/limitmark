@@ -541,3 +541,62 @@ test("a same-length altered document that still carries the marker is never rele
   assert.equal(f.documents.counts.delivered, 0);
   await assert.rejects(f.visit(1));
 });
+
+// The real ingress reserves and binds. Only its final TLS response header changes.
+// This Plane sends no 102, so the gateway cannot rely on its separate 103 check.
+for (const mismatch of [false, true]) {
+  test("M8 " + (mismatch ? "wrong" : "matching") + " final receipt without early hints", { timeout: 8_000 }, async t => {
+    const f = await setup(t);
+    const id = f.documents.operations[0];
+    const issued = f.documents.runId + ".r1";
+    const wrong = f.documents.runId + ".r2"; // Valid syntax and run, no such binding.
+    const captured: unknown[] = [];
+    const early = t.mock.method(http.ServerResponse.prototype, "writeEarlyHints");
+    const original = http.ServerResponse.prototype.writeHead;
+    t.mock.method(http.ServerResponse.prototype, "writeHead", function (this: http.ServerResponse, ...args: unknown[]) {
+      if (args[0] === 200 && this.req.headers[DOCUMENT_REF_HEADER] === id) {
+        const headers = args[1] as http.OutgoingHttpHeaders;
+        captured.push([headers[RECEIPT_HEADER], f.documents.receipt(id)]);
+        if (mismatch) args[1] = { ...headers, [RECEIPT_HEADER]: wrong };
+      }
+      return Reflect.apply(original, this, args);
+    } as typeof original);
+
+    let reset: unknown;
+    const reply = await f.visit(0).catch((error: unknown) => { reset = error; return undefined; });
+    await assertDurableEvents(f);
+    assert.deepEqual(captured, [[issued, issued]]);
+    assert.equal(early.mock.callCount(), 0);
+    const authorized = { id, kind: "visitor_authorized", visitor };
+    if (mismatch) {
+      assert.equal(f.audit[1]?.kind, "upstream_failure", "M8 expected bound-receipt upstream_failure");
+      assert.deepEqual(f.audit, [authorized, { id, kind: "upstream_failure", status: 502, receipt: issued }]);
+      assert.equal(readFileSync(f.file, "utf8").includes(wrong), false);
+      if (reply) {
+        assert.equal(reply.status, 502);
+        assert.equal(reply.receipt, undefined);
+        assert.equal(reply.data.length, 0);
+      } else {
+        assert.equal((reset as NodeJS.ErrnoException)?.code, "ECONNRESET");
+      }
+      assert.equal(f.documents.signal.reason, "transport");
+      assert.equal(f.gateway.listening, false);
+      await assert.rejects(f.visit(1), { code: "ECONNREFUSED" });
+      await assertDurableEvents(f);
+      assert.equal(f.audit.length, 2);
+    } else {
+      assert.ok(reply);
+      assert.equal(reply.status, 200);
+      assert.deepEqual(reply.data, body);
+      assert.equal(reply.receipt, issued);
+      assert.deepEqual(f.audit, [authorized, { id, kind: "ingress_response", status: 200, receipt: issued },
+        { id, kind: "delivery_finished" }]);
+      assert.equal(f.documents.live(), true);
+      assert.equal(f.gateway.listening, true);
+    }
+    assert.equal(f.ingress.counts().admitted, 1);
+    assert.equal(f.seen.length, 1);
+    assert.deepEqual(f.documents.bindings, [{ gateRef: "gate." + id, receipt: issued }]);
+    assert.deepEqual(f.documents.counts, { charged: 1, consumed: 1, reserved: 1, delivered: mismatch ? 0 : 1 });
+  });
+}
