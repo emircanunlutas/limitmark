@@ -20,6 +20,7 @@ async function main() {
   const credentials = visitorCredentials(readFileSync(visitorsFile, "utf8"));
   mkdirSync(evidenceDirectory, { mode: 0o700 });
   const writer = openGatewayAudit(join(evidenceDirectory, "gateway.jsonl"), encodeInquiryAudit, {
+    groupCommit: true,
     onFailure(reason) {
       console.error("Gateway audit incomplete: " + (reason === "deadline" ? "acknowledgement deadline, durability unknown" : reason));
       process.exitCode = 1;

@@ -29,13 +29,14 @@ async function until(check: () => boolean, what: string, ms = 5000) {
 }
 
 /** The production writer on a real file, with an fsync gate and an fsync fault injector. */
-function gatedWriter(t: TestContext) {
+function gatedWriter(t: TestContext, groupCommit = false) {
   const directory = mkdtempSync(join(tmpdir(), "cr1-r2-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   let paused = false;
   let failNext = false;
   let held: (() => void) | undefined;
   const writer = openGatewayAudit(join(directory, "gateway.jsonl"), encodeReadAudit, {
+    groupCommit,
     io: {
       write: (fd, bytes, done) => write(fd, bytes, 0, bytes.length, null, done),
       fsync(fd, done) {
@@ -59,6 +60,7 @@ function gatedWriter(t: TestContext) {
       return pending;
     },
     pause() { paused = true; },
+    isHeld() { return held !== undefined; },
     resume() {
       paused = false;
       const run = held;
@@ -157,6 +159,45 @@ async function saturate(staging: Awaited<ReturnType<typeof startStaging>>, ingre
   const clients = paths.map(path => staging.exchange(staging.get(path)));
   await until(() => paths.every(path => ingress.held.has(path)), "every admission slot held");
   return { paths, clients };
+}
+
+for (const fail of [false, true]) {
+  test("grouped authorizations wait for their own fsync before " + (fail ? "503" : "dispatch"), { timeout: 20_000 }, async t => {
+    const fifo = gatedWriter(t, true);
+    const staging = await startStaging({ handler: holding().handler, onAudit: fifo.append });
+    try {
+      fifo.pause();
+      // An unrelated denial holds the writer while both authorizations arrive.
+      const denial = staging.exchange("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      await until(fifo.isHeld, "the denial fsync");
+      const clients = ["/one", "/two"].map(path => staging.exchange(staging.get(path)));
+      await until(() => staging.count("visitor_authorized") === 2, "both authorizations");
+      fifo.resume();
+      fifo.pause();
+      await until(fifo.isHeld, "the shared authorization fsync");
+      assert.deepEqual(staging.statuses(await denial.response), [401]);
+      assert.equal(fifo.acked.length, 1);
+      assert.equal(staging.forwarded.length, 0);
+      assert(clients.every(c => !c.received()));
+      if (fail) fifo.failNext();
+      fifo.resume();
+      for (const client of clients) assert.deepEqual(staging.statuses(await client.response), [fail ? 503 : 200]);
+      await until(() => staging.samples.at(-1)?.tokens === 0, "all tokens returned");
+      assert.deepEqual(staging.forwarded.sort(), fail ? [] : ["/one", "/two"]);
+      assert.equal(fifo.writer.status.failure, fail ? "fsync" : undefined);
+      if (fail) assert.equal(fifo.acked.length, 1);
+      else {
+        assert.deepEqual(fifo.acked, staging.audit);
+        for (const { id } of staging.audit.filter(row => row.kind === "visitor_authorized")) {
+          assert.deepEqual(staging.kinds(id), ["visitor_authorized", "ingress_response", "delivery_finished"]);
+        }
+      }
+    } finally {
+      fifo.resume();
+      await staging.close();
+      await fifo.writer.close();
+    }
+  });
 }
 
 // Kills G23: a gateway_queued record still awaiting its acknowledgement must count toward MAX_WAITING (C-3).
