@@ -479,6 +479,8 @@ export class Collector implements CollectorSink {
 
   /** Journal bytes accepted so far (0 without a journal); lets a router close a segment before the journal cap. */
   get journalBytes(): number { return this.journal?.size ?? 0; }
+  /** A bounded supervisor may revoke admission immediately, before end-of-run finalization. */
+  get journalOverflowed(): boolean { return this.journal?.overflow ?? false; }
 
   /** Derived per-request terminal outcome (plane view); used by the accounting, never stored as a counter. */
   static terminalOf(record: LedgerRecord): TerminalOutcome | null { return terminalOutcome(record.plane); }

@@ -1,0 +1,32 @@
+# Private finite document window
+
+This is an opt-in, supervisor-only staging profile for repeated, authenticated reads of the single synthetic home document. It is a diagnostic profile. One window has at most 512 authorized operations and expires within five minutes, including startup. The full-hour objective would require 36 million attempts at the owner ceiling. A window cannot qualify that objective.
+
+## Trusted inputs and lifetime
+
+The separate entry point is `run-document-window.ts`. It accepts no arguments. Under Linux it requires UID 1000, a loopback-only network namespace and the existing disposable PostgreSQL 17 role and proof. It binds the visitor gateway at 127.0.0.1 port 18643 and the protected ingress at port 18642. It creates no remote listener. The existing customer journey, read gateway and one-use AWS scenario have no activation switch for this mode.
+
+The trusted supervisor must hold the exclusive session lock, verify the actual evidence volume identity and writable mounts, retain independent host termination and cost controls, and publish only the authenticated visitor interface to the approved private peer. The supervisor owns the parent storage namespace, visitor credentials, stop marker, process deadlines and unconditional cleanup. An AbortSignal or a process signal cannot replace a hard stop for blocked I/O.
+
+Mount the following short-lived inputs read-only under `/tls`, owned only by the service user.
+
+- The existing loopback browser certificate and key, gateway certificate and key, ingress server certificate and key, ingress and client CAs.
+- The runtime-only `pg.json` and a `visitors.json` mapping for exactly one synthetic visitor, visitor-1. Generate fresh independent credentials per window. A supervisor must revoke access, remove the credentials and destroy the ephemeral private keys at exit, including all failures.
+- The supervisor-generated `window.json` with the identity of the persistent storage root as decimal strings `device` and `inode`, and a `plan` object matching `DocumentPlan`. Supply an absolute UTC expiry in milliseconds and a fresh UUIDv4 window identifier. The expected byte count and SHA-256 must come from an independently checked reference for the exact frontend build and configuration. Do not learn them from a measured visit.
+- The ordered manifest holds one distinct operation UUID and digest for each authorized read. Hash the ASCII window identifier, a dot and a fresh independent 32-byte base64url ticket without padding. Never store raw tickets in the manifest or evidence. Only a trusted supervisor may create the plan. It must bind it to the run, refuse duplicate IDs across restarts and keep a separate protected copy of the operation order and expected digest.
+
+Bind the same host-pinned dedicated directory at `/document-windows` on every launch. This directory must already exist, be private to the writer, be on a separate device and have at least 2 GiB free plus 16 MiB for the window. The profile spends the whole window using exclusive directory creation and synchronized parent and manifest writes before it opens admission. The directory is the permanent collision marker for this grant. Never remove, replace, relocate or reuse it while a grant could be presented. Retain independent supervisor-side spend evidence through retirement.
+
+## Admission and evidence
+
+Each visitor request needs the established Basic credential and one unique `x-limitmark-operation` grant. The service only accepts HTTP/1.1 GET / over verified TLS 1.3 with the expected authority, no body and the closed visitor header list. Parsed requests charge the finite allowance before any queue wait. Invalid credentials and spent grants cause a durable denial and revoke the window. Every successful authorization consumes its ticket synchronously before awaiting the existing durable writer. Dispatch is permitted only after the individual authorization acknowledgment and any queue acknowledgment.
+
+The ingress requires the matching gateway client leaf in addition to TLS 1.3 and client-CA verification. A single server-assigned operation reference is consumed before ledger reservation. The ledger supplies the actual receipt. Its SENT row carries journey 1 and the one-based ordinal in the trusted manifest. This ordering is independent of reservation and completion order. The trusted hop removes all visitor and grant headers. The usual stateful Plane, Boundary and guarded Next application are unchanged. The empty disposable database is checked before and after. There is no mutation route in this profile.
+
+The gateway checks the expected receipt, status, content type, length, document marker and exact digest before releasing the body. It preserves the closed response header policy and forbids caching. At most twelve responses can occupy active gateway slots. The maximum retained body per response is 256 KiB. The journal cap is 8 MiB and the closed gateway file cap is 1 MiB. The existing 88-record, 32 KiB, 16-record group and per-record ten-second audit bounds remain in force.
+
+On STOP, expiry, storage failure, first refusal, lost delivery, stale authorization or evidence failure, end the window and retain the failed observation. Do not replenish permits, resume the same window or count missing evidence as successful work. Every reserved operation is linked to the trusted ordinal even if the client never receives headers. A forced kill can leave a partial prefix. Preserve that prefix and classify it as incomplete.
+
+Server closeout writes `spent.json`, `gateway.jsonl`, `journal.jsonl`, `journey.json` and `window.json` in the spent directory. Only consider a clean exit eligible for independent reconciliation. Use `verifyDocumentEvidence` with the original manifest order, reference document, independent client observations, writer closeout and preserved file digests. It verifies every successful operation, receipt, producer sequence and proof link. It rejects partial runs. The proof tags are correlation evidence. They do not independently authenticate the archive.
+
+The caller must separately bound actual issued attempts, including malformed attempts, failed TLS, retries, redirects and task replacements, and compare client, gateway, journal and DLT totals. Charge failed attempts. Never infer a cumulative request limit from a duration or a user count. Independent external stop, actual EBS durability, DLT integration and capacity require separate live verification after acceptance.
