@@ -191,6 +191,26 @@ test("group commit snapshots a bounded FIFO prefix and charges it until its own 
   assert.deepEqual(writer.status, { records: 0, bytes: 0, failure: undefined });
 });
 
+test("without group commit, queued rows keep one write and one fsync each, and only the inquiry launcher opts in", async t => {
+  const path = auditPath(t);
+  const trace = controlledIo();
+  const writer = openGatewayAudit(path, encodeLine, { io: trace.io });
+  const rows = ["a", "b", "c"];
+  const pending = rows.map(s => writer.append(s));
+  for (const row of rows) {
+    const next = await trace.write();
+    assert.equal(next.data.toString(), encodeLine(row));
+    next.complete();
+    (await trace.sync()).complete();
+  }
+  await Promise.all([...pending, writer.close()]);
+  assert.deepEqual(trace.calls, ["write", "fsync", "write", "fsync", "write", "fsync", "close"]);
+  const source = (file: string) => readFileSync(join(__dirname, "../lab/defense/private-browser", file), "utf8");
+  const sinks = (file: string) => source(file).match(/openGatewayAudit\([^;]*?\{[\s\S]*?\}\);/g) ?? [];
+  assert.deepEqual(sinks("staging-gateway.ts").map(call => call.includes("groupCommit")), [false], "the read-only CLI keeps per-row syncs");
+  assert.deepEqual(sinks("run-customer-journey.ts").map(call => /groupCommit: true/.test(call)), [true], "the finite inquiry launcher opts in");
+});
+
 for (const fault of ["write", "short-write", "fsync", "deadline", "bound"] as const) {
   test("group " + fault + " rejects every unacknowledged row and preserves the prior file on restart", async t => {
     const path = auditPath(t);
