@@ -9,6 +9,7 @@ import {
 } from "../defense/core/lanes";
 import { FORM_ROUTE_TARGETS } from "../defense/core/enrollment";
 import type { LayerRequest } from "../defense/core/types";
+import { PRIVATE_INQUIRY_L2 } from "../defense/plane/inquiry-credit";
 
 const root = path.join(__dirname, "..");
 const code = (file: string) => readFileSync(path.join(root, file), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`])\/\/.*$/gm, "$1");
@@ -211,6 +212,85 @@ test("the constructor refuses a ledger smaller than the credited-admission bound
   assert.equal(needed, 8 + 16 + 1);
   assert.throws(() => rig({ ledgerCapacity: needed - 1 }), /below the credited-admission bound/);
   assert.doesNotThrow(() => rig({ ledgerCapacity: needed }));
+});
+
+test("inquiry credit survives two minutes from delivery, including a render just before rotation", () => {
+  const policy = PRIVATE_INQUIRY_L2;
+  assert.equal(policy.epochMs, 120_000);
+  for (const offset of [0, 119_999]) {
+    const { lanes, tick } = rig(policy);
+    tick(offset);
+    const first = enroll(lanes);
+    const last = enroll(lanes);
+    tick(120_000);
+    assert.equal(summary(lanes.decide(postToken(first))), "mutation/credited/admitted");
+    tick(119_999 - offset);
+    assert.equal(summary(lanes.decide(postToken(last))), "mutation/credited/admitted");
+    tick(1);
+    assert.equal(summary(lanes.decide(postToken(last))), "mutation/unverified/admitted");
+    // The first use was in generation 1. Its ledger record still blocks stale observations in generation 2.
+    assert.deepEqual(lanes.enroll(last), { ok: false, reason: "already_enrolled" });
+    assert.equal(lanes.snapshot().filter.inserts, 2);
+    tick(120_000);
+    assert.equal(lanes.snapshot().ledger.size, 0);
+  }
+});
+
+test("a reviewed form cannot refresh its three uses across an inquiry generation change", () => {
+  const { lanes, tick } = rig(PRIVATE_INQUIRY_L2);
+  const value = enroll(lanes);
+  tick(5_302);
+  assert.equal(summary(lanes.decide(postToken(value))), "mutation/credited/admitted");
+  tick(120_000 - 5_302);
+  assert.deepEqual(lanes.enroll(value), { ok: false, reason: "already_enrolled" });
+  for (let i = 0; i < 2; i++) assert.equal(summary(lanes.decide(postToken(value))), "mutation/credited/admitted");
+  assert.equal(summary(lanes.decide(postToken(value))), "mutation/unverified/admitted");
+  assert.equal(lanes.snapshot().ledger.committedLive, 3);
+  tick(120_000);
+  assert.equal(summary(lanes.decide(postToken(value))), "mutation/unverified/admitted");
+  assert.equal(lanes.snapshot().credited.takes, 3);
+});
+
+test("collecting unused inquiry forms through review cannot enlarge the credited burst", () => {
+  const { lanes, tick } = rig(PRIVATE_INQUIRY_L2);
+  const forms = Array.from({ length: 17 }, () => enroll(lanes));
+  tick(120_000);
+  assert.equal(lanes.snapshot().ledger.size, 0);
+  for (const value of forms.slice(0, 16)) {
+    assert.equal(summary(lanes.decide(postToken(value))), "mutation/credited/admitted");
+  }
+  assert.equal(summary(lanes.decide(postToken(forms[16]))), "mutation/credited/shed/lane_budget");
+  const { ledger, unverified } = lanes.snapshot();
+  assert.deepEqual([ledger.size, ledger.committedLive, unverified.takes], [16, 16, 0]);
+  tick(125);
+  assert.equal(summary(lanes.decide(postToken(forms[16]))), "mutation/credited/admitted");
+  assert.equal(lanes.snapshot().ledger.committedLive, 17);
+});
+
+test("the private inquiry ledger covers a full credited burst and every refill across both generations", () => {
+  const policy = PRIVATE_INQUIRY_L2;
+  assert.deepEqual(policy.credited, { capacity: 16, refillPerSecond: 8 });
+  assert.deepEqual(policy.unverified, { capacity: 3, refillPerSecond: 1 });
+  assert.deepEqual(policy.stage, { timeoutMs: 50, maxConcurrent: 64 });
+  assert.deepEqual([policy.maxUses, policy.filterHashes, policy.filterBits, policy.ledgerCapacity], [3, 7, 2 ** 19, 1_937]);
+  assert.throws(() => rig({ ...policy, ledgerCapacity: policy.ledgerCapacity - 1 }), /below the credited-admission bound/);
+  const { lanes, tick } = rig(policy);
+  const initial = lanes.snapshot().digest;
+  for (let i = 0; i < 1_935; i++) {
+    if (i >= 16) tick(125);
+    const value = Buffer.from(String(i).padStart(32, "0")).toString("base64url");
+    assert.ok(lanes.enroll(value).ok);
+    assert.equal(summary(lanes.decide(postToken(value))), "mutation/credited/admitted");
+  }
+  const { ledger, filter } = lanes.snapshot();
+  assert.equal(ledger.highWater, 1_935);
+  assert.equal(ledger.fullRefusals, 0);
+  assert.equal(ledger.stateViolations, 0);
+  // At most 16 initial uses plus 8/s for one generation, with up to seven new bits per enrollment here.
+  const fillBound = (16 + 8 * 120) * policy.filterHashes / policy.filterBits;
+  assert.ok(filter.fillRatio.every(ratio => ratio <= fillBound));
+  tick(240_000);
+  assert.equal(lanes.snapshot().digest, initial);
 });
 
 test("the credited-admission bound holds: ledger records never exceed the derived capacity under sustained genuine traffic", () => {

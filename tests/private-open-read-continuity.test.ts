@@ -50,6 +50,8 @@ test("continuous private open reads retain local enforcement while the journey e
   t.mock.method(PlaneProcess, "start", (sink: CollectorSink, options: Parameters<typeof startPlane>[1], timeoutMs: number, entry: string) => {
     assert.equal(entry, PLANE_L2_ENTRY);
     assert.ok(options.l2);
+    assert.equal(options.privateInquiryKey, undefined);
+    assert.deepEqual(options.l2, BA0_COLLAPSE_LOCAL_V1.l2, "Both read-only modes retain the original L2 policy");
     // Only supply the existing IPC evaluator-fault wrapper, with a deadline tolerant of a loaded test runner.
     const fixture = path.join(path.dirname(entry), "../../lab/defense/collapse/plane-collapse-main.ts");
     return startPlane(sink, { ...options, l2: { ...options.l2, stage: { ...options.l2.stage, timeoutMs: 200 } } }, timeoutMs, fixture);

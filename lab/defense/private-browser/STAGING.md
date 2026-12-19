@@ -41,6 +41,12 @@ Stop the gateway before withdrawing the ingress. Archive the closed gate file, b
 
 Use a separate finite run on a trusted engineering host with synthetic data and a disposable PostgreSQL database. The profile adds the exact same-origin form POST at /api/public-inquiries. It uses the staging visitor credential for customer access, the designated gateway certificate at ingress, local Plane dispatch authentication, and the existing L1 and L2 admission, signed hops and guarded application. Existing read routes remain available. PostgreSQL verifies the disposable database marker at startup. The writer role can insert inquiries, events and pending outbox entries. The operator role can read inquiry details via the existing admin repository.
 
+### Customer review time
+
+The [inquiry credit policy](../../../defense/plane/inquiry-credit.ts) applies only to this finite profile. Within the same running Plane a successfully enrolled form retains its credit through a two-minute review, subject to the three-use limit. Its generation expires at the second rotation after delivery, at most four minutes later. A POST never refreshes it. When membership lapses or the three uses run out, the unverified budget applies. Neither lane can draw from the other. Credit confers no authentication, proof, or right to exceed an admission limit. Restarting the Plane discards the local key and all credits.
+
+The longer window also lets a visitor retain more unused forms. The two keyed Bloom arrays occupy 128 KiB in total. Membership remains probabilistic. The ledger can hold 1,937 first-use records, covering the burst of 16 plus eight admissions per second across 240 seconds with one spare. It refuses a new credited allocation on exhaustion. The read-only profiles and historical measurement settings keep their existing lifetimes.
+
 ### Automated acceptance
 
 With the production build, Chromium and Docker available:
