@@ -159,9 +159,21 @@ const FENCED_DRAIN_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
   "defense/boundary/protocol.ts": "eaed80cdd5928d09b985fc51d659b5c5f16e366a1a36195cf7f816cd67a8a9bc",
 };
 
+/** The complete input is already in memory for each proof tag and byte digest. Both keep the same SHA-256 encoding. */
+const DIGEST_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
+  "defense/core/hop-proof.ts": "1e92db3fd9f4359b66daaea23d7e08e29834af632de34601f73e5e7282b21250",
+  "defense/core/semantic-request.ts": "c30a76cbd67ad68092d1f0ebc04bc8fe530454d0a8735e6189071b25cda4bd82",
+};
+
+/** The app projects its verified header facts while checking the merged view, before the existing replay commit. */
+const GUARD_FACTS_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
+  "defense/origin/app-guard.ts": "9b49bf61b81be42fd23b28d562904d1a5f9e43ffe9dfb8e2c51f4d5333be8916",
+};
+
 test("Slice-1/2 files retain exact baseline pins outside the explicitly pinned amendments", () => {
   for (const [file, expected] of Object.entries(BASELINE_SHA256)) {
-    const pinned = FENCED_DRAIN_AMENDMENT_SHA256[file] ?? PROOF_DECODING_AMENDMENT_SHA256[file] ?? L1_FORM_SCAN_AMENDMENT_SHA256[file]
+    const pinned = FENCED_DRAIN_AMENDMENT_SHA256[file] ?? GUARD_FACTS_AMENDMENT_SHA256[file] ?? DIGEST_AMENDMENT_SHA256[file]
+      ?? PROOF_DECODING_AMENDMENT_SHA256[file] ?? L1_FORM_SCAN_AMENDMENT_SHA256[file]
       ?? CANONICAL_PAIRS_AMENDMENT_SHA256[file] ?? L1_PARSING_AMENDMENT_SHA256[file]
       ?? REPLAY_STORAGE_AMENDMENT_SHA256[file] ?? PRESSURE_AMENDMENT_SHA256[file] ?? OWNERSHIP_SHA256[file] ?? TRANSPORT_AMENDMENT_SHA256[file] ?? PRIVATE_INQUIRY_AMENDMENT_SHA256[file] ?? READ_SCOPE_AMENDMENT_SHA256[file] ?? FINALITY_FENCE_AMENDMENT_SHA256[file] ?? CLOCK_SECURITY_AMENDMENT_SHA256[file] ?? expected;
     assert.equal(createHash("sha256").update(read(file)).digest("hex"), pinned, `${file} changed`);
@@ -176,6 +188,8 @@ test("Slice-1/2 files retain exact baseline pins outside the explicitly pinned a
   for (const file of Object.keys(CANONICAL_PAIRS_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256);
   for (const file of Object.keys(L1_FORM_SCAN_AMENDMENT_SHA256)) assert.ok(file in L1_PARSING_AMENDMENT_SHA256);
   for (const file of Object.keys(PROOF_DECODING_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256);
+  for (const file of Object.keys(GUARD_FACTS_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256);
+  for (const file of Object.keys(DIGEST_AMENDMENT_SHA256)) assert.ok(file in PROOF_DECODING_AMENDMENT_SHA256 || file in CANONICAL_PAIRS_AMENDMENT_SHA256);
   for (const file of Object.keys(REPLAY_STORAGE_AMENDMENT_SHA256)) assert.ok(file in PRESSURE_AMENDMENT_SHA256);
   for (const file of Object.keys(FINALITY_FENCE_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256, `${file} amends a baseline pin`);
   for (const file of Object.keys(READ_SCOPE_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256, `${file} amends a baseline pin`);

@@ -9,7 +9,6 @@
  */
 import type { KeyObject } from "node:crypto";
 import { admitHopRequest, newAdmissionStats, type BaAdmissionConfig } from "../core/hop-admission";
-import type { BaClaims } from "../core/hop-proof";
 import { ClockFence, ReplayGuard, type ReplayStats } from "../core/replay-guard";
 import type { AppGuard } from "./synthetic-origin";
 
@@ -37,17 +36,32 @@ export function createAppGuard(options: AppGuardOptions): { guard: AppGuard; sta
     guard: replay, fence, now: wall, bodyDeadlineMs: options.bodyDeadlineMs, stats: admissionStats,
   };
   const guard: AppGuard = async (req) => {
+    // Project the verified pairs during the merged-header check. Values are local to this call, including across body reads.
+    let contentType: string | undefined;
+    let host: string | undefined;
+    let origin: string | undefined;
     const outcome = await admitHopRequest(config, {
       method: req.method ?? "", url: req.url ?? "", rawHeaders: req.rawHeaders, stream: req,
-      crossCheck: (claims) => claims.pairs.every(([name, value]) => req.headers[name] === value) && (["content-type", "host", "origin"] as const).every((name) => req.headers[name] === undefined || claims.pairs.some(([key]) => key === name)),
+      crossCheck: (claims) => {
+        // Decoding enforces a closed, unique set. Compare absent fields too, before either replay entry can commit.
+        for (const [name, value] of claims.pairs) {
+          switch (name) {
+            case "host": host = value; break;
+            case "origin": origin = value; break;
+            case "content-type": contentType = value; break;
+            default: return false;
+          }
+        }
+        const merged = req.headers;
+        return merged.host === host && merged.origin === origin && merged["content-type"] === contentType;
+      },
     });
     if (!outcome.ok) return { ok: false, reason: outcome.reason, nonce: outcome.nonce };
-    const ba = outcome.claims as BaClaims;
-    const pair = (name: string) => ba.request.pairs.find(([key]) => key === name)?.[1];
+    const { method, target } = outcome.request;
     return {
       ok: true,
       identity: { nonce: outcome.nonce, hop: outcome.hop, pbTag: outcome.pbTag, baTag: outcome.baTag ?? "" },
-      facts: { method: ba.request.method, url: ba.request.target, contentType: pair("content-type"), origin: pair("origin"), host: pair("host"), body: ba.request.method === "POST" ? outcome.body : null },
+      facts: { method, url: target, contentType, origin, host, body: method === "POST" ? outcome.body : null },
     };
   };
   return { guard, stats: () => ({ replay: replay.stats(), contentReadsStarted: admissionStats.contentReadsStarted, contentBytesRead: admissionStats.contentBytesRead, clockStepMs: fence.stepMs(), clockStep: fence.stepDetected() }) };

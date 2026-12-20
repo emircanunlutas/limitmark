@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, type KeyObject } from "node:crypto";
+import { createHash, generateKeyPairSync, type KeyObject } from "node:crypto";
 import { test } from "node:test";
 import {
   BA_DOMAIN, BA_MAX_LIFETIME_MS, BA_ROLE, HOP_SKEW_MS, PB_DOMAIN, PB_HEADER_MAX, PB_MAX_LIFETIME_MS, PB_ROLE, checkProofWindow, decodeCanonicalB64, decodeProof,
@@ -8,6 +8,23 @@ import {
 import { buildApprovedRequest, sha256B64 } from "../defense/core/semantic-request";
 import type { LayerRequest } from "../defense/core/types";
 import { HopTrustRoot, type OracleRequest } from "../lab/defense/hop-keys";
+
+test("proof tags and byte digests match streaming SHA-256 over the exact input", () => {
+  for (const role of ["pb", "ba", "ln"] as const) {
+    for (const id of ["a".repeat(22), "-_".repeat(11), "1".repeat(22)]) {
+      const expected = createHash("sha256").update(role + ":" + id, "utf8").digest("base64url").slice(0, 16);
+      assert.equal(proofTag(role, id), expected);
+    }
+  }
+  for (const size of [0, 1, 63, 64, 65, 4096, 8192]) {
+    const bytes = Buffer.alloc(size + 13, 0xfe);
+    for (let i = 0; i < size; i++) bytes[i + 5] = i % 256;
+    const slice = bytes.subarray(5, size + 5);
+    const expected = createHash("sha256").update(Buffer.from(slice)).digest("base64url");
+    assert.equal(sha256B64(slice), expected);
+    assert.equal(sha256B64(new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength)), expected);
+  }
+});
 
 const FORM = "application/x-www-form-urlencoded";
 const get = (target = "/gizlilik", headers: [string, string][] = [["host", "limitmark.test"]]): LayerRequest => ({ method: "GET", target, headers, bodyStatus: "none", body: null });

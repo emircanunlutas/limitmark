@@ -17,7 +17,7 @@
  * Pure apart from the CSPRNG and the clock the caller passes in. Imports only node:buffer, node:crypto and its siblings.
  */
 import { isUtf8 } from "node:buffer";
-import { createHash, createPrivateKey, createPublicKey, randomBytes, sign as edSign, verify as edVerify, type KeyObject } from "node:crypto";
+import { createPrivateKey, createPublicKey, hash, randomBytes, sign as edSign, verify as edVerify, type KeyObject } from "node:crypto";
 import type { ObReason } from "./types";
 import {
   BOUND_HEADER_NAMES, EMPTY_BODY_SHA256, FORM_CONTENT_TYPE, MAX_SEMANTIC_BODY, canonicalValue, isApprovedRequest, sha256B64,
@@ -71,7 +71,7 @@ export function decodeCanonicalB64(value: string, expectedLength?: number): Buff
 
 export const newId = (): string => randomBytes(16).toString("base64url");
 /** The only form in which a jti ever appears in an event or in evidence: 16 characters of a role-separated hash. */
-export const proofTag = (role: HopRole | "ln", jti: string): string => createHash("sha256").update(`${role}:${jti}`).digest("base64url").slice(0, 16);
+export const proofTag = (role: HopRole | "ln", jti: string): string => hash("sha256", `${role}:${jti}`, "base64url").slice(0, 16);
 
 export function importPublicKey(spkiB64: string): KeyObject {
   const der = decodeCanonicalB64(spkiB64);

@@ -13,7 +13,7 @@
  *
  * Pure: no I/O. Branding: an `ApprovedRequest` can only be produced here (a registry the issuer checks).
  */
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import type { LayerRequest, ObReason, RejectReason } from "./types";
 import { isSpoofableHeader } from "./types";
 
@@ -73,7 +73,7 @@ function appendBoundPairs(bound: ReadonlyMap<string, string>, pairs: HeaderPair[
   }
 }
 
-const sha256B64 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("base64url");
+const sha256B64 = (bytes: Uint8Array): string => hash("sha256", bytes, "base64url");
 export { sha256B64 };
 
 /** Canonical form of one header value: trimmed, non-empty printable ASCII, bounded. Null when it cannot be represented. */

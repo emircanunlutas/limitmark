@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
@@ -31,6 +31,28 @@ function rig(overrides: Partial<LanesConfig> = {}) {
 /** Enrolls a genuine token the way the plane does after a delivered render. */
 const enroll = (lanes: JourneyLanes) => { const value = token(); const result = lanes.enroll(value); assert.equal(result.ok, true); return value; };
 const summary = (d: LaneDecision) => `${d.class}/${d.lane}/${d.outcome}${d.shedReason ? `/${d.shedReason}` : ""}`;
+
+test("enrollment and all three credited uses bind the same role-separated, encoded ledger key", () => {
+  for (const byte of [0, 9, 255]) {
+    const key = Buffer.alloc(32, byte);
+    const { lanes } = rig({ key });
+    const value = Buffer.alloc(32, 0xfe).toString("base64url");
+    const digest = createHmac("sha256", key).update(value, "latin1").digest();
+    const expected = createHash("sha256").update("cr:" + digest.toString("base64url")).digest("base64url").slice(0, 16);
+    assert.equal(creditTagOf(digest), expected);
+    assert.deepEqual(lanes.enroll(value), { ok: true, creditTag: expected });
+    for (let use = 1; use <= 3; use++) {
+      const result = lanes.decide(postToken(value));
+      assert.equal(result.lane, "credited");
+      assert.equal(result.creditTag, expected);
+      assert.equal(lanes.snapshot().ledger.committedLive, use);
+    }
+    assert.deepEqual(lanes.enroll(value), { ok: false, reason: "already_enrolled" });
+    const exhausted = lanes.decide(postToken(value));
+    assert.equal(exhausted.lane, "unverified");
+    assert.equal(exhausted.creditTag, undefined);
+  }
+});
 
 test("the class map is exact and rejects nothing: unrecognised requests are `unknown`, not refused", () => {
   assert.equal(operationClassOf("GET", "/"), "open");
