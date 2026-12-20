@@ -23,8 +23,8 @@ const pbConfig = { kid: "pb-test", privateKey: P.privateKey, boundaryId: ID_BOUN
 const baConfig = { kid: "ba-test", privateKey: B.privateKey, appId: ID_APP, lifetimeMs: 1_500, now: () => NOW };
 const CORR = "c".repeat(22);
 
-function issuePair() {
-  const approved = approve(get());
+function issuePair(request: LayerRequest = get()) {
+  const approved = approve(request);
   const pb = issuePb(pbConfig, approved, { hop: 7, corr: CORR });
   const decoded = decodeProof(pb.header, "pb");
   assert.ok(decoded.ok);
@@ -173,6 +173,38 @@ test("proof UTF-8 is strict, retains a leading BOM, and does not affect the next
       const decoded = decodeProof(proof.header, role);
       assert.ok(decoded.ok);
       assert.deepEqual(decoded.value.payload, bytes);
+    }
+  }
+});
+
+test("both proof roles require Host and enforce the method's Content-Type on every decode", () => {
+  const host: [string, string] = ["host", "limitmark.test"];
+  const origin: [string, string] = ["origin", "https://limitmark.test"];
+  const type: [string, string] = ["content-type", FORM];
+  const post: LayerRequest = {
+    method: "POST", target: "/api/public-inquiries", headers: [host, origin, type, ["content-length", "6"]],
+    bodyStatus: "complete", body: Buffer.from("name=A"),
+  };
+  for (const request of [post, get()]) {
+    const { pb, ba, approved } = issuePair(request);
+    for (const [role, proof] of [["pb", pb], ["ba", ba]] as const) {
+      const [payload, signature] = proof.header.split(".");
+      const fields = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as unknown[];
+      const invalid = request.method === "POST"
+        ? [[type, origin], [host, origin], [["content-type", "text/plain"], host], [type, type, host], [host, type]]
+        : [[origin], [type, host], [host, host]];
+      for (const pairs of invalid) {
+        fields[10] = pairs; // Only structure is checked here. Signature verification is a separate step.
+        const header = Buffer.from(JSON.stringify(fields)).toString("base64url") + "." + signature;
+        const refusal = decodeProof(header, role);
+        assert.deepEqual(refusal, { ok: false, reason: "ob.proof_malformed" });
+        const repeated = decodeProof(header, role);
+        assert.deepEqual(repeated, refusal);
+        assert.notEqual(repeated, refusal);
+      }
+      const decoded = decodeProof(proof.header, role);
+      assert.ok(decoded.ok);
+      assert.deepEqual(decoded.value.claims.request.pairs, approved.pairs);
     }
   }
 });

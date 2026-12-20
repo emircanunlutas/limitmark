@@ -103,6 +103,7 @@ function encodeEnvelope(role: HopRole, claims: Claims, privateKey: KeyObject): s
 export type Decoded = { claims: Claims; payload: Buffer; signature: Buffer };
 export type DecodeResult = { ok: true; value: Decoded } | { ok: false; reason: ObReason };
 
+const fail = (reason: ObReason): DecodeResult => ({ ok: false, reason });
 const isInt = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 const isString = (value: unknown): value is string => typeof value === "string";
 
@@ -113,17 +114,20 @@ function parseRequest(raw: unknown[]): RequestClaims | null {
   if (!Array.isArray(pairsRaw) || pairsRaw.length > BOUND_HEADER_NAMES.length) return null;
   const pairs: HeaderPair[] = [];
   let previous = "";
+  let hasHost = false;
+  let contentType: string | undefined;
   for (const pair of pairsRaw) {
     if (!Array.isArray(pair) || pair.length !== 2 || !isString(pair[0]) || !isString(pair[1])) return null;
     if (!(BOUND_HEADER_NAMES as readonly string[]).includes(pair[0]) || pair[0] <= previous || canonicalValue(pair[1]) !== pair[1]) return null;
     previous = pair[0];
+    if (pair[0] === "host") hasHost = true;
+    if (pair[0] === "content-type") contentType = pair[1];
     pairs.push([pair[0], pair[1]] as const);
   }
   if (!isInt(bodyLen) || bodyLen > MAX_SEMANTIC_BODY || !isString(bodySha256) || decodeCanonicalB64(bodySha256, 32) === null) return null;
-  const has = (name: string) => pairs.find(([key]) => key === name)?.[1];
-  if (has("host") === undefined) return null;
-  if (method === "GET" && (bodyLen !== 0 || bodySha256 !== EMPTY_BODY_SHA256 || has("content-type") !== undefined)) return null;
-  if (method === "POST" && has("content-type") !== FORM_CONTENT_TYPE) return null;
+  if (!hasHost) return null;
+  if (method === "GET" && (bodyLen !== 0 || bodySha256 !== EMPTY_BODY_SHA256 || contentType !== undefined)) return null;
+  if (method === "POST" && contentType !== FORM_CONTENT_TYPE) return null;
   return { method, target, pairs, bodyLen, bodySha256 };
 }
 
@@ -132,7 +136,6 @@ function parseRequest(raw: unknown[]): RequestClaims | null {
  * one `ob.version_unsupported`). A re-serialisation that is not byte-identical to the signed text is malformed.
  */
 export function decodeProof(header: string, expected: HopRole): DecodeResult {
-  const fail = (reason: ObReason): DecodeResult => ({ ok: false, reason });
   if (header.length > HEADER_MAX[expected]) return fail("ob.proof_oversize");
   if (header.length === 0 || header.trim() !== header || header.includes(",")) return fail("ob.proof_malformed");
   const parts = header.split(".");
