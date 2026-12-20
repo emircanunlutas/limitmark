@@ -8,6 +8,8 @@ import { X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
+import { Duplex, PassThrough } from "node:stream";
+import { buffer } from "node:stream/consumers";
 import { test } from "node:test";
 import tls from "node:tls";
 import { NONCE_HEADER } from "../defense/core/types";
@@ -109,30 +111,69 @@ test("finite closeout: real Plane and Boundary FINs wait for an in-flight read, 
 });
 
 test("serveOwnedResponse reports a response completed only after it was fully flushed to a slow reader", { timeout: 20_000 }, async t => {
-  const body = Buffer.alloc(16 * 1024 * 1024, 120);
+  // A loopback socket can accept the entire body before the client pauses. Keep the real HTTP parser
+  // and ServerResponse, but provide a bounded stream that cannot finish the write until we read it.
+  const input = new PassThrough();
+  const output = new PassThrough({ highWaterMark: 1024 });
+  const transport = Duplex.from({ readable: input, writable: output });
+  const body = Buffer.alloc(64 * 1024, 120);
   const terminals: boolean[] = [];
+  let response!: http.ServerResponse;
   let terminal!: () => void;
   const settled = new Promise<void>(resolve => { terminal = resolve; });
   const server = http.createServer((_req, res) => {
+    response = res;
     void serveOwnedResponse(res, async () => { res.writeHead(200, { "content-length": body.length }); res.end(body); }, () => {}, finished => {
       terminals.push(finished);
       terminal();
     });
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  t.after(() => { server.closeAllConnections(); server.close(); });
-  const reply = await new Promise<http.IncomingMessage>(resolve => http.get({ host: "127.0.0.1", port: (server.address() as AddressInfo).port, agent: false }, resolve));
-  reply.pause();
-  await pause(300);
+  t.after(() => { transport.destroy(); server.close(); });
+  server.emit("connection", transport);
+  const pending = once(output, "readable");
+  input.write("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  await pending;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(response.writableEnded, true);
+  assert.equal(response.writableFinished, false);
   assert.deepEqual(terminals, [], "the handler's work ended, but the response is still owned until it is disposed of");
-  let received = 0;
-  reply.on("data", (chunk: Buffer) => { received += chunk.length; });
-  reply.resume();
-  await once(reply, "end");
+  const received = await buffer(output);
   await settled;
-  assert.equal(received, body.length);
+  const separator = received.indexOf("\r\n\r\n");
+  assert.ok(separator >= 0);
+  assert.deepEqual(received.subarray(separator + 4), body);
+  assert.equal(response.writableFinished, true);
   assert.deepEqual(terminals, [true]);
+});
+
+test("serveOwnedResponse reports an ended response whose slow reader went away as not completed", { timeout: 20_000 }, async t => {
+  // Same bounded transport: the body cannot be flushed, then the connection is lost. Ended is not delivered.
+  const input = new PassThrough();
+  const output = new PassThrough({ highWaterMark: 1024 });
+  const transport = Duplex.from({ readable: input, writable: output });
+  const body = Buffer.alloc(64 * 1024, 120);
+  const terminals: boolean[] = [];
+  let response!: http.ServerResponse;
+  let terminal!: () => void;
+  const settled = new Promise<void>(resolve => { terminal = resolve; });
+  const server = http.createServer((_req, res) => {
+    response = res;
+    void serveOwnedResponse(res, async () => { res.writeHead(200, { "content-length": body.length }); res.end(body); }, () => {}, finished => {
+      terminals.push(finished);
+      terminal();
+    });
+  });
+  t.after(() => { transport.destroy(); server.close(); });
+  server.emit("connection", transport);
+  const pending = once(output, "readable");
+  input.write("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  await pending;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual([response.writableEnded, response.writableFinished, terminals.length], [true, false, 0]);
+  transport.destroy();
+  await settled;
+  assert.equal(response.writableFinished, false);
+  assert.deepEqual(terminals, [false]);
 });
 
 test("ingress offers an early receipt for an opted-in read and never for the inquiry POST", { timeout: 20_000 }, async t => {
