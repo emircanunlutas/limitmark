@@ -156,6 +156,27 @@ test("decoding is strict: non-canonical encodings, wrong shapes and every malfor
   assert.equal(decodeCanonicalB64("QQ", 2), null, "expected length is enforced");
 });
 
+test("proof UTF-8 is strict, retains a leading BOM, and does not affect the next decode", () => {
+  const { pb, ba } = issuePair();
+  for (const [role, proof] of [["pb", pb], ["ba", ba]] as const) {
+    const [payload, signature] = proof.header.split(".");
+    const bytes = Buffer.from(payload, "base64url");
+    const header = (value: Buffer) => value.toString("base64url") + "." + signature;
+    const malformed = { ok: false, reason: "ob.proof_malformed" };
+    const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+    assert.deepEqual(decodeProof(header(Buffer.concat([bom, bytes])), role), malformed);
+    // A real replacement character is valid UTF-8. Replacing an invalid byte by it would give the wrong reason.
+    assert.deepEqual(decodeProof(header(Buffer.from('["ba0-\ufffd"]')), role), { ok: false, reason: "ob.version_unsupported" });
+    for (const invalid of [[0x80], [0xc0, 0xaf], [0xed, 0xa0, 0x80], [0xf0, 0x9f, 0x98], [0xf4, 0x90, 0x80, 0x80]]) {
+      const bad = Buffer.concat([Buffer.from('["ba0-'), Buffer.from(invalid), Buffer.from('"]')]);
+      assert.deepEqual(decodeProof(header(bad), role), malformed);
+      const decoded = decodeProof(proof.header, role);
+      assert.ok(decoded.ok);
+      assert.deepEqual(decoded.value.payload, bytes);
+    }
+  }
+});
+
 test("window checks: kid, audience, lifetime shape, freshness, then the verifier-start fence, in that order", () => {
   const { pb } = issuePair();
   const decoded = decodeProof(pb.header, "pb");

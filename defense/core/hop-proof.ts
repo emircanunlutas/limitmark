@@ -14,8 +14,9 @@
  * defense/ that signs caller-chosen facts: test-only minting lives under lab/ and encodes independently. Key custody is the real control;
  * the capability check prevents accidental misuse and is pinned by a static test.
  *
- * Pure apart from the CSPRNG and the clock the caller passes in. Imports only node:crypto and its siblings.
+ * Pure apart from the CSPRNG and the clock the caller passes in. Imports only node:buffer, node:crypto and its siblings.
  */
+import { isUtf8 } from "node:buffer";
 import { createHash, createPrivateKey, createPublicKey, randomBytes, sign as edSign, verify as edVerify, type KeyObject } from "node:crypto";
 import type { ObReason } from "./types";
 import {
@@ -140,9 +141,13 @@ export function decodeProof(header: string, expected: HopRole): DecodeResult {
   const signature = decodeCanonicalB64(parts[1], 64);
   if (payload === null || signature === null) return fail("ob.proof_malformed");
   let text: string;
-  try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(payload); } catch { return fail("ob.proof_malformed"); }
   let parsed: unknown;
-  try { parsed = JSON.parse(text); } catch { return fail("ob.proof_malformed"); }
+  try {
+    // Reject invalid bytes before conversion can replace them. Preserve a leading BOM for the strict JSON check.
+    if (!isUtf8(payload)) return fail("ob.proof_malformed");
+    text = payload.toString("utf8");
+    parsed = JSON.parse(text);
+  } catch { return fail("ob.proof_malformed"); }
   if (!Array.isArray(parsed) || JSON.stringify(parsed) !== text) return fail("ob.proof_malformed");
   const roleString = parsed[0];
   if (roleString !== PB_ROLE && roleString !== BA_ROLE) return fail(isString(roleString) && roleString.startsWith("ba0-") ? "ob.version_unsupported" : "ob.proof_malformed");
