@@ -146,17 +146,31 @@ const PROOF_DECODING_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
   "defense/core/hop-proof.ts": "6eb35d907be20b647acb9ecf75330e87271bdcc16565317898fc92aa46919be5",
 };
 
+/**
+ * DC2012-F1 fenced-drain amendment (contract `producer-fence-v1` unchanged). A fenced FIN under continuous traffic must finish once every
+ * event emitted before the fence is acknowledged; the strict drain waited for channel quiescence, which sustained traffic never reaches.
+ * These two Boundary files add only: the delivery target captured in the same synchronous step as the fence, the fenced drain to that
+ * target, and the reply's optional `drainTarget` beside the finality report. An unfenced FIN (final shutdown, every finite composition) keeps
+ * the strict drain and carries no target. No signing, proof, replay, lifetime, routing, listener or admission rule changes. The prior pins
+ * remain above; the new bytes are pinned exactly, and the structural test below pins the amendment's shape.
+ */
+const FENCED_DRAIN_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
+  "defense/boundary/main.ts": "474c709e9c87ebe08e424d12eb6c1fe5e9fd68eb3689275b7f5582a4fc6f5e44",
+  "defense/boundary/protocol.ts": "eaed80cdd5928d09b985fc51d659b5c5f16e366a1a36195cf7f816cd67a8a9bc",
+};
+
 test("Slice-1/2 files retain exact baseline pins outside the explicitly pinned amendments", () => {
   for (const [file, expected] of Object.entries(BASELINE_SHA256)) {
-    const pinned = PROOF_DECODING_AMENDMENT_SHA256[file] ?? L1_FORM_SCAN_AMENDMENT_SHA256[file]
+    const pinned = FENCED_DRAIN_AMENDMENT_SHA256[file] ?? PROOF_DECODING_AMENDMENT_SHA256[file] ?? L1_FORM_SCAN_AMENDMENT_SHA256[file]
       ?? CANONICAL_PAIRS_AMENDMENT_SHA256[file] ?? L1_PARSING_AMENDMENT_SHA256[file]
       ?? REPLAY_STORAGE_AMENDMENT_SHA256[file] ?? PRESSURE_AMENDMENT_SHA256[file] ?? OWNERSHIP_SHA256[file] ?? TRANSPORT_AMENDMENT_SHA256[file] ?? PRIVATE_INQUIRY_AMENDMENT_SHA256[file] ?? READ_SCOPE_AMENDMENT_SHA256[file] ?? FINALITY_FENCE_AMENDMENT_SHA256[file] ?? CLOCK_SECURITY_AMENDMENT_SHA256[file] ?? expected;
     assert.equal(createHash("sha256").update(read(file)).digest("hex"), pinned, `${file} changed`);
   }
   for (const [file, expected] of Object.entries(OWNERSHIP_SHA256)) {
     assert.ok(file in BASELINE_SHA256 || file.startsWith("defense/transport/"));
-    assert.equal(createHash("sha256").update(read(file)).digest("hex"), expected, `${file} changed`);
+    assert.equal(createHash("sha256").update(read(file)).digest("hex"), FENCED_DRAIN_AMENDMENT_SHA256[file] ?? expected, `${file} changed`);
   }
+  for (const file of Object.keys(FENCED_DRAIN_AMENDMENT_SHA256)) assert.ok(file in FINALITY_FENCE_AMENDMENT_SHA256, `${file} amends a finality-fence pin`);
   for (const file of Object.keys(PRESSURE_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256);
   for (const file of Object.keys(L1_PARSING_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256);
   for (const file of Object.keys(CANONICAL_PAIRS_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256);
@@ -167,6 +181,17 @@ test("Slice-1/2 files retain exact baseline pins outside the explicitly pinned a
   for (const file of Object.keys(READ_SCOPE_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256, `${file} amends a baseline pin`);
   for (const file of Object.keys(TRANSPORT_AMENDMENT_SHA256)) assert.ok(file in PRIVATE_INQUIRY_AMENDMENT_SHA256);
   for (const file of Object.keys(PRIVATE_INQUIRY_AMENDMENT_SHA256)) assert.ok(file in READ_SCOPE_AMENDMENT_SHA256, `${file} amends a private browser pin`);
+});
+
+test("the fenced-drain amendment of the Boundary: target captured with the fence, strict drain kept for every unfenced FIN", () => {
+  const main = code("defense/boundary/main.ts");
+  // The target is taken synchronously right after the fence report, before any await, and only for a fenced FIN.
+  assert.match(main, /const report = fence === null \? null : finality\.fence\(fence\);\n\s*const target = report === null \? null : channel\.checkpointTarget\(\);\n/);
+  assert.match(main, /const drained = target === null \? await channel\.drain\(3_000\) : await channel\.drainThrough\(target, 3_000\);/);
+  assert.equal([...main.matchAll(/checkpointTarget\(/g)].length, 1);
+  assert.equal([...main.matchAll(/drainThrough\(/g)].length, 1);
+  assert.match(main, /\.\.\.\(report !== null && target !== null && \{ finality: report, drainTarget: target \}\)/, "the target travels only beside a finality report");
+  assert.match(code("defense/boundary/protocol.ts"), /finality\?: FinalityReport; drainTarget\?: DrainTarget \}/);
 });
 
 test("the evidence-finality amendment of the Boundary can only add unattributed refusals", () => {
