@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import http from "node:http";
 import net from "node:net";
+import path from "node:path";
 import { test } from "node:test";
 import {
-  EMPTY_BODY_SHA256, FORM_CONTENT_TYPE, REFUSED_HEADERS, buildApprovedRequest, canonicalValue, classifyHeader, isApprovedRequest, samePairs, scanHopHeaders, semanticWireHeaders,
-  type HeaderClass,
+  BOUND_HEADER_NAMES, EMPTY_BODY_SHA256, FORM_CONTENT_TYPE, REFUSED_HEADERS, buildApprovedRequest, canonicalValue, classifyHeader, isApprovedRequest, samePairs, scanHopHeaders, semanticWireHeaders,
+  type HeaderClass, type HeaderPair,
 } from "../defense/core/semantic-request";
 import type { LayerRequest } from "../defense/core/types";
 import { ALL_REJECT_REASONS, REJECT_REASONS, REJECT_STATUS, REJECT_STAGE, SEMANTIC_REJECT_REASONS, SPOOFABLE_HEADER_PATTERNS, isSpoofableHeader } from "../defense/core/types";
@@ -74,6 +76,70 @@ test("normalisation is exactly: lowercase names and trimmed ASCII whitespace. No
   assert.equal(canonicalValue("café"), null);
   assert.equal(canonicalValue("x".repeat(255))?.length, 255);
   assert.equal(canonicalValue("x".repeat(256)), null);
+});
+
+test("only edge SP and HTAB are trimmed, before representation and length checks", () => {
+  const text = "a" + " ".repeat(253) + "z";
+  for (const edge of ["", " ", "\t", " \t ".repeat(200)]) {
+    assert.equal(canonicalValue(edge + text + edge), text);
+    assert.equal(canonicalValue(edge + text + "x" + edge), null);
+    assert.equal(canonicalValue(edge), null);
+  }
+  for (const other of ["\r", "\n", "\v", "\f", "\u00a0", "\ufeff"]) {
+    assert.equal(canonicalValue(other + "host"), null);
+    assert.equal(canonicalValue("host" + other), null);
+  }
+  const framed = ["Host", " h\t", "Connection", "\tclose ", "Content-Length", " \t6  ", "Content-Type", FORM_CONTENT_TYPE];
+  const scan = scanHopHeaders(framed, "POST");
+  assert.equal(scan.violation, null);
+  assert.deepEqual(scan.contentLengths, ["6"]);
+  assert.deepEqual(scan.pairs, [["content-type", FORM_CONTENT_TYPE], ["host", "h"]]);
+});
+
+test("a long internal SP/HTAB run is rejected in linear time at the plane and at a hop (DC2012-F2 liveness bound)", () => {
+  // The value precedes any length bound, and at a hop any signature check. About 1 ms of work for the linear edge scan; the former
+  // suffix search /^[ \t]+|[ \t]+$/g needs minutes for this input, so the isolated child is killed at the generous deadline.
+  const source = path.join(__dirname, "..", "defense", "core", "semantic-request.ts");
+  const code = `
+    const s = require(${JSON.stringify(source)});
+    const value = "a" + " \\t".repeat(500000) + "b";
+    const request = { method: "GET", target: "/", headers: [["host", "limitmark.test"], ["origin", value]], bodyStatus: "none", body: null };
+    const built = s.buildApprovedRequest(request);
+    process.stdout.write(JSON.stringify([s.canonicalValue(value), built.ok ? "ok" : built.reason, s.scanHopHeaders(["host", "h", "origin", value], "GET").violation]));`;
+  const child = spawnSync(process.execPath, [...process.execArgv.filter(arg => !arg.startsWith("--test")), "-e", code], { encoding: "utf8", timeout: 30_000 });
+  assert.equal(child.signal, null, `the canonicaliser did not finish within 30 s: ${child.stderr}`);
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), [null, "a7.semantic_value_invalid", "ob.header_value_invalid"]);
+});
+
+test("canonical pairs keep lexical order at both hops and compare exact fields without normalisation", () => {
+  assert.deepEqual(BOUND_HEADER_NAMES, ["content-type", "host", "origin"]);
+  assert.ok(Object.isFrozen(BOUND_HEADER_NAMES));
+  const pairs: HeaderPair[] = [["content-type", FORM_CONTENT_TYPE], HOST, ["origin", 'https://Example.test/"quoted"\\value']];
+  const perms = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+  for (const order of perms) {
+    const headers: H = order.map(i => [pairs[i][0].toUpperCase(), pairs[i][1]]);
+    headers.push(["content-length", "6"]);
+    const built = buildApprovedRequest(post("name=A", headers));
+    assert.ok(built.ok);
+    assert.ok(Object.isFrozen(built.approved.pairs) && built.approved.pairs.every(Object.isFrozen));
+    const wire = scanHopHeaders(headers.flat(), "POST");
+    assert.equal(wire.violation, null);
+    assert.deepEqual(built.approved.pairs, pairs);
+    assert.deepEqual(wire.pairs, pairs);
+    assert.ok(samePairs(built.approved.pairs, wire.pairs));
+    assert.ok(samePairs(wire.pairs, built.approved.pairs));
+  }
+  const changes: HeaderPair[][] = [pairs.slice(1), [...pairs].reverse(), [...pairs, HOST]];
+  const extraField = [...HOST, "extra"] as unknown as HeaderPair;
+  changes.push(pairs.with(1, extraField));
+  for (const [i, [name, value]] of pairs.entries()) {
+    changes.push(pairs.with(i, [name.toUpperCase(), value]), pairs.with(i, [name, value + " "]));
+  }
+  for (const changed of changes) {
+    assert.equal(samePairs(pairs, changed), false);
+    assert.equal(samePairs(changed, pairs), false);
+  }
 });
 
 test("a duplicated bound header is refused, in any case and with any values: never merged, never first- or last-wins", () => {
