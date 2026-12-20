@@ -11,7 +11,7 @@
 import type { InquiryLabConfig, StagingInquiryConfig } from "./protected-inquiry";
 import { fork, type ChildProcess, type ForkOptions } from "node:child_process";
 import path from "node:path";
-import type { AppEvent, BoundaryEvent, EventFrame } from "../../defense/core/ledger";
+import type { AppEvent, BoundaryEvent, DrainTarget, EventFrame } from "../../defense/core/ledger";
 import type { FenceRequest, FinalityReport } from "../../defense/core/finality";
 import type { BoundaryFieldInit, BoundaryTick } from "../../defense/boundary/field-protocol";
 import type { AppFieldInit, AppTick } from "../../defense/origin/app-field-protocol";
@@ -111,7 +111,7 @@ class FieldChild<Frame extends EventFrame<BoundaryEvent> | EventFrame<AppEvent>,
 }
 
 type BoundaryFinMessage = Extract<BoundaryMessage, { type: "fin_result" }>;
-type AppFinMessage = Extract<AppMessage, { type: "fin_result" }> & { finality?: FinalityReport };
+type AppFinMessage = Extract<AppMessage, { type: "fin_result" }> & { finality?: FinalityReport; drainTarget?: DrainTarget };
 
 export class FieldBoundaryProcess extends FieldChild<EventFrame<BoundaryEvent>, BoundaryFinMessage, BoundaryTick> {
   static start(collector: CollectorSink, init: Omit<BoundaryInit, "type"> & { telemetry: { tickMs: number } }, onTick: (tick: BoundaryTick) => void, timeoutMs = 20_000): Promise<FieldBoundaryProcess> {
@@ -151,7 +151,10 @@ export class ChainBoundaryProcess extends FieldChild<EventFrame<BoundaryEvent>, 
   static start(collector: CollectorSink, init: Omit<BoundaryInit, "type">, timeoutMs = 20_000): Promise<ChainBoundaryProcess> {
     const hooks: Hooks<EventFrame<BoundaryEvent>, BoundaryFinMessage, never> = {
       frame: (frame) => collector.ingestBoundaryFrame(frame),
-      fin: (fin) => collector.boundaryFinished({ drained: fin.drained, channel: fin.channel, stats: fin.stats, ...(fin.finality !== undefined && { finality: fin.finality }) }),
+      fin: (fin) => collector.boundaryFinished({
+        drained: fin.drained, channel: fin.channel, stats: fin.stats,
+        ...(fin.finality !== undefined && { finality: fin.finality }), ...(fin.drainTarget !== undefined && { drainTarget: fin.drainTarget }),
+      }),
       exited: (detail) => collector.boundaryExited(detail),
       tick: () => undefined,
     };
@@ -167,7 +170,10 @@ export class NextAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMessa
     if (appSlot && inquiry) throw new Error("Isolated app placement supports the private read deployment");
     const hooks: Hooks<EventFrame<AppEvent>, AppFinMessage, never> = {
       frame: (frame) => collector.ingestAppFrame(frame),
-      fin: (fin) => collector.appFinished({ drained: fin.drained, channel: fin.channel, stats: fin.stats, ...(fin.finality !== undefined && { finality: fin.finality }) }),
+      fin: (fin) => collector.appFinished({
+        drained: fin.drained, channel: fin.channel, stats: fin.stats,
+        ...(fin.finality !== undefined && { finality: fin.finality }), ...(fin.drainTarget !== undefined && { drainTarget: fin.drainTarget }),
+      }),
       exited: (detail) => collector.appExited(detail),
       tick: () => undefined,
     };

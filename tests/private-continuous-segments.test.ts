@@ -916,3 +916,114 @@ test("continuous validation yields to ingress and includes anomalies arriving mi
   assert.equal(result.anomalies[0].detail, "during validation");
   assert.deepEqual(result, collector.finalize({ streams: false }));
 });
+
+// ---- DC2012-F1: a fenced checkpoint with a captured delivery target, while later activity continues
+
+/**
+ * Segment 1 holds requests 1-2 (plane seq 1..8). Request 3 (seq 9..12) closes it and opens segment 2, before the fence. Request 4
+ * (seq 13..16) arrives AFTER segment 1's fence instant (inside the checkpoint, before the answers): later activity. Segment 1's answer
+ * reports the Plane's delivery target as of the fence instant, seq 12. All 16 were received here, but the Plane has seen only `planeAcked`
+ * acknowledged.
+ * `target` overrides the reported target (null: none reported).
+ */
+function fencedWithLaterActivity(options: {
+  planeAcked: number; target?: Record<string, unknown> | null;
+  /** Replaces one stream's channel stats in segment 1's answer, as a faulty or hostile producer could over IPC. */
+  forge?: { stream: "plane" | "boundary" | "app"; channel: (real: ChannelStats) => unknown; withTarget: boolean };
+}) {
+  const h: ReturnType<typeof harness> = harness({
+    limits: { maxRecords: 2 },
+    checkpoint: ({ router, call, fence, channel, sent, producers }) => {
+      const first = call === 1;
+      if (first) assert.ok(h.refused().receipt, "later activity is admitted while segment 1 is being fenced");
+      const target = first ? (options.target === undefined ? { lastSeq: 12, dropped: 0, count: 12 } : options.target) : { lastSeq: sent.plane, dropped: 0, count: sent.plane };
+      const acked = first ? options.planeAcked : sent.plane;
+      const real = { plane: { ...channel(sent.plane), received: acked, unacknowledged: sent.plane - acked }, boundary: channel(sent.boundary), app: channel(sent.app) };
+      const forged = first && options.forge ? options.forge : null;
+      const stats = (stream: keyof typeof real) => (forged?.stream === stream ? forged.channel(real[stream]) : real[stream]) as ChannelStats;
+      const targetOf = (stream: "boundary" | "app") =>
+        forged?.stream === stream && forged.withTarget ? { drainTarget: { lastSeq: sent[stream], dropped: 0, count: sent[stream] } as never } : {};
+      router.planeFinished({
+        drained: true, channel: stats("plane"), advisory: {} as never,
+        finality: producers.plane.fence(fence), ...(target !== null && !(forged?.stream === "plane" && !forged.withTarget) && { drainTarget: target as never }),
+      });
+      router.boundaryFinished({ drained: true, channel: stats("boundary"), stats: { clockStepMs: 0 } as never, finality: producers.boundary.fence(fence), ...targetOf("boundary") });
+      router.appFinished({
+        drained: true, channel: stats("app"), stats: { counters: { stateMutations: 0 }, guard: { clockStepMs: 0 } } as never, finality: producers.app.fence(fence), ...targetOf("app"),
+      });
+    },
+  });
+  return h;
+}
+
+async function runTwoSegments(h: ReturnType<typeof harness>) {
+  h.router.start();
+  h.refused(); // segment 1: plane seq 1..4
+  h.refused(); // segment 1: seq 5..8
+  h.refused(); // closes segment 1 at maxRecords; segment 2: seq 9..12, emitted before the fence. Request 4 follows inside the checkpoint.
+  await until(() => h.checkpoints >= 1 && (h.summaries().length >= 1 || h.failures.length > 0));
+  await h.router.shutdown("operator");
+  return h.summaries();
+}
+
+test("F1: a fenced checkpoint is final and complete once its earlier events are acknowledged, though later events are still unacknowledged", async () => {
+  const h = fencedWithLaterActivity({ planeAcked: 12 });
+  try {
+    const [one, two] = await runTwoSegments(h);
+    assert.equal(h.failures.length, 0, h.failures.join("; "));
+    assert.deepEqual([one.complete, one.drained, one.finality.established, one.anomalyTotal], [true, true, true, 0]);
+    assert.deepEqual([two.complete, two.finality.established, two.requests], [true, true, 2]);
+    assert.equal(h.sent.plane, 16, "the later request's events were emitted and received during segment 1's checkpoint");
+  } finally { h.cleanup(); }
+});
+
+test("F1 control: the same answer without a delivery target is still refused as pending (quiescence remains the only target-free proof)", async () => {
+  const h = fencedWithLaterActivity({ planeAcked: 12, target: null });
+  try {
+    const [one] = await runTwoSegments(h);
+    assert.ok(h.failures.some(detail => detail.includes("drained checkpoint with pending events")), h.failures.join("; "));
+    assert.equal(one.complete, false);
+    assert.ok(one.anomalyCodes.includes("event_channel_loss"));
+  } finally { h.cleanup(); }
+});
+
+for (const [name, acked, target, expected] of [
+  ["an earlier event not yet acknowledged (premature success)", 11, undefined, "before its earlier events arrived"],
+  ["a target beyond what the producer emitted", 16, { lastSeq: 17, dropped: 0, count: 17 }, "invalid delivery target"],
+  ["an internally inconsistent target", 16, { lastSeq: 12, dropped: 0, count: 11 }, "invalid delivery target"],
+  ["a target that hides drops", 16, { lastSeq: 12, dropped: 1, count: 11 }, "invalid delivery target"],
+  ["a malformed target", 16, { lastSeq: "12", dropped: 0, count: 12 }, "invalid delivery target"],
+  ["a stale target below what the router received before the fence", 16, { lastSeq: 8, dropped: 0, count: 8 }, "older than events received before the fence"],
+] as const) {
+  test(`F1 negative: a drained fence answer with ${name} fails closed`, async () => {
+    const h = fencedWithLaterActivity({ planeAcked: acked, target: target as Record<string, unknown> | undefined });
+    try {
+      const [one] = await runTwoSegments(h);
+      assert.ok(h.failures.some(detail => detail.includes(expected)), `${name}: ${h.failures.join("; ")}`);
+      assert.equal(one.complete, false);
+      assert.ok(one.anomalyCodes.includes("event_channel_loss"));
+    } finally { h.cleanup(); }
+  });
+}
+
+const FORGED_CHANNELS: readonly [string, (real: ChannelStats) => unknown][] = [
+  ["received omitted", real => ({ ...real, received: undefined })],
+  ["received as text", real => ({ ...real, received: String(real.received) })],
+  ["received above sent, later work queued", real => ({ ...real, received: real.sent + 1, queued: 2, emitted: real.emitted + 2, lastSeq: real.lastSeq + 2 })],
+  ["unacknowledged inconsistent with sent and received", real => ({ ...real, unacknowledged: real.unacknowledged + 1 })],
+  ["lastSeq inconsistent with emitted", real => ({ ...real, lastSeq: real.lastSeq + 1 })],
+];
+for (const stream of ["plane", "boundary", "app"] as const) {
+  for (const withTarget of [true, false]) {
+    for (const [name, forge] of FORGED_CHANNELS) {
+      test(`F1 negative: ${stream} channel stats with ${name} fail closed (${withTarget ? "with" : "without"} a delivery target)`, async () => {
+        const h = fencedWithLaterActivity({ planeAcked: 12, forge: { stream, channel: forge, withTarget } });
+        try {
+          const [one] = await runTwoSegments(h);
+          assert.ok(h.failures.some(detail => detail.includes(`${stream} reported malformed or inconsistent channel counters`)), h.failures.join("; "));
+          assert.equal(one.complete, false);
+        } finally { h.cleanup(); }
+      });
+    }
+  }
+}

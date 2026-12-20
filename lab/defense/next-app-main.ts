@@ -6,7 +6,7 @@ import next from "next";
 import { RequestOwners, serveOwnedResponse } from "../../defense/transport/request-owner";
 import { importPublicKey } from "../../defense/core/hop-proof";
 import { APP_FINALITY_KINDS, ProducerFinality, parseFence, type FinalityReport } from "../../defense/core/finality";
-import { BoundedEventChannel, type AppEvent } from "../../defense/core/ledger";
+import { BoundedEventChannel, type AppEvent, type DrainTarget } from "../../defense/core/ledger";
 import { readMeasurementTag } from "../../defense/core/semantic-request";
 import { OUTCOME_HEADER, type ObReason } from "../../defense/core/types";
 import { createAppGuard } from "../../defense/origin/app-guard";
@@ -18,7 +18,7 @@ import { MUTATION_TARGET } from "../../defense/core/lanes";
 
 /** A fin may carry an evidence-finality fence (defense/core/finality.ts); the reply then carries its report. */
 type Control = Exclude<AppControl, { type: "fault" } | { type: "fin" }> | { type: "fin"; fence?: unknown };
-type Message = AppMessage | (Extract<AppMessage, { type: "fin_result" }> & { finality: FinalityReport });
+type Message = AppMessage | (Extract<AppMessage, { type: "fin_result" }> & { finality: FinalityReport; drainTarget: DrainTarget });
 
 
 function empty(res: http.ServerResponse, status: number, refused = false): void {
@@ -158,13 +158,15 @@ async function start(init: AppInit & { inquiry?: InquiryLabConfig | StagingInqui
     port: appSocket ? 0 : (server.address() as AddressInfo).port,
     acknowledge: (received: number) => channel.acknowledge(received),
     async finish(rawFence: unknown) {
-      // The fence is applied and reported at the instant the message is handled; the drain then delivers every earlier event first.
+      // The fence is applied and reported at the instant the message is handled, and the delivery target is captured in the same
+      // synchronous step: the fenced drain then delivers every earlier event first while later activity continues.
       const fence = parseFence(rawFence);
       const report = fence === null ? null : finality.fence(fence);
+      const target = report === null ? null : channel.checkpointTarget();
       if (rawFence === undefined) await owners.drain();
-      const drained = await channel.drain(3_000);
+      const drained = target === null ? await channel.drain(3_000) : await channel.drainThrough(target, 3_000);
       const stats = { counters, served, guard: guardStats() };
-      send(report === null ? { type: "fin_result", drained, channel: channel.stats(), stats } : { type: "fin_result", drained, channel: channel.stats(), stats, finality: report });
+      send(report === null || target === null ? { type: "fin_result", drained, channel: channel.stats(), stats } : { type: "fin_result", drained, channel: channel.stats(), stats, finality: report, drainTarget: target });
     },
     async close() {
       const closed = new Promise<void>((resolve) => server.close(() => resolve()));

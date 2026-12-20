@@ -5,7 +5,7 @@
  * Key material: the Boundary receives K_P's PUBLIC half (to verify the Plane's proof) and K_B's PRIVATE half (to issue the App proof). It
  * never receives K_P's private half. Delivered over IPC only: never env, argv, a file, a log or evidence.
  */
-import type { BoundaryEvent, ChannelOptions, ChannelStats, EventFrame, EgressErrorKind } from "../core/ledger";
+import type { BoundaryEvent, ChannelOptions, ChannelStats, DrainTarget, EventFrame, EgressErrorKind } from "../core/ledger";
 import type { FenceRequest, FinalityReport } from "../core/finality";
 import type { ReplayStats } from "../core/replay-guard";
 import type { ObReason } from "../core/types";
@@ -64,6 +64,6 @@ export type BoundaryStats = {
 export type BoundaryMessage =
   | { type: "ready"; port: number }
   | EventFrame<BoundaryEvent>
-  | { type: "fin_result"; drained: boolean; channel: ChannelStats; stats: BoundaryStats; finality?: FinalityReport };
+  | { type: "fin_result"; drained: boolean; channel: ChannelStats; stats: BoundaryStats; finality?: FinalityReport; drainTarget?: DrainTarget };
 
 export type { ObReason };

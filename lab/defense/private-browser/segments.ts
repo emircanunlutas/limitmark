@@ -15,7 +15,8 @@
  *  - Sealing, one segment at a time, in order: wait for the segment's requests at the ingress (bounded by `settleMs`), then FENCE the
  *    segment at every producer (a FIN that carries the fence; the processes keep serving). Each producer, at that instant, starts
  *    refusing every later arrival of the segment's requests before processing them and reports how many of them it is still
- *    processing; its queue drain then delivers every earlier event. The fence is retried (bounded by `finalityMs`) until no producer
+ *    processing; it captures its channel's delivery target at the same instant, and its drain then delivers every earlier event while
+ *    later events keep flowing (defense/core/ledger.ts `drainThrough`). The fence is retried (bounded by `finalityMs`) until no producer
  *    and not the ingress has a request of the segment in progress.
  *  - FINALITY of segment k is established when every producer answered the fence for k with a matching report, drained, and nothing of
  *    k in progress, and the ingress has nothing of k in flight. Then no event can ever again be attributed to a request of k under the
@@ -33,7 +34,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { FINALITY_CONTRACT, nonceSegment, parseFinalityReport, segmentNonce, type FenceRequest, type FinalityReport } from "../../../defense/core/finality";
-import type { AnomalyCode, AppEvent, BoundaryEvent, ClientResultKind, EventFrame, PlaneEvent } from "../../../defense/core/ledger";
+import { channelStatsConsistent, parseDrainTarget, type AnomalyCode, type AppEvent, type BoundaryEvent, type ClientResultKind, type EventFrame, type PlaneEvent } from "../../../defense/core/ledger";
 import { assertEvidenceSafe } from "../../evidence/redact";
 import { Collector, DEFAULT_COLLECTOR_LIMITS, type AppFin, type BoundaryFin, type CollectorSink, type PlaneFin, type RequestMeta } from "../collector";
 import type { IngressCounts, IngressLedger } from "./ingress";
@@ -85,6 +86,11 @@ const SOURCE = { plane: "p", boundary: "b", app: "a", ingress: "h" } as const;
 class StreamWatch<F extends { drained: boolean; channel: { emitted: number; dropped: number; sent: number; queued: number }; finality?: FinalityReport }> {
   received = 0;
   lastSeq = 0;
+  /**
+   * What had arrived here when the current fence was issued. Every such event was emitted before the producer handled the fence (one
+   * ordered channel each way), so a delivery target below it is stale or forged.
+   */
+  fenceFloor = { received: 0, lastSeq: 0 };
   /** Highest cumulative drop count already recorded as an anomaly. */
   droppedAccounted = 0;
   /** Highest cumulative fenced-arrival and violation counts already accounted. */
@@ -568,7 +574,10 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
       for (;;) {
         attempts++;
         const fence: FenceRequest = { segment: segment.seq, id: ++this.fenceIds };
-        for (const watch of Object.values(this.streams)) watch.checkpoint = null;
+        for (const watch of Object.values(this.streams)) {
+          watch.checkpoint = null;
+          watch.fenceFloor = { received: watch.received, lastSeq: watch.lastSeq };
+        }
         this.checkpointActive = true;
         try {
           await this.options.checkpoint(limits.checkpointMs, fence);
@@ -719,18 +728,53 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
     }
     const channel = point.fin.channel;
     if (!point.fin.drained && !retryUndrained) record(codes.loss, `${watch.name} could not drain its queue at the checkpoint`);
+    if (!channelStatsConsistent(channel)) {
+      // Malformed or self-contradictory counters prove nothing about delivery, whether a delivery target or quiescence is claimed.
+      record(codes.loss, `${watch.name} reported malformed or inconsistent channel counters at the checkpoint`);
+    } else {
+      this.checkDelivery(watch, point, record);
+    }
+    // The finality report must answer exactly this fence. Anything else (missing, another contract, another segment or attempt, a
+    // malformed counters, a watermark below the fence, an overflowed table) means the producer cannot vouch for the segment: fail closed.
+    this.checkFinality(watch, point, fence, record);
+  }
+
+  /** Delivery checks on counters already validated by channelStatsConsistent. */
+  private checkDelivery<F extends PlaneFin | BoundaryFin | AppFin>(watch: StreamWatch<F>, point: NonNullable<StreamWatch<F>["checkpoint"]>,
+    record: (code: AnomalyCode, detail: string) => void): void {
+    const codes = CODES[watch.name];
+    const channel = point.fin.channel;
     if (channel.dropped > watch.droppedAccounted) {
       record(codes.loss, `${watch.name} dropped ${channel.dropped - watch.droppedAccounted} events`);
       watch.droppedAccounted = channel.dropped;
     }
     if (channel.sent !== point.received) record(codes.loss, `${watch.name} sent ${channel.sent}, router received ${point.received}`);
-    if (channel.emitted !== channel.sent + channel.queued + channel.dropped) record(codes.loss, `${watch.name} counters disagree at the checkpoint`);
     if (channel.dropped === 0 && point.lastSeq !== channel.sent) record(codes.loss, `${watch.name} last seq ${point.lastSeq}, sent ${channel.sent}`);
-    if (point.fin.drained && (channel.queued !== 0 || channel.unacknowledged !== 0 || channel.received !== channel.sent)) {
-      record(codes.loss, `${watch.name} reports a drained checkpoint with pending events`);
+    if (point.fin.drained) {
+      const pending = channel.queued !== 0 || channel.unacknowledged !== 0 || channel.received !== channel.sent;
+      if (point.fin.drainTarget === undefined) {
+        // No delivery target: only a quiescent channel can prove that every event before the fence arrived.
+        if (pending) record(codes.loss, `${watch.name} reports a drained checkpoint with pending events`);
+      } else {
+        // A fenced drain: every event emitted before the fence instant must have been acknowledged by the producer AND received here.
+        // FIFO order then places every event still queued or unacknowledged after the fence, so later activity may continue.
+        // A drop is already recorded as loss above, so the sequence bound is needed (and exact) only for a drop-free stream.
+        const target = parseDrainTarget(point.fin.drainTarget);
+        if (target === null || target.lastSeq > channel.lastSeq || target.dropped > channel.dropped || target.count > channel.sent + channel.queued) {
+          record(codes.loss, `${watch.name} answered the fence with an invalid delivery target`);
+        } else if (target.lastSeq < watch.fenceFloor.lastSeq || target.count < watch.fenceFloor.received) {
+          record(codes.loss, `${watch.name} answered the fence with a delivery target older than events received before the fence`);
+        } else if (channel.received < target.count) {
+          // The router's own receipt needs no separate test: with consistent stats count <= received <= sent, and sent equal to what
+          // the router received (and lastSeq to sent when drop-free) is checked unconditionally above.
+          record(codes.loss, `${watch.name} reports a drained checkpoint before its earlier events arrived`);
+        }
+      }
     }
-    // The finality report must answer exactly this fence. Anything else (missing, another contract, another segment or attempt, a
-    // malformed counters, a watermark below the fence, an overflowed table) means the producer cannot vouch for the segment: fail closed.
+  }
+
+  private checkFinality<F extends PlaneFin | BoundaryFin | AppFin>(watch: StreamWatch<F>, point: NonNullable<StreamWatch<F>["checkpoint"]>,
+    fence: FenceRequest, record: (code: AnomalyCode, detail: string) => void): void {
     const report = parseFinalityReport(point.fin.finality);
     if (!report || report.segment !== fence.segment || report.id !== fence.id) {
       record("producer_not_final", `${watch.name} answered the fence without a matching finality report`);

@@ -128,11 +128,13 @@ export function startPlane(deps: PlaneRuntimeDeps = {}): PlaneRuntimeHandle {
       } else if (raw.type === "close_ingress" && front) {
         send({ type: "ingress_closed", closed: front.closeIngress() });
       } else if (raw.type === "fin" && channel && front && gate && stage) {
-        // The fence is applied and reported at the instant the message is handled; the drain then delivers every earlier event first.
+        // The fence is applied and reported at the instant the message is handled, and the delivery target is captured in the same
+        // synchronous step: the fenced drain then delivers every earlier event first while later activity continues.
         const fence = parseFence(raw.fence);
         const report = fence === null ? null : finality.fence(fence);
+        const target = report === null ? null : channel.checkpointTarget();
         if (raw.fence === undefined) await front.drainPrivate();
-        const drained = await channel.drain(3_000);
+        const drained = target === null ? await channel.drain(3_000) : await channel.drainThrough(target, 3_000);
         if (ticks) { try { send(ticks.next(true)); } catch { /* see above */ } }
         rssMax = Math.max(rssMax, process.memoryUsage.rss());
         const cpu = process.cpuUsage();
@@ -142,7 +144,7 @@ export function startPlane(deps: PlaneRuntimeDeps = {}): PlaneRuntimeHandle {
           front: front.stats(), composer: front.layerComposerStats(), l1: gate.stats(), hop: front.hopStats(),
           l2: stage.stats(), overrideInjected: deps.verdictOverride !== undefined, channelNow: channel.stats(),
         };
-        send({ type: "fin_result", drained, channel: channel.stats(), advisory, ...(report !== null && { finality: report }) });
+        send({ type: "fin_result", drained, channel: channel.stats(), advisory, ...(report !== null && target !== null && { finality: report, drainTarget: target }) });
       } else if (raw.type === "stop") {
         if (tickTimer) clearInterval(tickTimer);
         await front?.close();
