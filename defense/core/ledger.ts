@@ -85,6 +85,8 @@ export type PlaneEvent = {
   dt?: number;
   lvl?: number;
   lseq?: number;
+  /** Global ordinal of one policy operation in a finite multi-process run. */
+  policySeq?: number;
   /** PERMANENT label on a verdict a harness-only override delivered instead of the layer's own. Absent means natural. */
   basis?: "simulated";
   /** The verdict the layer actually computed (the shadow), on a simulated verdict. */

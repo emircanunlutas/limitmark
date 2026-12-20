@@ -8,8 +8,16 @@ import type { EnrollSkipReason } from "./enrollment";
 import type { LayerRequest } from "./types";
 
 export type EnrollmentEvent =
-  | { kind: "L2_ENROLLED"; creditTag: string; fill: [active: number, previous: number] }
-  | { kind: "L2_ENROLL_SKIPPED"; skipReason: EnrollSkipReason };
+  | { kind: "L2_ENROLLED"; creditTag: string; fill: [active: number, previous: number]; policySeq?: number }
+  | { kind: "L2_ENROLL_SKIPPED"; skipReason: EnrollSkipReason; policySeq?: number };
+
+/** Startup-only authority for finite private workers. Each operation completes synchronously or terminates the worker. */
+export interface FiniteLanesPort {
+  decide(cls: "mutation" | "unknown", token: string | null): LaneDecision;
+  record(decision: LaneDecision): LaneDecision;
+  enroll(token: string): EnrollmentEvent;
+  fatal(): never;
+}
 
 /**
  * One render's enrollment observation: created per forwarded request, single-use, and never selected by anything the client sent.

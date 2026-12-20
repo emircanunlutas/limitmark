@@ -14,7 +14,7 @@ export class JourneyLanesLayer implements Layer {
   readonly id = "a7.journey-lanes" as const;
   private readonly made = new WeakMap<LayerRequest, LaneDecision>();
 
-  constructor(private readonly lanes: JourneyLanes) {}
+  constructor(private readonly lanes: Pick<JourneyLanes, "decide">) {}
 
   evaluate(request: LayerRequest): LayerVerdict {
     const decision = this.lanes.decide(request);

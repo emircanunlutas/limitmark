@@ -51,6 +51,8 @@ export type LaneDecision = {
   class: OperationClass;
   lane: Lane2 | null;
   outcome: L2Outcome;
+  /** Finite shared policy only. Orders enrollment and stateful decisions across producers. */
+  policySeq?: number;
   shedReason?: ShedReason;
   errorKind?: L2ErrorKind;
   /** 16-character tag of the keyed credit digest, on a credited decision only. */
@@ -94,6 +96,18 @@ export function failureDecision(cls: OperationClass, failure: L2Failure): LaneDe
   if (cls === "open") return { class: "open", lane: "open", outcome: "degraded" };
   if (failure === "saturation") return { class: cls, lane: null, outcome: "shed", shedReason: "evaluator_saturation" };
   return { class: cls, lane: null, outcome: "error", errorKind: failure };
+}
+
+/** Keep the exact non-refundable bucket action when the composer discards a completed decision. */
+export function discardedDecision(cls: OperationClass, failure: Exclude<L2Failure, "saturation">, made?: LaneDecision): LaneDecision {
+  const decision = failureDecision(cls, failure);
+  if (!made) return decision;
+  const lane = made.lane;
+  if (lane !== "credited" && lane !== "unverified") return decision;
+  const action = { dt: made.dt, lvl: made.lvl, lseq: made.lseq, ...(made.policySeq !== undefined && { policySeq: made.policySeq }) };
+  if (made.outcome === "admitted") return { ...decision, spent: lane, ...action };
+  if (made.outcome === "shed") return { ...decision, touched: lane, ...action, ...(made.held && { held: true }) };
+  return decision;
 }
 
 // ---------------------------------------------------------------------------
@@ -383,7 +397,19 @@ export class JourneyLanes {
   decide(request: LayerRequest): LaneDecision {
     const cls = this.classOf(request.method, request.target);
     if (cls === "open") return { class: "open", lane: "open", outcome: "admitted" };
+    return this.decideStateful(cls, request);
+  }
 
+  /** The same policy for a finite Plane's projection after its exact class and token checks. */
+  decideProjected(cls: "mutation" | "unknown", token: string | null): LaneDecision {
+    if ((cls !== "mutation" && cls !== "unknown") ||
+        (token !== null && (cls !== "mutation" || typeof token !== "string" || !TOKEN_VALUE.test(token)))) {
+      throw new Error("Invalid stateful operation");
+    }
+    return this.decideStateful(cls, token);
+  }
+
+  private decideStateful(cls: "mutation" | "unknown", input: LayerRequest | string | null): LaneDecision {
     // --- classify: credited only for a mutation whose token is a genuine-looking member with uses left
     const epoch = this.filter.advance();
     this.ledger.maybePurge(epoch);
@@ -391,7 +417,7 @@ export class JourneyLanes {
     let key = "";
     let used: number | undefined;
     if (cls === "mutation") {
-      const token = extractSubmissionToken(request);
+      const token = typeof input === "string" || input === null ? input : extractSubmissionToken(input);
       if (token !== null) {
         digest = this.filter.digest(token);
         if (this.filter.has(digest)) { key = digest.toString("base64url"); used = this.ledger.committed(key, epoch); }

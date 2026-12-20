@@ -23,6 +23,8 @@ import { ShapeGate } from "../layers/a7-shape-gate";
 import { StaticAssetGate, validateStaticAssets } from "../layers/a7-static-assets";
 import { createFront, type Front, type HopIssuer } from "./front";
 import { L2Stage } from "./l2-stage";
+import type { FiniteLanesPort } from "../core/l2-port";
+import type { FiniteScope } from "../core/finite-scope";
 import type { PlaneL2Advisory, PlaneL2Init, PlaneTickData } from "./l2-protocol";
 import type { PlaneMessage } from "./protocol";
 import { SemanticGate } from "./semantic-gate";
@@ -30,6 +32,8 @@ import { SemanticGate } from "./semantic-gate";
 export const MAX_RESPONSE_BYTES = 1_048_576;
 
 export type PlaneRuntimeDeps = {
+  /** A finite private chain binds the policy owner before the listener exists. */
+  finite?: { scope: FiniteScope; lanes: FiniteLanesPort; maxConnections: number; privateReadSockets: number };
   /** Harness-only: wraps the L1 composite (a fault wrapper). The normal entry passes nothing. */
   wrapL1?: (layer: Layer) => Layer;
   /** Harness-only: wraps the layer the L2 composer runs (a fault wrapper). The normal entry passes nothing. */
@@ -76,6 +80,9 @@ export function startPlane(deps: PlaneRuntimeDeps = {}): PlaneRuntimeHandle {
         gate = new ShapeGate();
         // Browser delivery: exact static assets wrap the unchanged shape gate. Throws (the init fails closed, before any listener exists)
         // when the list is not an exact, valid set. Absent, the composition is exactly the shape gate under the semantic gate.
+        if (deps.finite && (raw.ingress || raw.localOpenReads || !raw.privateReadPool || deps.wrapL1 || deps.wrapL2 || deps.verdictOverride)) {
+          throw new Error("Expected a finite isolated composition");
+        }
         const assets = raw.assets ?? [];
         const openAssets = validateStaticAssets(assets);
         if (raw.authorizationPage !== undefined && raw.authorizationPage !== true) throw new Error("invalid authorization page opt-in");
@@ -99,9 +106,11 @@ export function startPlane(deps: PlaneRuntimeDeps = {}): PlaneRuntimeHandle {
           maxUses: raw.l2.maxUses, ledgerCapacity: raw.l2.ledgerCapacity, mono: () => performance.now(), key: randomBytes(32), openAssets, authorizationPage: raw.authorizationPage,
         });
         stage = new L2Stage(lanes, {
+          finiteLanes: deps.finite?.lanes,
           composer: raw.l2.stage, wrapLayer: deps.wrapL2, maxResponseBytes: MAX_RESPONSE_BYTES, localOpenReads: raw.localOpenReads,
         });
         front = createFront({
+          finiteScope: deps.finite?.scope, maxConnections: deps.finite?.maxConnections, privateReadSockets: deps.finite?.privateReadSockets,
           upstream: { host: "127.0.0.1", port: raw.upstreamPort }, emit: (event) => { finality.observe(event); return ch.emit(event); }, admit: (nonce) => finality.admit(nonce), layer: l1, hop, l2: stage, verdictOverride: deps.verdictOverride,
           composer: raw.composer, bodyDeadlineMs: raw.bodyDeadlineMs, egressTimeoutMs: raw.egressTimeoutMs, maxResponseBytes: MAX_RESPONSE_BYTES, ingress: raw.ingress, privateInquiryKey: raw.privateInquiryKey, privateReadPool: raw.privateReadPool,
         });
