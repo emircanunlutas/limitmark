@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import path from "node:path";
 import { test } from "node:test";
 import {
   BOUND_HEADER_NAMES, EMPTY_BODY_SHA256, FORM_CONTENT_TYPE, REFUSED_HEADERS, buildApprovedRequest, canonicalValue, classifyHeader, isApprovedRequest, samePairs, scanHopHeaders, semanticWireHeaders,
@@ -92,6 +95,51 @@ test("only edge SP and HTAB are trimmed, before representation and length checks
   assert.equal(scan.violation, null);
   assert.deepEqual(scan.contentLengths, ["6"]);
   assert.deepEqual(scan.pairs, [["content-type", FORM_CONTENT_TYPE], ["host", "h"]]);
+});
+
+/** True when `body` (a regex source) has a `|` outside every group and class: an alternative that may match anywhere. */
+function hasTopLevelAlternation(body: string): boolean {
+  let depth = 0, inClass = false;
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (c === "\\") { i++; continue; }
+    if (inClass) { if (c === "]") inClass = false; continue; }
+    if (c === "[") inClass = true;
+    else if (c === "(") depth++;
+    else if (c === ")") depth--;
+    else if (c === "|" && depth === 0) return true;
+  }
+  return false;
+}
+
+test("pre-authentication canonicalisation uses only whole-string anchored patterns (DC2012-F2 static guard)", () => {
+  // An unanchored alternative such as /[ \t]+$/ is retried at every start position: quadratic in an internal whitespace run,
+  // before any length bound and before the hop signature is checked.
+  for (const file of ["defense/core/semantic-request.ts", "defense/core/hop-proof.ts"]) {
+    const code = readFileSync(path.join(__dirname, "..", file), "utf8");
+    assert.doesNotMatch(code, /new RegExp\(/, file);
+    const literals = [...code.matchAll(/(?:[=(,:]|return)\s*\/((?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n[])+)\/([dgimsuvy]*)/g)].map(m => m[1]);
+    assert.ok(literals.length >= 4, `${file}: found ${literals.length} regex literals`);
+    for (const body of literals) {
+      assert.ok(body.startsWith("^") && body.endsWith("$") && !body.endsWith("\\$"), `${file}: /${body}/ is not anchored at both ends`);
+      assert.equal(hasTopLevelAlternation(body), false, `${file}: /${body}/ has a top-level alternative`);
+    }
+  }
+});
+
+test("a long internal SP/HTAB run is rejected in linear time at the plane and at a hop (DC2012-F2 liveness bound)", () => {
+  // About 1 ms of work for the linear edge scan; the former suffix search needs minutes for this input, so the child is killed.
+  const source = path.join(__dirname, "..", "defense", "core", "semantic-request.ts");
+  const code = `
+    const s = require(${JSON.stringify(source)});
+    const value = "a" + " \\t".repeat(500000) + "b";
+    const request = { method: "GET", target: "/", headers: [["host", "limitmark.test"], ["origin", value]], bodyStatus: "none", body: null };
+    const built = s.buildApprovedRequest(request);
+    process.stdout.write(JSON.stringify([s.canonicalValue(value), built.ok ? "ok" : built.reason, s.scanHopHeaders(["host", "h", "origin", value], "GET").violation]));`;
+  const child = spawnSync(process.execPath, [...process.execArgv.filter(arg => !arg.startsWith("--test")), "-e", code], { encoding: "utf8", timeout: 30_000 });
+  assert.equal(child.signal, null, `the canonicaliser did not finish within 30 s: ${child.stderr}`);
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), [null, "a7.semantic_value_invalid", "ob.header_value_invalid"]);
 });
 
 test("canonical pairs keep lexical order at both hops and compare exact fields without normalisation", () => {
