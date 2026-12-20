@@ -110,6 +110,31 @@ test("expiry belongs to the reserving worker and an overdue open ticket survives
   }
 });
 
+test("an owner clock jump between grant and commit burns the whole ticket and poisons every endpoint", t => {
+  const time = clocks(t);
+  for (const role of ["pb", "ba"] as const) {
+    for (const jump of [-251, 251]) {
+      time.step = 0;
+      const owner = new FiniteReplayOwner(role, 4);
+      const port = connect(owner, role, 0);
+      const held = granted(reserve(port, 1, 2));
+      const width = role === "pb" ? 1 : 2;
+      assert.equal(owner.snapshot().replay.open, width);
+      time.step = jump;
+      assert.throws(() => held.commit(), /lost replay endpoint/);
+      const snapshot = owner.snapshot();
+      assert(snapshot.clockStep && snapshot.failed);
+      assert.equal(snapshot.openTickets, 0);
+      for (const stats of [snapshot.replay, snapshot.workers[0].replay]) {
+        assert.deepEqual([stats.open, stats.committed, stats.burned, stats.size], [0, 0, width, width]);
+      }
+      time.step = 0;
+      assert.throws(() => owner.handle(1, { op: "stats", role, seq: 1 }), /owner stopped/);
+      assert.deepEqual(owner.snapshot().replay, snapshot.replay);
+    }
+  }
+});
+
 test("a retired worker burns unfinished pairs once and cannot reopen the session", () => {
   const owner = new FiniteReplayOwner("ba", 3);
   const port = connect(owner, "ba", 7);

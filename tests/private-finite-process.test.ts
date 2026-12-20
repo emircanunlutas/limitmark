@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import { once } from "node:events";
 import { join } from "node:path";
 import { Socket } from "node:net";
 import { test, type TestContext } from "node:test";
+import { ownershipCase, privateVolume, rejectSerialGap } from "./fixtures/private-finite-control";
 import type { LaneDecision } from "../defense/core/lanes";
 import type { FiniteLanesOwner } from "../lab/defense/private-browser/finite-lanes";
 import { FinitePeer } from "../lab/defense/private-browser/finite-peer";
@@ -13,6 +16,31 @@ import type { FiniteReplaySnapshot } from "../lab/defense/private-browser/finite
 const generation = "a".repeat(32);
 const linux = { skip: process.platform !== "linux", timeout: 25_000 };
 const budget = { gatewayConnections: 96, gatewayActive: 24, gatewayWaiting: 32, ingressInFlight: 32 };
+
+test("a generation claim excludes any second supervisor and pins the original marker", linux, t => {
+  const { storage, volume, marker } = privateVolume(t);
+  assert.throws(() => storage.claimFiniteGeneration({ ...volume, inode: volume.inode + 1n }, randomUUID(), 1));
+  assert(!fs.existsSync(marker));
+  const first = storage.claimFiniteGeneration(volume, randomUUID(), 1);
+  const bytes = fs.readFileSync(marker);
+  assert.throws(() => storage.claimFiniteGeneration(volume, randomUUID(), 2), { code: "EEXIST" });
+  assert.deepEqual(fs.readFileSync(marker), bytes);
+  first.check();
+  first.release();
+  assert(!fs.existsSync(marker));
+  const second = storage.claimFiniteGeneration(volume, randomUUID(), 1);
+  fs.unlinkSync(marker);
+  fs.writeFileSync(marker, bytes, { mode: 0o600, flag: "wx" });
+  assert.throws(second.check, /Lost finite generation/);
+  assert.throws(second.release, /Lost finite generation/);
+  assert(fs.existsSync(marker));
+});
+
+for (const fault of ["prepare", "activate", "abort", "drain", "reconciliation", "clean"] as const) {
+  test("generation marker follows the actual supervisor through " + fault, linux, t => ownershipCase(t, fault));
+}
+
+test("main replay thread rejects a skipped serial before calling the owner", rejectSerialGap);
 
 async function launch(t: TestContext, role: FiniteRole, threaded = false) {
   let signal!: (reason: Error) => void;
