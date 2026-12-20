@@ -160,7 +160,16 @@ function readBody(req: http.IncomingMessage, declared: number, deadlineMs: numbe
       if (total > L1_LIMITS.maxBodyBytes || total > declared) { chunks.length = 0; finish({ status: "overflow", body: null }); return; }
       chunks.push(chunk);
     };
-    const onEnd = () => finish({ status: "complete", body: new Uint8Array(Buffer.concat(chunks)) });
+    const onEnd = () => {
+      // Keep an owned, exact-length span for the layers without first joining into a second full-size buffer.
+      const body = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        body.set(chunk, offset);
+        offset += chunk.length;
+      }
+      finish({ status: "complete", body });
+    };
     const onClose = () => { if (!done) finish({ status: "aborted", body: null }); };
     const timer = setTimeout(() => finish({ status: "timeout", body: null }), deadlineMs);
     req.on("data", onData); req.on("end", onEnd); req.on("close", onClose); req.on("error", onClose);
