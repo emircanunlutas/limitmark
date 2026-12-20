@@ -131,13 +131,15 @@ export class ShapeGate implements Layer {
 
   private parseForm(body: Uint8Array): LayerVerdict {
     this.grammarParseCount++;
-    const text = Buffer.from(body).toString("latin1");
+    // Decode only this request's visible bytes. The temporary view never leaves the synchronous conversion.
+    const text = Buffer.from(body.buffer, body.byteOffset, body.byteLength).toString("latin1");
     if (!BODY_CHARS.test(text)) return reject("a7.body_encoding_invalid");
     if (text === "") return PASS;
-    // Count separators before splitting so an absurd number of fields is never materialised.
-    let separators = 0;
-    for (let index = 0; index < text.length; index++) if (text.charCodeAt(index) === 0x26) separators++;
-    if (separators + 1 > L1_LIMITS.maxFormFields) return reject("a7.form_field_count_exceeded");
+    // Check the field cap before splitting or judging any field. Stop at the first excess separator.
+    let fields = 1;
+    for (let at = text.indexOf("&"); at !== -1; at = text.indexOf("&", at + 1)) {
+      if (++fields > L1_LIMITS.maxFormFields) return reject("a7.form_field_count_exceeded");
+    }
     const seen = new Set<string>();
     for (const pair of text.split("&")) {
       const separator = pair.indexOf("=");
