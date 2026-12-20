@@ -19,7 +19,8 @@ import { isSpoofableHeader } from "./types";
 
 export type HeaderPair = readonly [name: string, value: string];
 
-export const BOUND_HEADER_NAMES = ["content-type", "host", "origin"] as const;
+/** The closed set in canonical lexical order, shared by the plane and both verifiers. */
+export const BOUND_HEADER_NAMES = Object.freeze(["content-type", "host", "origin"] as const);
 export const FORM_CONTENT_TYPE = "application/x-www-form-urlencoded";
 export const MAX_SEMANTIC_TARGET = 256;
 export const MAX_SEMANTIC_VALUE = 255;
@@ -57,7 +58,21 @@ export function classifyHeader(lowerName: string): HeaderClass {
   return "dropped";
 }
 
-const trimOws = (value: string): string => value.replace(/^[ \t]+|[ \t]+$/g, "");
+/** Only SP and HTAB are optional whitespace. Inspect the edges without searching internal runs for a suffix. */
+function trimOws(value: string): string {
+  let start = 0, end = value.length;
+  while (start < end && (value[start] === " " || value[start] === "\t")) start++;
+  while (end > start && (value[end - 1] === " " || value[end - 1] === "\t")) end--;
+  return value.slice(start, end);
+}
+
+function appendBoundPairs(bound: ReadonlyMap<string, string>, pairs: HeaderPair[]): void {
+  for (const name of BOUND_HEADER_NAMES) {
+    const value = bound.get(name);
+    if (value !== undefined) pairs.push([name, value]);
+  }
+}
+
 const sha256B64 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("base64url");
 export { sha256B64 };
 
@@ -83,12 +98,13 @@ export const isApprovedRequest = (value: unknown): value is ApprovedRequest => t
 
 export type ApprovalResult = { ok: true; approved: ApprovedRequest; dropped: number } | { ok: false; reason: RejectReason };
 
+const refuse = (reason: RejectReason): ApprovalResult => ({ ok: false, reason });
+
 /**
  * The plane side: derives the approved representation from the very LayerRequest L1 evaluated. Total on that input; refuses on any
  * ambiguity. Deterministic, so calling it again after the layer verdict yields the same object the verdict approved.
  */
 export function buildApprovedRequest(request: LayerRequest): ApprovalResult {
-  const refuse = (reason: RejectReason): ApprovalResult => ({ ok: false, reason });
   if (request.method !== "GET" && request.method !== "POST") return refuse("a7.semantic_value_invalid");
   if (!SEMANTIC_TARGET.test(request.target)) return refuse("a7.semantic_value_invalid");
   const bound = new Map<string, string>();
@@ -128,7 +144,9 @@ export function buildApprovedRequest(request: LayerRequest): ApprovalResult {
     if (bound.has("content-type")) return refuse("a7.semantic_value_invalid");
     if (lengths.length === 1 && lengths[0] !== "0") return refuse("a7.semantic_value_invalid");
   }
-  const pairs = [...bound.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([name, value]) => Object.freeze([name, value] as const));
+  const pairs: HeaderPair[] = [];
+  appendBoundPairs(bound, pairs);
+  for (const pair of pairs) Object.freeze(pair);
   const approved = Object.freeze({ method: request.method, target: request.target, pairs: Object.freeze(pairs), bodyLen, bodySha256, approved: true as const });
   approvedRegistry.add(approved);
   return { ok: true, approved, dropped };
@@ -196,7 +214,7 @@ export function scanHopHeaders(rawHeaders: readonly string[], method: string): H
   if (scan.contentLengths.length === 1 && !CONTENT_LENGTH.test(scan.contentLengths[0])) found.framing = true;
   if (method === "GET" && scan.contentLengths.length > 0) found.framing = true;
   if (method === "POST" && scan.contentLengths.length === 0) found.framing = true;
-  scan.pairs = [...bound.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([name, value]) => [name, value] as const);
+  appendBoundPairs(bound, scan.pairs);
   scan.violation = found.duplicate ? "ob.header_duplicate" : found.unbound ? "ob.header_unbound" : found.framing ? "ob.framing_invalid" : found.value ? "ob.header_value_invalid" : null;
   return scan;
 }
@@ -212,5 +230,12 @@ export function readMeasurementTag(rawHeaders: readonly string[]): string | null
   return found;
 }
 
-/** Exact comparison of two pair lists as canonical text. */
-export const samePairs = (a: readonly HeaderPair[], b: readonly HeaderPair[]): boolean => JSON.stringify(a) === JSON.stringify(b);
+/** Exact ordered equality of the canonical tuples. Neither side may be sorted or normalised here. */
+export function samePairs(a: readonly HeaderPair[], b: readonly HeaderPair[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const left = a[i], right = b[i];
+    if (left.length !== 2 || right.length !== 2 || left[0] !== right[0] || left[1] !== right[1]) return false;
+  }
+  return true;
+}
