@@ -170,17 +170,56 @@ const GUARD_FACTS_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
   "defense/origin/app-guard.ts": "9b49bf61b81be42fd23b28d562904d1a5f9e43ffe9dfb8e2c51f4d5333be8916",
 };
 
+/**
+ * Finite private groups. Signatures and lineage are still verified in each verifier before a
+ * role-bound replay reservation. The optional counters record successful calls, the Boundary
+ * applies an extra scope restriction and private read pools accept validated socket budgets.
+ * Pair each new pin with the prior reviewed pin so another amendment cannot silently override it.
+ */
+const FINITE_AMENDMENT_SHA256: Readonly<Record<string, readonly [string, string]>> = {
+  "defense/boundary/boundary.ts": [
+    "94f4db7879a34252f9386cab130f0e1e0a346c0ddf14468b31a3fcef691115d0",
+    "9648f6a0b8706211c51972c4b831492cde2e3addab772d9ca012227e0ec20da1",
+  ],
+  "defense/boundary/protocol.ts": [
+    "eaed80cdd5928d09b985fc51d659b5c5f16e366a1a36195cf7f816cd67a8a9bc",
+    "9a1f4e6e9900522d44b9ebd4aa8a1e13f79e5962e6fb745300850f3612f876c2",
+  ],
+  "defense/core/hop-admission.ts": [
+    "30db917c656890a10e2206913e7ab97801877752dbce981ff80afb241e5a8ffd",
+    "ad5b5871776268ccf92e86ad0c50aa5cab996d2deb4ef1e14418af385d20da3f",
+  ],
+  "defense/origin/app-guard.ts": [
+    "9b49bf61b81be42fd23b28d562904d1a5f9e43ffe9dfb8e2c51f4d5333be8916",
+    "3077fe790f2336969bcb519ebd38dd4941a94a529cb2569f409e70ecb6aa3785",
+  ],
+  "defense/transport/private-read-pool.ts": [
+    "a96a39fceb601bc4ca75cafccb9492375aeaf60dc632d158dc8d0f201fdee7ac",
+    "be9eff0765331da7c06f20f597d1fa84748a484a2655fd051b7eca04685235df",
+  ],
+};
+
+function finitePin(file: string, previous: string) {
+  const amendment = FINITE_AMENDMENT_SHA256[file];
+  if (!amendment) return previous;
+  assert.equal(previous, amendment[0], `${file} previous review changed`);
+  return amendment[1];
+}
+
 test("Slice-1/2 files retain exact baseline pins outside the explicitly pinned amendments", () => {
+  for (const file of Object.keys(FINITE_AMENDMENT_SHA256)) {
+    assert.ok(file in BASELINE_SHA256 || file in OWNERSHIP_SHA256, `${file} amends an existing pin`);
+  }
   for (const [file, expected] of Object.entries(BASELINE_SHA256)) {
     const pinned = FENCED_DRAIN_AMENDMENT_SHA256[file] ?? GUARD_FACTS_AMENDMENT_SHA256[file] ?? DIGEST_AMENDMENT_SHA256[file]
       ?? PROOF_DECODING_AMENDMENT_SHA256[file] ?? L1_FORM_SCAN_AMENDMENT_SHA256[file]
       ?? CANONICAL_PAIRS_AMENDMENT_SHA256[file] ?? L1_PARSING_AMENDMENT_SHA256[file]
       ?? REPLAY_STORAGE_AMENDMENT_SHA256[file] ?? PRESSURE_AMENDMENT_SHA256[file] ?? OWNERSHIP_SHA256[file] ?? TRANSPORT_AMENDMENT_SHA256[file] ?? PRIVATE_INQUIRY_AMENDMENT_SHA256[file] ?? READ_SCOPE_AMENDMENT_SHA256[file] ?? FINALITY_FENCE_AMENDMENT_SHA256[file] ?? CLOCK_SECURITY_AMENDMENT_SHA256[file] ?? expected;
-    assert.equal(createHash("sha256").update(read(file)).digest("hex"), pinned, `${file} changed`);
+    assert.equal(createHash("sha256").update(read(file)).digest("hex"), finitePin(file, pinned), `${file} changed`);
   }
   for (const [file, expected] of Object.entries(OWNERSHIP_SHA256)) {
     assert.ok(file in BASELINE_SHA256 || file.startsWith("defense/transport/"));
-    assert.equal(createHash("sha256").update(read(file)).digest("hex"), FENCED_DRAIN_AMENDMENT_SHA256[file] ?? expected, `${file} changed`);
+    assert.equal(createHash("sha256").update(read(file)).digest("hex"), finitePin(file, FENCED_DRAIN_AMENDMENT_SHA256[file] ?? expected), `${file} changed`);
   }
   for (const file of Object.keys(FENCED_DRAIN_AMENDMENT_SHA256)) assert.ok(file in FINALITY_FENCE_AMENDMENT_SHA256, `${file} amends a finality-fence pin`);
   for (const file of Object.keys(PRESSURE_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256);

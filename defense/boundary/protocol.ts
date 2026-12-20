@@ -46,6 +46,7 @@ export type BoundaryStats = {
   rejected: number;
   rejectedByReason: Record<string, number>;
   appProofsIssued: number;
+  pbVerified?: number;
   relayed: number;
   forwardResponded: number;
   forwardFailed: number;

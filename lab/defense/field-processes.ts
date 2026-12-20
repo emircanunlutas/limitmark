@@ -19,6 +19,7 @@ import type { BoundaryInit, BoundaryMessage } from "../../defense/boundary/proto
 import type { AppInit, AppMessage } from "../../defense/origin/app-protocol";
 import { REPOSITORY_ROOT } from "../evidence/manifest";
 import type { CollectorSink } from "./collector";
+import type { RoleLaunch } from "./private-browser/finite-role";
 
 const BOUNDARY_FIELD_ENTRY = path.join(REPOSITORY_ROOT, "defense", "boundary", "main-field.ts");
 const APP_FIELD_ENTRY = path.join(REPOSITORY_ROOT, "defense", "origin", "app-main-field.ts");
@@ -44,13 +45,14 @@ class FieldChild<Frame extends EventFrame<BoundaryEvent> | EventFrame<AppEvent>,
   }
 
   static spawn<Frame extends EventFrame<BoundaryEvent> | EventFrame<AppEvent>, Fin, Tick, Self>(
-    entry: string, init: object, name: string, hooks: Hooks<Frame, Fin, Tick>, make: (child: ChildProcess, port: number, spawnedAtMs: number) => Self, timeoutMs: number, launch?: Pick<ForkOptions, "env" | "execPath" | "execArgv">,
+    entry: string, init: object, name: string, hooks: Hooks<Frame, Fin, Tick>, make: (child: ChildProcess, port: number, spawnedAtMs: number) => Self, timeoutMs: number, launch?: Pick<ForkOptions, "env" | "execPath" | "execArgv">, authority?: RoleLaunch,
   ): Promise<Self> {
     const spawnedAtMs = Date.now();
     const child = fork(entry, [], {
       cwd: REPOSITORY_ROOT, execArgv: process.execArgv, ...launch,
-      stdio: ["ignore", "ignore", launch?.execPath ? "inherit" : "ignore", "ipc"], serialization: "json",
+      stdio: ["ignore", "ignore", launch?.execPath ? "inherit" : "ignore", "ipc", ...(authority ? [authority.fd] : [])], serialization: "json",
     });
+    authority?.attach(child);
     return new Promise<Self>((resolve, reject) => {
       let instance: Self | null = null;
       const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error(`the ${name} did not become ready`)); }, timeoutMs);
@@ -148,7 +150,7 @@ export class FieldAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMess
  * origin-processes.ts plus a fenced FIN and the finality report of continuous evidence; without a fence it behaves exactly the same.
  */
 export class ChainBoundaryProcess extends FieldChild<EventFrame<BoundaryEvent>, BoundaryFinMessage, never> {
-  static start(collector: CollectorSink, init: Omit<BoundaryInit, "type">, timeoutMs = 20_000): Promise<ChainBoundaryProcess> {
+  static start(collector: CollectorSink, init: Omit<BoundaryInit, "type">, timeoutMs = 20_000, authority?: RoleLaunch): Promise<ChainBoundaryProcess> {
     const hooks: Hooks<EventFrame<BoundaryEvent>, BoundaryFinMessage, never> = {
       frame: (frame) => collector.ingestBoundaryFrame(frame),
       fin: (fin) => collector.boundaryFinished({
@@ -159,14 +161,15 @@ export class ChainBoundaryProcess extends FieldChild<EventFrame<BoundaryEvent>, 
       tick: () => undefined,
     };
     return FieldChild.spawn<EventFrame<BoundaryEvent>, BoundaryFinMessage, never, ChainBoundaryProcess>(
-      BOUNDARY_ENTRY, { type: "init", ...init } satisfies BoundaryInit, "origin boundary", hooks,
-      (child, port, spawnedAtMs) => new ChainBoundaryProcess(child, port, spawnedAtMs, hooks, "origin boundary"), timeoutMs,
+      authority ? path.join(REPOSITORY_ROOT, "lab/defense/private-browser/finite-boundary-main.ts") : BOUNDARY_ENTRY,
+      { type: "init", ...init } satisfies BoundaryInit, "origin boundary", hooks,
+      (child, port, spawnedAtMs) => new ChainBoundaryProcess(child, port, spawnedAtMs, hooks, "origin boundary"), timeoutMs, undefined, authority,
     );
   }
 }
 
 export class NextAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMessage, never> {
-  static start(collector: CollectorSink, init: Omit<AppInit, "type">, inquiry?: InquiryLabConfig | StagingInquiryConfig, appSlot?: string): Promise<NextAppProcess> {
+  static start(collector: CollectorSink, init: Omit<AppInit, "type">, inquiry?: InquiryLabConfig | StagingInquiryConfig, appSlot?: string, authority?: RoleLaunch): Promise<NextAppProcess> {
     if (appSlot && inquiry) throw new Error("Isolated app placement supports the private read deployment");
     const hooks: Hooks<EventFrame<AppEvent>, AppFinMessage, never> = {
       frame: (frame) => collector.ingestAppFrame(frame),
@@ -178,7 +181,7 @@ export class NextAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMessa
       tick: () => undefined,
     };
     return FieldChild.spawn<EventFrame<AppEvent>, AppFinMessage, never, NextAppProcess>(
-      NEXT_APP_ENTRY, { type: "init", ...init, inquiry }, "protected Next app", hooks,
+      NEXT_APP_ENTRY, { type: "init", ...init, inquiry, ...(authority && { finite: true }) }, "protected Next app", hooks,
       (child, port, spawnedAtMs) => new NextAppProcess(child, port, spawnedAtMs, hooks, "protected Next app"),
       20_000, {
         env: { NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1", SystemRoot: process.env.SystemRoot, LIMITMARK_APP_SLOT: appSlot },
@@ -187,7 +190,7 @@ export class NextAppProcess extends FieldChild<EventFrame<AppEvent>, AppFinMessa
           execPath: "/usr/bin/python3",
           execArgv: [path.join(REPOSITORY_ROOT, "lab/defense/private-browser/app-slot.py")],
         }),
-      },
+      }, authority,
     );
   }
 }

@@ -8,10 +8,11 @@ import http from "node:http";
 export class PrivateReadPool extends http.Agent {
   private closed = false;
 
-  constructor() {
+  constructor(maxSockets = 16) {
+    if (!Number.isSafeInteger(maxSockets) || maxSockets < 1 || maxSockets > 512) throw new Error("Invalid private read pool size");
     // All three servers keep idle connections for 5s. The agent removes
     // timed-out free sockets. Active calls retain their own absolute deadlines.
-    super({ keepAlive: true, maxSockets: 16, maxFreeSockets: 4, timeout: 4_000 });
+    super({ keepAlive: true, maxSockets, maxFreeSockets: Math.min(maxSockets, 4), timeout: 4_000 });
   }
 
   available(): boolean {

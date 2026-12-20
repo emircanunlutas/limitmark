@@ -22,6 +22,8 @@ import { HopTrustRoot } from "../hop-keys";
 import { PLANE_L2_ENTRY, PlaneProcess } from "../plane-process";
 import { createAppRelay } from "./app-relay";
 import { MAX_IN_FLIGHT } from "./ingress";
+import { finiteChannel } from "./finite-profile";
+import { launchRole, type Cohort } from "./finite-role";
 
 // State budget only. Cover the longer retention window, one periodic purge interval
 // and a burst of outstanding reservations. The app budgets two distinct ids per
@@ -52,12 +54,16 @@ export type DefenseChain = {
 export async function startDefenseChain(
   sink: CollectorSink, assets: readonly string[], appSlot: string | undefined, mode: "finite" | "continuous",
   inquiry?: { app: StagingInquiryConfig; planeKey: string },
+  cohort?: Cohort,
 ): Promise<DefenseChain> {
   if (inquiry && (mode !== "finite" || appSlot)) throw new Error("Protected inquiry requires an isolated finite run");
+  if (cohort && (!inquiry || mode !== "finite" || appSlot)) throw new Error("Expected private finite deployment");
   const trust = new HopTrustRoot();
   const { hop } = BA0_COLLAPSE_LOCAL_V1;
   const l2 = inquiry ? PRIVATE_INQUIRY_L2 : BA0_COLLAPSE_LOCAL_V1.l2;
-  const limits = { replayCapacity: PRIVATE_REPLAY_CAPACITY, bodyDeadlineMs: hop.bodyDeadlineMs };
+  const tiers = cohort?.profile.tiers;
+  const events = tiers && finiteChannel(tiers);
+  const limits = { replayCapacity: tiers?.replayCapacity ?? PRIVATE_REPLAY_CAPACITY, bodyDeadlineMs: hop.bodyDeadlineMs };
 
   let app: NextAppProcess | undefined;
   let endpointFd: number | undefined;
@@ -79,7 +85,7 @@ export async function startDefenseChain(
   }
 
   try {
-    app = await NextAppProcess.start(sink, trust.appInit(limits), inquiry?.app, appSlot);
+    app = await NextAppProcess.start(sink, trust.appInit(limits, events), inquiry?.app, appSlot, cohort && launchRole("ba", cohort));
     let appPort = app.port;
     if (appSlot) {
       // Pin the inode before serving. A later rename in the shared slot cannot
@@ -94,15 +100,18 @@ export async function startDefenseChain(
       appPort = (relay.address() as net.AddressInfo).port;
     }
     boundary = await ChainBoundaryProcess.start(sink, {
-      ...trust.boundaryInit(appPort, { ...limits, forwardTimeoutMs: 5_000, baLifetimeMs: hop.baLifetimeMs }),
+      ...trust.boundaryInit(appPort, { ...limits, forwardTimeoutMs: 5_000, baLifetimeMs: hop.baLifetimeMs }, events),
       readOnlyAssets: assets,
       ...(inquiry && { privateInquiry: true }),
-    });
+    }, 20_000, cohort && launchRole("pb", cohort));
     plane = await PlaneProcess.start(sink, {
-      upstreamPort: boundary.port, hop: trust.planeInit(hop.pbLifetimeMs), l2, egressTimeoutMs: 6_000, assets: [...assets], authorizationPage: true, privateReadPool: true,
+      upstreamPort: boundary.port, hop: trust.planeInit(hop.pbLifetimeMs), privateReadPool: true,
+      l2: tiers ? { ...l2, stage: { ...l2.stage, maxConcurrent: tiers.laneSlots } } : l2,
+      ...(tiers && { channel: events, composer: { maxConcurrent: tiers.shapeSlots } }),
+      egressTimeoutMs: 6_000, assets: [...assets], authorizationPage: true,
       ...(inquiry && { privateInquiryKey: inquiry.planeKey }),
       ...(mode === "continuous" && { localOpenReads: true }),
-    }, 20_000, PLANE_L2_ENTRY);
+    }, 20_000, PLANE_L2_ENTRY, cohort && launchRole("plane", cohort));
   } catch (error) {
     await stop();
     throw error;

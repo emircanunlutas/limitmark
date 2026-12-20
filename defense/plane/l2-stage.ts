@@ -11,8 +11,8 @@
  */
 import { LayerComposer, type ComposerOptions, type ComposerStats } from "../core/composer";
 import { evaluateObservation, isFormRoute, type EnrollSkipReason, type ObservationVerdict } from "../core/enrollment";
-import type { EnrollmentEvent, EnrollmentObservation, L2Port } from "../core/l2-port";
-import { failureDecision, type JourneyLanes, type LaneDecision, type LanesSnapshot, type OperationClass } from "../core/lanes";
+import type { EnrollmentEvent, EnrollmentObservation, FiniteLanesPort, L2Port } from "../core/l2-port";
+import { discardedDecision, extractSubmissionToken, failureDecision, type JourneyLanes, type LaneDecision, type LanesSnapshot, type OperationClass } from "../core/lanes";
 import type { Layer, LayerRequest } from "../core/types";
 import { JourneyLanesLayer } from "../layers/a7-journey-lanes";
 
@@ -24,9 +24,12 @@ export type L2StageOptions = {
   maxResponseBytes: number;
   /** Continuous private profile only. Exact open reads without enrollment need no evaluator slot. */
   localOpenReads?: true;
+  /** Finite private profile only. The authority owns all stateful admissions and enrollments. */
+  finiteLanes?: FiniteLanesPort;
 };
 
-export type L2StageStats = { composer: ComposerStats; occupancy: number; lanes: LanesSnapshot; localOpenReads?: number };
+/** With sharedPolicy only the final decision and discard counters in lanes belong to this worker. */
+export type L2StageStats = { composer: ComposerStats; occupancy: number; lanes: LanesSnapshot; localOpenReads?: number; sharedPolicy?: true };
 
 class Observation implements EnrollmentObservation {
   private verdict: ObservationVerdict | null = null;
@@ -39,6 +42,7 @@ class Observation implements EnrollmentObservation {
     simulated: boolean,
     private readonly emit: (event: EnrollmentEvent) => void,
     private readonly maxBytes: number,
+    private readonly finite?: FiniteLanesPort,
   ) {
     // Conditions on the L2 decision itself: degraded and simulated renders never enroll.
     this.early = decision.outcome === "degraded" ? "degraded" : simulated || decision.basis === "simulated" ? "simulated" : null;
@@ -53,6 +57,11 @@ class Observation implements EnrollmentObservation {
   onDelivered(): void {
     if (this.done || this.early !== null || this.verdict === null || !this.verdict.ok) return;
     this.done = true;
+    if (this.finite) {
+      const disposition = this.finite.enroll(this.verdict.token);
+      try { this.emit(disposition); } catch { this.finite.fatal(); }
+      return;
+    }
     const enrolled = this.lanes.enroll(this.verdict.token);
     if (enrolled.ok) this.emit({ kind: "L2_ENROLLED", creditTag: enrolled.creditTag, fill: this.lanes.filter.stats().popcount });
     else this.emit({ kind: "L2_ENROLL_SKIPPED", skipReason: enrolled.reason });
@@ -62,17 +71,31 @@ class Observation implements EnrollmentObservation {
     if (this.done) return;
     this.done = true;
     const reason: EnrollSkipReason = this.early ?? (this.verdict === null ? "upstream_failed" : this.verdict.ok ? "delivery_incomplete" : this.verdict.reason);
-    this.emit({ kind: "L2_ENROLL_SKIPPED", skipReason: reason });
+    try { this.emit({ kind: "L2_ENROLL_SKIPPED", skipReason: reason }); }
+    catch (error) { if (this.finite) this.finite.fatal(); throw error; }
   }
 }
 
 export class L2Stage implements L2Port {
   private readonly layer: JourneyLanesLayer;
   private readonly composer: LayerComposer;
+  private readonly finite?: FiniteLanesPort;
   private localOpenReads = 0;
 
   constructor(readonly lanes: JourneyLanes, private readonly options: L2StageOptions) {
-    this.layer = new JourneyLanesLayer(lanes);
+    const finite = options.finiteLanes;
+    if (finite !== undefined && (!finite || options.localOpenReads !== undefined ||
+        [finite.decide, finite.enroll, finite.record, finite.fatal].some(method => typeof method !== "function"))) {
+      throw new Error("Invalid finite policy composition");
+    }
+    this.finite = finite;
+    this.layer = new JourneyLanesLayer(finite ? {
+      decide(request) {
+        const cls = lanes.classOf(request.method, request.target);
+        if (cls === "open") return lanes.decide(request);
+        return finite.decide(cls, cls === "mutation" ? extractSubmissionToken(request) : null);
+      },
+    } : lanes);
     const run: Layer = options.wrapLayer ? options.wrapLayer(this.layer) : this.layer;
     this.composer = new LayerComposer(run, { timeoutMs: 50, maxConcurrent: 64, failurePolicy: "fail_closed", ...options.composer });
   }
@@ -80,7 +103,7 @@ export class L2Stage implements L2Port {
   async decide(request: LayerRequest): Promise<LaneDecision> {
     let cls: OperationClass;
     try { cls = this.lanes.classOf(request.method, request.target); } catch { cls = "unknown"; }
-    if (this.options.localOpenReads && cls === "open" && !isFormRoute(request.method, request.target)) {
+    if (!this.finite && this.options.localOpenReads && cls === "open" && !isFormRoute(request.method, request.target)) {
       // L1 already passed. The release-local classifier supplies the normal unconditional open decision.
       // No token, bucket, ledger, evaluation result or enrollment is needed for this read.
       const decision: LaneDecision = { class: "open", lane: "open", outcome: "admitted" };
@@ -90,9 +113,10 @@ export class L2Stage implements L2Port {
     }
 
     let decision: LaneDecision;
+    let made: LaneDecision | undefined;
     try {
       const outcome = await this.composer.run(request);
-      const made = this.layer.take(request);
+      made = this.layer.take(request);
       if (outcome.kind === "pass" || outcome.kind === "reject") {
         decision = made ?? failureDecision(cls, "invalid_verdict");
       } else if (outcome.kind === "shed") {
@@ -100,16 +124,15 @@ export class L2Stage implements L2Port {
       } else if (made?.outcome === "error") {
         decision = made; // a ledger refusal: nothing was consumed
       } else {
-        decision = failureDecision(cls, outcome.errorKind);
-        // P3: preserve a real bucket operation after discarding its verdict. An open read never touched a bucket.
-        const lane = made?.lane;
-        if (lane === "credited" || lane === "unverified") {
-          if (made?.outcome === "admitted") decision = { ...decision, spent: lane, dt: made.dt, lvl: made.lvl, lseq: made.lseq };
-          else if (made?.outcome === "shed") decision = { ...decision, touched: lane, dt: made.dt, lvl: made.lvl, lseq: made.lseq, ...(made.held && { held: true }) };
-        }
+        decision = discardedDecision(cls, outcome.errorKind, made);
       }
     } catch {
       decision = failureDecision(cls, "throw");
+    }
+    // Confirm the final outcome before the front can sign. Even a late spend stays charged.
+    if (this.finite) {
+      if (decision.class !== cls || (made && made.class !== cls)) this.finite.fatal();
+      if (cls !== "open") decision = this.finite.record(decision);
     }
     this.lanes.record(decision);
     return decision;
@@ -117,13 +140,14 @@ export class L2Stage implements L2Port {
 
   observe(request: LayerRequest, decision: LaneDecision, context: { simulated: boolean; emit(event: EnrollmentEvent): void }): EnrollmentObservation | null {
     if (!isFormRoute(request.method, request.target)) return null;
-    return new Observation(this.lanes, decision, context.simulated, context.emit, this.options.maxResponseBytes);
+    return new Observation(this.lanes, decision, context.simulated, context.emit, this.options.maxResponseBytes, this.finite);
   }
 
   stats(): L2StageStats {
     return {
       composer: this.composer.stats(), occupancy: this.composer.occupancy, lanes: this.lanes.snapshot(),
       ...(this.options.localOpenReads && { localOpenReads: this.localOpenReads }),
+      ...(this.finite && { sharedPolicy: true }),
     };
   }
 }

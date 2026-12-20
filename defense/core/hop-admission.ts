@@ -22,12 +22,13 @@ import {
   type BaClaims, type Claims, type PbClaims, type RequestClaims, type VerifiedPb,
 } from "./hop-proof";
 import { ClockFence, ReplayGuard, type ReserveRequest } from "./replay-guard";
+import type { SharedReplay } from "./shared-replay";
 import { EMPTY_BODY_SHA256, MAX_SEMANTIC_BODY, MEASUREMENT_PATTERN, samePairs, scanHopHeaders, sha256B64 } from "./semantic-request";
 import type { ObReason } from "./types";
 
 export type AdmissionRole = "pb" | "ba";
 
-type Shared = { guard: ReplayGuard; fence: ClockFence; now: () => number; bodyDeadlineMs: number; stats?: AdmissionStats };
+type Shared = { guard: ReplayGuard | SharedReplay; fence: ClockFence; now: () => number; bodyDeadlineMs: number; stats?: AdmissionStats };
 export type PbAdmissionConfig = Shared & { role: "pb"; keyP: KeyObject; kidP: string; boundaryId: string };
 export type BaAdmissionConfig = Shared & { role: "ba"; keyB: KeyObject; kidB: string; keyP: KeyObject; kidP: string; appId: string; boundaryId: string };
 export type AdmissionConfig = PbAdmissionConfig | BaAdmissionConfig;
@@ -36,7 +37,10 @@ export type AdmissionConfig = PbAdmissionConfig | BaAdmissionConfig;
 export const RETAIN_PB_MS = PB_MAX_LIFETIME_MS + 2 * HOP_SKEW_MS + 1_000;
 export const RETAIN_BA_MS = BA_MAX_LIFETIME_MS + 2 * HOP_SKEW_MS + 1_000;
 
-export type AdmissionStats = { contentReadsStarted: number; contentBytesRead: number };
+export type AdmissionStats = {
+  contentReadsStarted: number; contentBytesRead: number;
+  signatures?: { own: number; lineage: number };
+};
 export const newAdmissionStats = (): AdmissionStats => ({ contentReadsStarted: 0, contentBytesRead: 0 });
 
 export type AdmissionRequest = {
@@ -144,6 +148,7 @@ export async function admitHopRequest(config: AdmissionConfig, request: Admissio
 
     // 6. signatures
     if (!verifyProofSignature(config.role, decoded.value, ownKey)) return refuse("ob.signature_invalid");
+    if (config.stats?.signatures) config.stats.signatures.own++;
     const nonce = claims.corr;
     // A refusal is attributed to the request's OWN measurement tag when it has one: a replay reuses the original's signed correlation id, and must not be
     // pinned on the original request. The admitted path (no tag on the plane's own requests) uses the signed id.
@@ -165,16 +170,39 @@ export async function admitHopRequest(config: AdmissionConfig, request: Admissio
         return refuse("ob.lineage_mismatch", authNonce);
       }
       if (!verifyProofSignature("pb", lineage.value, config.keyP)) return refuse("ob.signature_invalid", authNonce);
+      if (config.stats?.signatures) config.stats.signatures.lineage++;
     }
 
     // 7. atomic, synchronous reservation (no await since the signature check above)
     const wants: ReserveRequest[] = config.role === "pb"
       ? [{ key: `pb:${pbClaims.jti}`, retainMs: RETAIN_PB_MS }]
       : [{ key: `ba:${claims.jti}`, retainMs: RETAIN_BA_MS }, { key: `ln:${pbClaims.jti}`, retainMs: RETAIN_PB_MS }];
-    const reserved = config.guard.reserve(wants);
-    if (!reserved.ok) return refuse(reserved.reason === "full" ? "ob.replay_cache_full" : "ob.replayed", authNonce);
+    const guard = config.guard;
+    const shared = "role" in guard;
+    if (shared && guard.role !== config.role) return refuse("ob.canon_error", authNonce);
+    const reserved = shared
+      ? guard.reserve(wants, config.role === "pb"
+        ? [{ iat: claims.iat, exp: claims.exp }]
+        : [{ iat: claims.iat, exp: claims.exp }, { iat: pbClaims.iat, exp: pbClaims.exp }])
+      : guard.reserve(wants);
+    if (!reserved.ok) {
+      const reason = reserved.reason === "full" ? "ob.replay_cache_full" : reserved.reason === "replayed" ? "ob.replayed" : reserved.reason;
+      return refuse(reason, authNonce);
+    }
     const ticket = reserved.ticket;
     try {
+      // A synchronous IPC call can still take time. Check this verifier's own clock again after the grant.
+      // A stale grant burns the complete ticket before any body read, even if only the lineage expired.
+      if (shared) {
+        const grantedMs = config.now();
+        if (config.fence.stepDetected()) return refuse("ob.clock_step", authNonce);
+        const ownWindow = checkProofWindow(claims, { keys: new Map([[ownKid, ownKey]]), aud: ownAud, nowMs: grantedMs, fenceMs: config.fence.fenceMs });
+        if (ownWindow !== null) return refuse(ownWindow, authNonce);
+        if (config.role === "ba") {
+          const lineageWindow = checkProofWindow(pbClaims, { keys: new Map([[config.kidP, config.keyP]]), aud: config.boundaryId, nowMs: grantedMs, fenceMs: config.fence.fenceMs });
+          if (lineageWindow !== null) return refuse(lineageWindow, authNonce);
+        }
+      }
       // 8. bounded body, digest
       let body: Buffer = Buffer.alloc(0);
       if (wanted.bodyLen > MAX_SEMANTIC_BODY) return refuse("ob.length_mismatch", authNonce);
@@ -188,6 +216,7 @@ export async function admitHopRequest(config: AdmissionConfig, request: Admissio
       if ((wanted.bodyLen === 0 ? EMPTY_BODY_SHA256 : sha256B64(body)) !== wanted.bodySha256) return refuse("ob.digest_mismatch", authNonce);
       if (request.crossCheck && !request.crossCheck(wanted)) return refuse("ob.canon_error", authNonce);
       // 9. commit
+      if (shared && config.fence.stepDetected()) return refuse("ob.clock_step", authNonce);
       ticket.commit();
       return {
         ok: true, role: config.role, nonce, hop: claims.hop, pbTag: proofTag("pb", pbClaims.jti), baTag: config.role === "ba" ? proofTag("ba", claims.jti) : null,

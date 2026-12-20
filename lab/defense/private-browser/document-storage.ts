@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
+import { finiteId, FINITE_REQUESTS_PER_GROUP } from "./finite-documents";
 import { join } from "node:path";
 import { assertEvidenceSafe } from "../../evidence/redact";
 import type { DocumentPermits } from "./document-permits";
@@ -34,15 +36,68 @@ function publish(path: string, name: string, value: unknown) {
 }
 
 /** Host validation of the dedicated volume, mount and independent supervisor is required in addition. */
-export function claimDocumentDirectory({ device, inode }: WindowVolume, permits: DocumentPermits) {
-  if (typeof device !== "bigint" || typeof inode !== "bigint" || inode <= 0n || device <= 0n
-    || fs.statSync("/", { bigint: true }).dev === device) throw new Error("Expected a dedicated document volume");
-  const path = join(WINDOW_ROOT, permits.windowId);
-  const manifest = {
+export function claimDocumentDirectory(volume: WindowVolume, permits: DocumentPermits) {
+  return claim(volume, permits.windowId, {
     schema: "private-document-window-v1", windowRef: "window." + permits.windowId, runId: permits.runId,
     visitor: permits.visitor, gateRefs: permits.operations.map(id => "gate." + id), expectedDocument: permits.expectedBody,
     expires: new Date(permits.expiresAtMs).toISOString(),
+  });
+}
+
+/**
+ * A generation is the global replay and policy domain on this pinned volume.
+ * Window ids alone do not exclude two supervisors with disjoint assignments.
+ * Consume the marker exclusively and retain it if a live cohort cannot close.
+ * A timestamp or a dead PID is never evidence that the children have drained.
+ */
+export function claimFiniteGeneration(volume: WindowVolume, firstRunId: string, groups: number) {
+  const { device, inode } = volume;
+  if (typeof device !== "bigint" || typeof inode !== "bigint" || device <= 0n || inode <= 0n ||
+      fs.statSync("/", { bigint: true }).dev === device || !finiteId(firstRunId) ||
+      !Number.isSafeInteger(groups) || groups < 1 || groups > 128) throw new Error("Invalid finite generation");
+  directory(WINDOW_ROOT, device, inode);
+  const name = ".finite-active";
+  const path = join(WINDOW_ROOT, name);
+  publish(WINDOW_ROOT, name, { schema: "private-finite-active-v1", runId: firstRunId, groups });
+  const pin = fs.lstatSync(path, { bigint: true });
+  let released = false;
+  function check() {
+    directory(WINDOW_ROOT, device, inode);
+    const here = fs.lstatSync(path, { bigint: true });
+    if (released || !here.isFile() || here.dev !== device || here.nlink !== 1n || here.ino !== pin.ino ||
+        here.uid !== BigInt(process.geteuid!()) || (here.mode & 0o7777n) !== 0o600n ||
+        here.ctimeNs !== pin.ctimeNs || here.size !== pin.size) throw new Error("Lost finite generation");
+  }
+  check();
+  return {
+    check,
+    release() {
+      check();
+      released = true;
+      // Remove only this supervisor's temporary marker. All spent windows remain immutable.
+      fs.unlinkSync(path);
+      syncDirectory(WINDOW_ROOT);
+    },
   };
+}
+
+/** Each member consumes a durable, unique window in the same supervisor-pinned volume. */
+export function claimFiniteDirectory(volume: WindowVolume, plan: {
+  windowId: string; runId: string; visitor: string; family: string; operations: number; manifestSha256: string; expiresAtMs: number;
+}) {
+  if (!finiteId(plan.windowId) || !finiteId(plan.runId) || plan.windowId === plan.runId
+    || !Number.isSafeInteger(plan.operations) || plan.operations < 1 || plan.operations > FINITE_REQUESTS_PER_GROUP
+    || !/^[a-f0-9]{64}$/.test(plan.manifestSha256)) throw new Error("Invalid finite window");
+  return claim(volume, plan.windowId, {
+    schema: "private-finite-window-v1", windowRef: "window." + plan.windowId, runId: plan.runId, visitor: plan.visitor,
+    family: plan.family, operations: plan.operations, manifestSha256: plan.manifestSha256, expires: new Date(plan.expiresAtMs).toISOString(),
+  });
+}
+
+function claim({ device, inode }: WindowVolume, windowId: string, manifest: object) {
+  if (typeof device !== "bigint" || typeof inode !== "bigint" || inode <= 0n || device <= 0n
+    || fs.statSync("/", { bigint: true }).dev === device) throw new Error("Expected a dedicated document volume");
+  const path = join(WINDOW_ROOT, windowId);
   assertEvidenceSafe(manifest);
   const pinned = new Map<string, fs.BigIntStats>();
   function verify(name: string, stat: fs.BigIntStats) {
@@ -89,6 +144,24 @@ export function claimDocumentDirectory({ device, inode }: WindowVolume, permits:
         } finally { fs.closeSync(fd); }
       }
       syncDirectory(path);
+    },
+    async verifyClosed(name: "gateway.jsonl" | "journal.jsonl", bytes: number, digest: string) {
+      check();
+      const fd = fs.openSync(join(path, name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      try {
+        const stat = fs.fstatSync(fd, { bigint: true });
+        if (!pinned.has(name) || !Number.isSafeInteger(bytes) || bytes < 1 || stat.size !== BigInt(bytes)) {
+          throw new Error("Finite evidence size mismatch");
+        }
+        verify(name, stat);
+        fs.fsyncSync(fd);
+        const hash = createHash("sha256");
+        for await (const chunk of fs.createReadStream("", { fd, autoClose: false, start: 0, end: bytes - 1 })) hash.update(chunk);
+        const after = fs.fstatSync(fd, { bigint: true });
+        verify(name, after);
+        check();
+        if (after.ctimeNs !== stat.ctimeNs || hash.digest("hex") !== digest) throw new Error("Finite evidence mismatch");
+      } finally { fs.closeSync(fd); }
     },
     readClosed(name: "gateway.jsonl" | "journal.jsonl") {
       check();

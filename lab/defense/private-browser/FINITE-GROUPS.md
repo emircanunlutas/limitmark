@@ -1,0 +1,51 @@
+# Finite private process groups
+
+[The existing browser entry points](README.md) and [document windows](DOCUMENT-WINDOW.md) retain their limits. The separate Linux library [startFiniteWindow](finite-supervisor.ts) takes an explicit [FinitePlan](finite-plan.ts). It has no CLI, network control endpoint, environment switch, traffic generator or deployment permission. It binds only the assigned loopback ports. Its caller must already own the private path, enrollment, build, guest charge ledger, disposable database, evidence volume, expiry and independent stop. Use a single deployment on a pinned volume and exclusive database. A new volume or a second host would create a separate protection domain.
+
+## Layout
+
+A generation has one supervisor and three authority processes. Each group adds four processes.
+
+| Process | Owns |
+|---|---|
+| Group | One authenticated visitor with one gateway queue, ingress, durable audit, journal and collector |
+| Plane | Its PB signing key, its normal L1 and L2 evaluators, sequence and event channel |
+| Boundary | Its own PB verification, BA signing key, sequence and event channel |
+| Application Guard and Next.js | BA and lineage signature verifications, request binding, handler and event channel |
+| Global Plane authority | One JourneyLanes instance for enrollment, admission budgets, credit uses, epochs and fairness |
+| Global Boundary authority | All PB replay entries in this generation |
+| Global application authority | All BA and lineage replay entries, reserved and settled as an atomic pair |
+
+Each group constructs a separate trust root. Its signer receives the corresponding private key. The replay authorities receive verified identifiers and signed time windows only. The Plane authority sees the projected operation and eligible token. No authority is an HTTP service. All three signature checks run in the appropriate verifier on every admission. No grant is reused.
+
+Each worker confirms its role, generation, number and immutable profile before serving. Commands are sequenced over an inherited descriptor. One outstanding command per pipe and one answer per sequence are allowed. No reconnect or resubmission is available. A worker checks its own time fence both before and after a shared reservation. Uncertain grants and settlements cannot authorize execution. The optional replay I/O threads handle descriptors. A single main thread per role still makes every decision.
+
+## Allocation
+
+Use [finiteProfile](finite-profile.ts) at startup. It freezes the resolved settings. One group is the default. More than one requires the exact aggregate counts in `budget`. One authenticated visitor and credential digest can appear only once. Reconnects use the same group's queue. No request header selects a worker or adjusts an allocation.
+
+| Resource per group | Default |
+|---|---:|
+| Gateway connections, active, waiting | 48, 12, 16 |
+| Waiting per visitor, pipeline per socket | 12, 8 |
+| Admission tokens, mTLS sockets | 76, 12 |
+| Ingress connections, in flight, read pool | 32, 16, 16 |
+| Audit records, bytes, sealed group limit | 88, 32,768, 16 |
+| Plane, Boundary and application connections | 512, 512, 256 |
+| Plane and Boundary read pools | 16 each |
+| Shape and lane evaluation slots | 64 each |
+| Queued, unacknowledged and frame events per producer | 4,096, 2,048, 256 |
+
+The shared replay capacity defaults to the existing retention formula. The number of optional I/O threads per replay owner defaults to zero. [Allocation validation](finite-concurrency.ts) computes the token total and enforces audit headroom and socket relationships. Visitor and pipeline bounds may only tighten. The finite stock caps of 128 groups and 120,000 operations per group are input bounds. They do not establish a tested group count, memory requirement, storage speed or throughput.
+
+The [document profile](finite-documents.ts) binds each ticket to a visitor, window, operation, exact page, receipt, size and SHA-256. Only `/` and `/gizlilik` are eligible. Every form release waits for the corresponding enrollment disposition. Form and enrollment are separate observations of the same protected read path. Credited and transaction profiles require actual submissions. They retain the existing admission rates, use limits and database semantics. An attempt rate and a successful mutation rate must be reported separately.
+
+## End of a window
+
+The supervisor verifies the disposable database, acquires an exclusive marker on its pinned volume and requires an empty, quiescent baseline. Every group's window is spent before activation. A competing supervisor cannot use alternative window IDs to multiply the budgets. A preparation failure before activation releases the marker after termination. Existing spend records remain consumed.
+
+After the last client completion, call `close()` and await the result. Admission closes before the group drains its audit, ingress, producers and channels. The groups verify closed file sizes and hashes, join independent counters to every request and publish local summaries. Global reconciliation checks owner snapshots, sequence continuity, both issuances, all three verifications, execution counts and newly committed inquiry IDs. Only the resolved supervisor result represents a successful close. Retain the raw guest and client evidence for an independent end-to-end join.
+
+Use `stop()` or the supplied abort signal for emergency termination. Loss of a peer, heartbeat, authority exchange, evidence, binding or deadline invalidates the generation. An abort after activation starts retains `.finite-active`. Preserve the failed evidence and establish that all workers, listeners and transactions are gone before recovering the volume. Never treat an expired timestamp as proof of shutdown. No window can be resumed.
+
+The application controller must still collect independent process telemetry, enforce the preapproved aggregate rate and duration, verify routing and generator headroom, and stop on external conditions. A successful local FIN alone cannot establish a deployment's capacity.

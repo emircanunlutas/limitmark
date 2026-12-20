@@ -1,4 +1,6 @@
 import { FORM_CONTENT_TYPE } from "../../../defense/core/semantic-request";
+import { isFormRoute } from "../../../defense/core/enrollment";
+import { inFiniteScope, type FiniteScope } from "../../../defense/core/finite-scope";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { channel } from "node:diagnostics_channel";
@@ -9,23 +11,18 @@ import { resolve } from "node:path";
 import { pipeline, type Duplex } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { L1_LIMITS, MUTATION_TARGET, RESPONSE_RELAY_HEADERS } from "../../../defense/core/types";
-import { receiveRelayBody } from "../../../defense/transport/relay-body";
+import { receiveRelayBody, type RelayBody } from "../../../defense/transport/relay-body";
+import { MAX_RELAYED_ASSET_BYTES } from "../browser-scope";
+import { finiteConcurrency, snapshotFiniteScope, type FiniteConcurrencyInput } from "./finite-concurrency";
 import { DOCUMENT_REF_HEADER, EARLY_RECEIPT_HEADER, RECEIPT_HEADER } from "./ingress";
 import { DocumentPermits } from "./document-permits";
+import { FiniteDocuments } from "./finite-documents";
 import { encodeReadAudit, openGatewayAudit } from "./gateway-audit-writer";
 
 const auditState = channel("limitmark.gateway.audit.state");
 
 const LOOPBACK = "127.0.0.1";
 const NO_CACHE = "private, no-store";
-const MAX_CONNECTIONS = 48;
-const MAX_ACTIVE = 12;
-// Four ordinary six-connection browser fan-outs can share twelve active slots.
-const MAX_WAITING = 16;
-const MAX_TOKENS = MAX_CONNECTIONS + MAX_ACTIVE + MAX_WAITING;
-// Undecided requests one socket may have parsed behind its pending decision or closing response.
-const MAX_PIPELINED = 8;
-const MAX_WAITING_PER_VISITOR = 12;
 const WAIT_MS = 500;
 const KEEP_ALIVE_MS = 5_000;
 const TIMEOUT_MS = 12_000;
@@ -34,7 +31,7 @@ const TOKEN = /^[a-zA-Z0-9_-]{43}$/; // 32 random bytes, base64url
 const RECEIPT = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.r[1-9]\d*$/;
 
 type TLS = Pick<ServerOptions, "cert" | "key" | "ca">;
-type AdmissionRefusal = "shutdown" | "post-busy" | "socket-busy" | "queue-full" | "visitor-wait-limit" | "queue-deadline";
+type AdmissionRefusal = "shutdown" | "post-busy" | "socket-busy" | "queue-full" | "visitor-wait-limit" | "queue-deadline" | "finite-scope";
 // Why a waiting read ended without dispatch: its connection closed, or an earlier failed response on it is closing it.
 type Cancellation = "connection-closed" | "earlier-response-failed";
 export type AuditEvent = {
@@ -71,18 +68,32 @@ function authenticate(req: IncomingMessage, credentials: ReadonlyMap<string, Buf
 }
 
 export function createStagingGateway(options: {
+  concurrency?: FiniteConcurrencyInput;
+  finiteScope?: FiniteScope;
+  /** Finite inquiry only. The owner must confirm the disposition of this exact render. */
+  beforeFormRelease?: (receipt: string) => Promise<void>;
   ingressPort: number;
   browserTls: TLS;
   ingressTls: TLS;
   credentials: ReadonlyMap<string, Buffer>;
   inquiryOrigin?: string;
   documents?: DocumentPermits;
+  finiteDocuments?: FiniteDocuments;
   audit: (event: AuditEvent) => void | Promise<void>;
   observe?: (sample: { tokens: number; active: number; waiting: number }) => void;
 }) {
-  const { ingressPort, browserTls, ingressTls, credentials, inquiryOrigin, audit, documents } = options;
-  if ("documents" in options && (!(documents instanceof DocumentPermits) || inquiryOrigin !== undefined
-    || credentials.size !== 1 || credentials.get(documents.visitor)?.length !== 32 || !documents.live())) {
+  const { ingressPort, browserTls, ingressTls, credentials, inquiryOrigin, audit, beforeFormRelease } = options;
+  const documents = options.finiteDocuments ?? options.documents;
+  const limits = finiteConcurrency(options.concurrency);
+  const scope = snapshotFiniteScope(options.finiteScope);
+  if (beforeFormRelease !== undefined && (typeof beforeFormRelease !== "function" || documents !== undefined)) {
+    throw new Error("Invalid form release barrier");
+  }
+  if (("documents" in options || "finiteDocuments" in options) && (
+    ("documents" in options && (!(options.documents instanceof DocumentPermits) || "finiteDocuments" in options))
+    || ("finiteDocuments" in options && (!(options.finiteDocuments instanceof FiniteDocuments) || !scope || scope.submit !== undefined))
+    || !documents || inquiryOrigin !== undefined || credentials.size !== 1
+    || credentials.get(documents.visitor)?.length !== 32 || !documents.live())) {
     throw new Error("Expected an isolated document window for one visitor");
   }
   if (!Number.isInteger(ingressPort) || ingressPort < 1 || ingressPort > 65535 || !ingressTls.ca) {
@@ -90,7 +101,7 @@ export function createStagingGateway(options: {
   }
   const ingressAgent = new Agent({
     ...ingressTls, minVersion: "TLSv1.3", rejectUnauthorized: true,
-    keepAlive: true, maxSockets: MAX_ACTIVE, maxFreeSockets: 4, timeout: 4_000,
+    keepAlive: true, maxSockets: limits.gatewayMtlsSockets, maxFreeSockets: Math.min(4, limits.gatewayMtlsSockets), timeout: 4_000,
     // New connections must present the gateway leaf, including after a pooled connection retires.
     maxCachedSessions: 0,
   });
@@ -176,7 +187,7 @@ export function createStagingGateway(options: {
   }
 
   function pumpWaiting() {
-    while (active < MAX_ACTIVE && waiting.size) {
+    while (active < limits.gatewayActive && waiting.size) {
       const next = waiting.values().next().value!;
       if (!next.ready) return;
       next.start();
@@ -191,7 +202,7 @@ export function createStagingGateway(options: {
       for (const [socket, state] of sockets) {
         if (closing.has(socket)) state.pending.length = 0;
         if (state.busy || socket.destroyed) continue;
-        if (state.pending.length && tokens < MAX_TOKENS) {
+        if (state.pending.length && tokens < limits.gatewayTokens) {
           const { req, res } = state.pending.shift()!;
           beginDecision(req, res, state);
         }
@@ -217,7 +228,7 @@ export function createStagingGateway(options: {
     if (closing.has(socket)) {
       const count = (dropped.get(socket) ?? 0) + 1;
       dropped.set(socket, count);
-      if (count > MAX_PIPELINED) socket.destroy();
+      if (count > limits.gatewayPipelined) socket.destroy();
       return;
     }
     responseOrder.set(res, ++requestOrder);
@@ -234,9 +245,9 @@ export function createStagingGateway(options: {
     }
     // The relay installs its own error handler once a body is being forwarded.
     req.on("error", () => {});
-    if (!state.busy && !state.pending.length && tokens < MAX_TOKENS) {
+    if (!state.busy && !state.pending.length && tokens < limits.gatewayTokens) {
       beginDecision(req, res, state);
-    } else if (state.pending.length >= MAX_PIPELINED) {
+    } else if (state.pending.length >= limits.gatewayPipelined) {
       documents?.fail("transport");
       socket.destroy();
     } else {
@@ -318,17 +329,18 @@ export function createStagingGateway(options: {
       const forbidden = post && (req.headersDistinct.origin?.length !== 1 || req.headers.origin !== inquiryOrigin);
       const refusal = invalid ? 400 : tooLarge ? 413 : forbidden ? 403 : wrongType ? 415 : !post && req.method !== "GET" ? 405 : 0;
       if (refusal) return refuse(refusal);
+      if (scope && !inFiniteScope(scope, req.method ?? "", target)) return refuse(403, "finite-scope");
       if (!server.listening) return refuse(503, "shutdown");
       const dispatch = () => {
         // This is after the durable authorization and any queue ACK, even for a delayed waiter.
         if (documents && !documents.dispatch(id)) return refuse(503, "shutdown");
         relay(req, res, id, target, post, length?.[0], releaseToken);
       };
-      if (active < MAX_ACTIVE && (post ? !waiting.has(socket) : !waiting.size)) return dispatch();
+      if (active < limits.gatewayActive && (post ? !waiting.has(socket) : !waiting.size)) return dispatch();
       if (post) return refuse(503, "post-busy");
       if (waiting.has(socket)) return refuse(503, "socket-busy");
-      if (waiting.size >= MAX_WAITING) return refuse(503, "queue-full");
-      if ([...waiting.values()].filter(entry => entry.visitor === visitor).length >= MAX_WAITING_PER_VISITOR) {
+      if (waiting.size >= limits.gatewayWaiting) return refuse(503, "queue-full");
+      if ([...waiting.values()].filter(entry => entry.visitor === visitor).length >= limits.gatewayWaitingPerVisitor) {
         return refuse(503, "visitor-wait-limit");
       }
       const deadline = performance.now() + WAIT_MS;
@@ -408,6 +420,9 @@ export function createStagingGateway(options: {
     let upstreamBroken = false;
     let ingressResponse: IncomingMessage | undefined;
     let reservation: string | undefined;
+    const formBarrier = beforeFormRelease && isFormRoute(req.method ?? "", target)
+      ? { wait: beforeFormRelease, deadline: performance.now() + TIMEOUT_MS } : undefined;
+    let cancelForm: (() => void) | undefined;
     const left = () => res.destroyed || socket.destroyed;
 
     function abortUpstream(error?: Error) {
@@ -432,6 +447,7 @@ export function createStagingGateway(options: {
       record({ id, kind }, then);
     }
     function gone() {
+      cancelForm?.();
       if (releaseOnGone) release();
       else if (streaming && !res.writableFinished) delivery("delivery_reset");
       else if (!settled && reservation && !expired) {
@@ -477,14 +493,31 @@ export function createStagingGateway(options: {
         response.destroy();
         return record({ id, kind: "upstream_failure", status: 502, receipt: documents.receipt(id) }, () => failDelivery(502));
       }
+      const barrier = status === 200 ? formBarrier : undefined;
+      if (barrier && (!receipt || response.headersDistinct[RECEIPT_HEADER]?.length !== 1)) {
+        response.destroy();
+        closeAfter(res);
+        return record({ id, kind: "upstream_failure", status: 502 }, ok => failDelivery(ok ? 502 : 503));
+      }
+      // Drain the bounded render immediately. Waiting on its enrollment before
+      // draining can deadlock a producer whose delivery triggers enrollment.
+      const form = barrier && receipt ? {
+        body: new Promise<RelayBody | null>(resolve => {
+          receiveRelayBody(response, MAX_RELAYED_ASSET_BYTES, resolve, () => resolve(null));
+        }),
+        wait: () => barrier.wait(receipt),
+        deadline: barrier.deadline,
+      } : undefined;
       record({ id, kind: "ingress_response", status, receipt }, ok => {
         if (!ok) {
-          response.destroy();
+          if (form) abortUpstream();
+          else response.destroy();
           return failDelivery(503);
         }
-        if (left() || expired || upstreamBroken || response.aborted || response.destroyed) {
+        if (left() || expired || upstreamBroken || response.aborted || (!form && response.destroyed)) {
           if (!left() && !expired) closeAfter(res);
-          response.destroy();
+          if (form) abortUpstream();
+          else response.destroy();
           return delivery("delivery_reset", () => {
             if (left() || expired) release();
             else failDelivery(auditHealthy ? 502 : 503);
@@ -501,6 +534,34 @@ export function createStagingGateway(options: {
         if (!receipt) delete headers[RECEIPT_HEADER];
         streaming = true;
         res.once("finish", () => delivery("delivery_finished"));
+        if (form) {
+          const blocked = () => terminal || released || expired || left() || upstreamBroken || !auditHealthy
+            || earlierResponseCloses(res) || performance.now() >= form.deadline;
+          const reset = () => {
+            if (terminal || released) return;
+            closeAfter(res);
+            abortUpstream();
+            delivery("delivery_reset", () => {
+              if (left() || expired) release();
+              else failDelivery(auditHealthy ? 502 : 503);
+            });
+          };
+          // A close (including the existing response deadline) frees the body
+          // even if the owner cannot answer. Never allow a late grant to send it.
+          const send = async () => {
+            const body = await form.body;
+            if (!body || blocked()) return reset();
+            const closed = new Promise<false>(resolve => { cancelForm = () => resolve(false); });
+            try {
+              const grant = form.wait();
+              if (!(grant instanceof Promise) || await Promise.race([grant, closed]) !== undefined || blocked()) return reset();
+            } finally { cancelForm = undefined; }
+            res.writeHead(status, { ...headers, "content-length": body.length });
+            body.end(res);
+          };
+          void send().catch(reset);
+          return;
+        }
         if (documents) {
           // Keep the visitor's integrity barrier. Invalid documents never stream to the caller.
           const reset = () => {
@@ -511,7 +572,8 @@ export function createStagingGateway(options: {
           if (status !== 200 || !receipt || response.headersDistinct[RECEIPT_HEADER]?.length !== 1
             || !/^text\/html(?:;\s*charset=utf-8)?$/i.test(response.headers["content-type"] ?? "")
             || response.headers.location !== undefined) return reset();
-          return receiveRelayBody(response, documents.expectedBody.bytes, body => {
+          const expected = documents instanceof FiniteDocuments ? documents.bytes(id) : documents.expectedBody.bytes;
+          return receiveRelayBody(response, expected, body => {
             if (left() || expired || !documents.accepts(id, receipt, body.contiguous())) return reset();
             res.writeHead(200, { ...headers, "content-length": body.length });
             body.end(res);
@@ -537,6 +599,7 @@ export function createStagingGateway(options: {
     });
     const timer = setTimeout(() => {
       expired = true;
+      cancelForm?.();
       abortUpstream(new Error("Staging ingress deadline"));
       if (ingressResponse) res.destroy();
     }, TIMEOUT_MS);
@@ -555,7 +618,7 @@ export function createStagingGateway(options: {
   }, handle);
   server.on("checkContinue", handle);
   server.on("checkExpectation", handle);
-  server.maxConnections = MAX_CONNECTIONS;
+  server.maxConnections = limits.gatewayConnections;
   if (documents) {
     const connections = new Set<Duplex>();
     const cut = () => {

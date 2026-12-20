@@ -16,6 +16,7 @@
 import http from "node:http";
 import { relayRequest, RequestOwners, responseClosed } from "../transport/request-owner";
 import { PrivateReadPool } from "../transport/private-read-pool";
+import { inFiniteScope, type FiniteScope } from "../core/finite-scope";
 import type { AddressInfo, Socket } from "node:net";
 import { randomBytes } from "node:crypto";
 import { LayerComposer, type ComposerOptions, type ComposerStats } from "../core/composer";
@@ -62,6 +63,8 @@ export type FrontOptions = {
   ingress?: { ip: string; port: number };
   privateInquiryKey?: string;
   privateReadPool?: true;
+  privateReadSockets?: number;
+  finiteScope?: FiniteScope;
   /** Connection cap of the listener (default 512). */
   maxConnections?: number;
   /**
@@ -208,7 +211,7 @@ export function createFront(options: FrontOptions): Front {
   const maxResponseBytes = options.maxResponseBytes ?? 1_048_576;
   const owners = new RequestOwners();
   const oneShot = new http.Agent({ keepAlive: false });
-  const pool = options.privateReadPool && !options.ingress ? new PrivateReadPool() : undefined;
+  const pool = options.privateReadPool && !options.ingress ? new PrivateReadPool(options.privateReadSockets) : undefined;
   const stats: FrontStats = { accepted: 0, inFlight: 0, inFlightHighWater: 0, parserRejected: 0, proxied: 0, completed: 0, aborted: 0, strippedHeaders: 0 };
   const sockets = new Set<Socket>();
   const hopStats: HopStats = { issued: 0, signFailures: 0, droppedUnbound: 0 };
@@ -292,6 +295,11 @@ export function createFront(options: FrontOptions): Front {
   });
 
   async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    if (options.finiteScope && !inFiniteScope(options.finiteScope, req.method ?? "", req.url ?? "")) {
+      res.writeHead(403, { "content-length": 0, connection: "close", "cache-control": "no-store" });
+      res.end();
+      return;
+    }
     if (inquiryAuthorization && req.method === "POST") {
       const header = req.headersDistinct.authorization;
       const supplied = Buffer.from(header?.length === 1 ? header[0] : "");
@@ -431,6 +439,7 @@ export function createFront(options: FrontOptions): Front {
       ...(decision.touched !== undefined ? { touched: decision.touched } : {}),
       ...(decision.held && { held: true }),
       ...(decision.creditTag !== undefined ? { creditTag: decision.creditTag } : {}),
+      ...(decision.policySeq !== undefined ? { policySeq: decision.policySeq } : {}),
       ...(decision.dt !== undefined ? { dt: decision.dt, lvl: decision.lvl, lseq: decision.lseq } : {}),
       ...(decision.basis !== undefined ? { basis: decision.basis, shadow: decision.shadow } : {}),
     });

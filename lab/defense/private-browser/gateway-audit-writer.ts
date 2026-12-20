@@ -3,13 +3,11 @@ import { closeSync, fsync, openSync, write } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { assertEvidenceSafe } from "../../evidence/redact";
 import type { AuditEvent } from "./staging-gateway";
+import { finiteConcurrency, type FiniteConcurrencyInput } from "./finite-concurrency";
 
 const auditWriterState = channel("limitmark.gateway.audit.writer");
 
 const ACK_DEADLINE_MS = 10_000;
-const MAX_RECORDS = 88;
-const MAX_BYTES = 32 * 1024;
-const MAX_GROUP = 16;
 
 type Failure = "write" | "short-write" | "fsync" | "deadline" | "closed" | "encode" | "bound" | "close";
 type Callbacks = {
@@ -42,13 +40,18 @@ export function encodeInquiryAudit({ id, receipt, ...event }: AuditEvent, at: st
 }
 
 export function openGatewayAudit<Event>(path: string, encode: (event: Event, at: string) => string, options: {
+  concurrency?: FiniteConcurrencyInput;
   io?: Callbacks;
   groupCommit?: boolean;
   deadlineMs?: number;
   onFailure?: (reason: Failure) => void;
 } = {}) {
   const { io = file, deadlineMs = ACK_DEADLINE_MS, onFailure } = options;
-  const groupLimit = options.groupCommit ? MAX_GROUP : 1;
+  const limits = finiteConcurrency(options.concurrency);
+  if (options.concurrency !== undefined && (!Number.isSafeInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > ACK_DEADLINE_MS)) {
+    throw new Error("Invalid finite audit deadline");
+  }
+  const groupLimit = options.groupCommit ? limits.auditGroup : 1;
   const fd = openSync(path, "wx", 0o600);
   const queue: Pending[] = [];
   let bytes = 0;
@@ -163,7 +166,7 @@ export function openGatewayAudit<Event>(path: string, encode: (event: Event, at:
           fail("encode");
         }
         if (data) {
-          if (queue.length >= MAX_RECORDS || bytes + data.length > MAX_BYTES) fail("bound");
+          if (queue.length >= limits.auditRecords || bytes + data.length > limits.auditBytes) fail("bound");
           else return new Promise((resolve, reject) => {
             queue.push({ data, enqueuedAt, deadline, resolve, reject });
             bytes += data.length;

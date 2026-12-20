@@ -13,6 +13,7 @@ import type { L2Params } from "../../defense/plane/l2-protocol";
 import type { FenceRequest, FinalityReport } from "../../defense/core/finality";
 import type { DrainTarget } from "../../defense/core/ledger";
 import type { CollectorSink, PlaneFin } from "./collector";
+import type { RoleLaunch } from "./private-browser/finite-role";
 
 const PLANE_ENTRY = path.join(REPOSITORY_ROOT, "defense", "plane", "main.ts");
 /** The Slice-3 production entry (L2 always present, no injected dependency). */
@@ -42,8 +43,13 @@ export class PlaneProcess {
     });
   }
 
-  static async start(collector: CollectorSink, options: PlaneStartOptions, timeoutMs = 20_000, entry: string = PLANE_ENTRY): Promise<PlaneProcess> {
-    const child = fork(entry, [], { execArgv: process.execArgv, cwd: REPOSITORY_ROOT, stdio: ["ignore", "ignore", "ignore", "ipc"], serialization: "json" });
+  static async start(collector: CollectorSink, options: PlaneStartOptions, timeoutMs = 20_000, entry: string = PLANE_ENTRY, authority?: RoleLaunch): Promise<PlaneProcess> {
+    if (authority && entry !== PLANE_L2_ENTRY) throw new Error("Expected private L2 composition");
+    const child = fork(authority ? path.join(REPOSITORY_ROOT, "lab/defense/private-browser/finite-plane-main.ts") : entry, [], {
+      execArgv: process.execArgv, cwd: REPOSITORY_ROOT,
+      stdio: ["ignore", "ignore", "ignore", "ipc", ...(authority ? [authority.fd] : [])], serialization: "json",
+    });
+    authority?.attach(child);
     return new Promise<PlaneProcess>((resolve, reject) => {
       let instance: PlaneProcess | null = null;
       const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("the defense plane did not become ready")); }, timeoutMs);

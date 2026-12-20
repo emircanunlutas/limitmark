@@ -1,4 +1,5 @@
 import { FORM_CONTENT_TYPE } from "../../../defense/core/semantic-request";
+import { inFiniteScope, type FiniteScope } from "../../../defense/core/finite-scope";
 import { once } from "node:events";
 import http from "node:http";
 import { receiveRelayBody } from "../../../defense/transport/relay-body";
@@ -11,13 +12,15 @@ import { L1_LIMITS, MUTATION_TARGET, NONCE_HEADER, OUTCOME_HEADER, RESPONSE_RELA
 import { MAX_RELAYED_ASSET_BYTES, READ_ONLY_PAGE_TARGETS } from "../browser-scope";
 import { newNonce } from "../client";
 import type { Collector, RequestMeta } from "../collector";
+import { FiniteDocuments, FINITE_REQUESTS_PER_GROUP } from "./finite-documents";
+import { finiteConcurrency, snapshotFiniteScope, type FiniteConcurrencyInput } from "./finite-concurrency";
 
 export const RECEIPT_HEADER = "x-limitmark-receipt";
 export const EARLY_RECEIPT_HEADER = "x-limitmark-early-receipt";
 export const DOCUMENT_REF_HEADER = "x-limitmark-document-ref";
 const DOCUMENT_REF = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const LOOPBACK = "127.0.0.1";
-export const MAX_IN_FLIGHT = 16;
+export { MAX_IN_FLIGHT } from "./finite-concurrency";
 const RESPONSE_DEADLINE_MS = 8_000;
 
 /** Where the ingress records each request it forwards. Admission is refused when no record can be reserved. */
@@ -43,6 +46,8 @@ export function runLedger(collector: Collector, runId: string): IngressLedger {
 
 type DocumentGrant = { step: number; bind: (receipt: string) => boolean };
 type Options = {
+  concurrency?: FiniteConcurrencyInput;
+  finiteScope?: FiniteScope;
   port: number;
   planePort: number;
   tls: Pick<ServerOptions, "ca" | "cert" | "key">;
@@ -53,6 +58,7 @@ type Options = {
   documentGatewayFingerprint?: string;
   /** Synchronously consume the gateway's one-use operation permit, even if ledger admission later fails. */
   documentReservation?: (id: string) => DocumentGrant | null;
+  finiteDocuments?: FiniteDocuments;
 };
 /**
  * `admitted` requests were recorded and forwarded to the Plane. The refusals never reach the Plane: `httpRefusals` (malformed, wrong
@@ -62,13 +68,20 @@ type Options = {
 export type IngressCounts = { tlsErrors: number; httpRefusals: number; busyRefusals: number; evidenceRefusals: number; admitted: number };
 
 export function createPrivateBrowserIngress(options: Options) {
+  const limits = finiteConcurrency(options.concurrency);
+  const scope = snapshotFiniteScope(options.finiteScope);
   const { port, planePort, tls, ledger, assets, inquiry, documentGatewayFingerprint, documentReservation } = options;
-  if ("documentGatewayFingerprint" in options || "documentReservation" in options) {
+  const { finiteDocuments } = options;
+  if ("documentGatewayFingerprint" in options || "documentReservation" in options || "finiteDocuments" in options) {
     if (inquiry !== undefined) throw new Error("Document and inquiry ingress are mutually exclusive");
     if (typeof documentGatewayFingerprint !== "string" || !/^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(documentGatewayFingerprint)) {
       throw new Error("Expected a canonical SHA-256 document gateway fingerprint");
     }
-    if (typeof documentReservation !== "function") throw new Error("Expected a document reservation check");
+    if ("finiteDocuments" in options) {
+      if (!(finiteDocuments instanceof FiniteDocuments) || !scope || scope.submit !== undefined || "documentReservation" in options) {
+        throw new Error("Invalid finite document reservation");
+      }
+    } else if (typeof documentReservation !== "function") throw new Error("Expected a document reservation check");
   }
   for (const value of [port, planePort]) {
     if (!Number.isInteger(value) || value < 1 || value > 65_535) throw new Error("Expected a fixed listener port");
@@ -77,7 +90,7 @@ export function createPrivateBrowserIngress(options: Options) {
   const sockets = new Set<Duplex>();
   const pages = new Set(READ_ONLY_PAGE_TARGETS);
   const counts: IngressCounts = { tlsErrors: 0, httpRefusals: 0, busyRefusals: 0, evidenceRefusals: 0, admitted: 0 };
-  const reads = new PrivateReadPool();
+  const reads = new PrivateReadPool(limits.ingressReadSockets);
   let inFlight = 0;
   let closing = false;
   // The first response on a connection that ends it. Node still parses a request pipelined behind such a response and emits it, but
@@ -104,7 +117,7 @@ export function createPrivateBrowserIngress(options: Options) {
     maxHeaderSize: 8_192, headersTimeout: 5_000, requestTimeout: 5_000, keepAliveTimeout: 5_000,
     connectionsCheckingInterval: 1_000, shouldUpgradeCallback: () => false,
   }, handle);
-  server.maxConnections = 32;
+  server.maxConnections = limits.ingressConnections;
   server.maxRequestsPerSocket = 16;
   server.on("connection", socket => {
     sockets.add(socket);
@@ -158,10 +171,16 @@ export function createPrivateBrowserIngress(options: Options) {
     if (!post && req.method !== "GET") return refuse(res, 405);
     if (documentGatewayFingerprint !== undefined) {
       const peer = req.socket as TLSSocket;
-      if (target !== "/" || !peer.authorized || peer.getProtocol() !== "TLSv1.3"
+      if ((target !== "/" && (!finiteDocuments || target !== "/gizlilik")) || !peer.authorized || peer.getProtocol() !== "TLSv1.3"
         || peer.getPeerCertificate()?.fingerprint256 !== documentGatewayFingerprint) return refuse(res, 403);
     }
-    if (closing || inFlight >= MAX_IN_FLIGHT || behind || (!post && !reads.available())) {
+    if (scope && inquiry) {
+      const peer = req.socket as TLSSocket;
+      if (!peer.authorized || peer.getProtocol() !== "TLSv1.3"
+        || peer.getPeerCertificate()?.fingerprint256 !== inquiry.gatewayFingerprint) return refuse(res, 403);
+    }
+    if (scope && !inFiniteScope(scope, req.method ?? "", target)) return refuse(res, 403);
+    if (closing || inFlight >= limits.ingressInFlight || behind || (!post && !reads.available())) {
       counts.busyRefusals++;
       return empty(res, 503);
     }
@@ -170,10 +189,10 @@ export function createPrivateBrowserIngress(options: Options) {
       const refs = req.headersDistinct[DOCUMENT_REF_HEADER];
       if (refs?.length !== 1 || !DOCUMENT_REF.test(refs[0])) return refuse(res, 403);
       try {
-        const value = documentReservation?.(refs[0]);
+        const value = finiteDocuments ? finiteDocuments.reserve(refs[0], target) : documentReservation?.(refs[0]);
         if (!value || typeof value !== "object" || Array.isArray(value) || "then" in value) return refuse(res, 403);
         const { step, bind } = value;
-        if (!Number.isInteger(step) || step < 1 || step > 512 || typeof bind !== "function") return refuse(res, 403);
+        if (!Number.isInteger(step) || step < 1 || step > (finiteDocuments ? FINITE_REQUESTS_PER_GROUP : 512) || typeof bind !== "function") return refuse(res, 403);
         grant = { step, bind: receipt => bind.call(value, receipt) };
       } catch {
         return refuse(res, 403);
