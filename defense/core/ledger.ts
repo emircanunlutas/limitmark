@@ -654,9 +654,9 @@ export class BoundedEventChannel<E extends StreamEvent = PlaneEvent> {
     this.flush();
     if (this.satisfied(target)) return Promise.resolve(true);
     return new Promise<boolean>((resolve) => {
-      let timeout: NodeJS.Timeout | undefined;
+      // wake() runs only from settle(), after the waiter was pushed below, so `timeout` is always initialised by then.
       const waiter: DrainWaiter = { target, wake: () => { clearTimeout(timeout); resolve(true); } };
-      timeout = setTimeout(() => { this.waiters = this.waiters.filter((w) => w !== waiter); resolve(false); }, timeoutMs);
+      const timeout = setTimeout(() => { this.waiters = this.waiters.filter((w) => w !== waiter); resolve(false); }, timeoutMs);
       this.waiters.push(waiter);
     });
   }

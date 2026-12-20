@@ -764,7 +764,9 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
           record(codes.loss, `${watch.name} answered the fence with an invalid delivery target`);
         } else if (target.lastSeq < watch.fenceFloor.lastSeq || target.count < watch.fenceFloor.received) {
           record(codes.loss, `${watch.name} answered the fence with a delivery target older than events received before the fence`);
-        } else if (channel.received < target.count || point.received < target.count || (target.dropped === 0 && point.lastSeq < target.lastSeq)) {
+        } else if (channel.received < target.count) {
+          // The router's own receipt needs no separate test: with consistent stats count <= received <= sent, and sent equal to what
+          // the router received (and lastSeq to sent when drop-free) is checked unconditionally above.
           record(codes.loss, `${watch.name} reports a drained checkpoint before its earlier events arrived`);
         }
       }

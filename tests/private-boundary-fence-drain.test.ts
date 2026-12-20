@@ -66,8 +66,10 @@ test("real Boundary: fenced checkpoints drain to their target under continuous t
         http.get({ host: "127.0.0.1", port: workerData.port, path: "/", agent }, res => { res.resume(); res.on("end", () => answered++); }).on("error", () => undefined); } }, 5);
       parentPort.on("message", () => { running = false; clearInterval(timer); setTimeout(() => { agent.destroy(); parentPort.postMessage({ sent, answered }); }, 200); });
     `, { eval: true, workerData: { port } });
-    const fin = (fence?: { segment: number; id: number }) => new Promise<Reply & { routerReceived: number; routerLastSeq: number }>(resolve => {
-      finished = resolve as never;
+    // Also returns what this side had received when it sent the FIN: every such event was emitted before the Boundary handled the fence.
+    const fin = (fence?: { segment: number; id: number }) => new Promise<Reply & { routerReceived: number; routerLastSeq: number; floor: { received: number; lastSeq: number } }>(resolve => {
+      const floor = { received, lastSeq };
+      finished = (reply => resolve({ ...reply, floor } as never)) as never;
       child.send({ type: "fin", ...(fence && { fence }) });
     });
 
@@ -84,6 +86,8 @@ test("real Boundary: fenced checkpoints drain to their target under continuous t
       assert.equal(reply.channel.dropped, 0);
       assert.equal(reply.channel.sent, reply.routerReceived, "ordered IPC: the answer follows every frame it counts");
       assert.ok(reply.routerReceived >= target.count && reply.routerLastSeq >= target.lastSeq, "every pre-fence event arrived here first");
+      assert.ok(target.lastSeq >= reply.floor.lastSeq && target.count >= reply.floor.received, "the target was captured at the fence, not before it");
+      assert.ok(reply.floor.lastSeq > 0, "traffic was flowing when the fence was sent");
       assert.ok(reply.channel.received >= target.count);
       const report = parseFinalityReport(reply.finality);
       assert.ok(report && report.segment === 1 && report.id === id, "finality report answers exactly this fence");
