@@ -4,7 +4,8 @@ import net from "node:net";
 import { test } from "node:test";
 import type { OriginEvent, PlaneEvent } from "../defense/core/ledger";
 import { terminalOutcome } from "../defense/core/ledger";
-import type { Layer, LayerVerdict } from "../defense/core/types";
+import { L1_LIMITS, type Layer, type LayerRequest, type LayerVerdict } from "../defense/core/types";
+import { ShapeGate } from "../defense/layers/a7-shape-gate";
 import { createSyntheticOrigin } from "../defense/origin/synthetic-origin";
 import { createFront } from "../defense/plane/front";
 
@@ -204,6 +205,44 @@ test("event-loop safety: an oversized body is rejected from its declared length 
     assert.equal(r.front.gate?.stats().grammarParses, 0, "the grammar parser never ran");
     assert.equal(r.originEvents.length, 0);
   } finally { await r.close(); }
+});
+
+test("the front gives L1 an exact, owned byte span for split POST writes up to the body limit", { timeout: 20_000 }, async t => {
+  const servers = t.mock.method(http, "createServer");
+  const seen: LayerRequest[] = [];
+  const gate = new ShapeGate();
+  const r = await rig({ layer: { id: gate.id, evaluate(request) { seen.push(request); return gate.evaluate(request); } } });
+  t.after(() => r.close());
+  const front = servers.mock.calls.map(call => call.result).find(server => {
+    const address = server?.address();
+    return address && typeof address !== "string" && address.port === r.port;
+  });
+  assert.ok(front);
+  for (const size of [31, L1_LIMITS.maxBodyBytes]) {
+    const id = nonce();
+    const prefix = "name=%C3%BC&notes=";
+    const body = prefix + "x".repeat(size - prefix.length - 1) + "&";
+    await new Promise<void>((resolve, reject) => {
+      const req = http.request({
+        host: "127.0.0.1", port: r.port, method: "POST", path: "/api/public-inquiries", agent: false,
+        headers: { "x-ba0-nonce": id, "content-type": "application/x-www-form-urlencoded", "content-length": size },
+      }, response => { response.on("end", resolve); response.resume(); });
+      req.on("error", reject);
+      // Wait until the real server has read the first bytes. Two consecutive writes may arrive as one chunk.
+      front.once("request", incoming => incoming.once("data", () => req.end(body.slice(6))));
+      req.write(body.slice(0, 6));
+    });
+    assert.equal(seen.length, 1);
+    const request = seen.shift()!;
+    assert.equal(request.bodyStatus, "complete");
+    assert.ok(request.body);
+    assert.deepEqual(request.body, new Uint8Array(Buffer.from(body)));
+    assert.equal(request.body.byteOffset, 0);
+    assert.equal(request.body.buffer.byteLength, size);
+    assert.equal(r.eventsFor(id).find(e => e.kind === "L1_REJECTED")?.reason,
+      size > L1_LIMITS.maxFieldEncodedBytes ? "a7.form_field_too_long" : "a7.form_grammar_invalid");
+  }
+  assert.equal(r.originEvents.length, 0);
 });
 
 test("a valid POST is proxied with its body intact and the grammar parser ran exactly once", async () => {

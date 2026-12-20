@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { REJECT_REASONS, REJECT_STAGE, type BodyStatus, type LayerRequest, type RejectReason } from "../defense/core/types";
+import { L1_LIMITS, REJECT_REASONS, REJECT_STAGE, type BodyStatus, type LayerRequest, type RejectReason } from "../defense/core/types";
 import { ALLOWED_FORM_FIELDS, ShapeGate } from "../defense/layers/a7-shape-gate";
 
 const TOKEN = "T".repeat(43);
@@ -50,6 +50,32 @@ test("the grammar checks strict UTF-8, strips one leading BOM and leaves the wir
   for (const suffix of ["+", "%2B", "%20", "%EF%BB%BF"]) {
     assert.deepEqual(verdict(post("submissionToken=" + TOKEN.slice(1) + suffix)), { kind: "reject", reason: "a7.form_token_malformed" });
   }
+});
+
+test("form parsing reads exactly the supplied byte view and leaves the backing bytes untouched", () => {
+  const prefix = "system=" + "s".repeat(11_000) + "&objective=" + "o".repeat(11_000) + "&notes=";
+  const full = prefix.padEnd(L1_LIMITS.maxBodyBytes, "n");
+  assert.deepEqual(verdict(post(full)), { kind: "pass" });
+  for (const value of ["", "name=A&notes=" + "%26".repeat(4_000), full, "name=%", "email=\xff"]) {
+    const backing = enc("\xff&&" + value + "&bad=\xff");
+    const saved = backing.slice();
+    const request = post(value);
+    const expected = verdict(request);
+    for (const body of [backing.subarray(3, 3 + value.length), Buffer.from(backing.buffer, 3, value.length)]) {
+      assert.deepEqual(verdict({ ...request, body }), expected);
+      assert.deepEqual(backing, saved);
+    }
+  }
+});
+
+test("the form alphabet precedes the field cap, which precedes all per-field errors", () => {
+  const limit = L1_LIMITS.maxFormFields;
+  const atLimit = "name=x" + "&name=y".repeat(limit - 1);
+  assert.deepEqual(verdict(post(atLimit)), { kind: "reject", reason: "a7.form_field_duplicate" });
+  for (const excess of [atLimit + "&", "&".repeat(limit), "bad=%" + "&".repeat(limit), "&".repeat(L1_LIMITS.maxBodyBytes)]) {
+    assert.deepEqual(verdict(post(excess)), { kind: "reject", reason: "a7.form_field_count_exceeded" });
+  }
+  assert.deepEqual(verdict(post("&".repeat(limit) + "\xff")), { kind: "reject", reason: "a7.body_encoding_invalid" });
 });
 
 test("header selection keeps case-insensitive counts and the original validation order", () => {
