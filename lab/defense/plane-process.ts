@@ -11,6 +11,7 @@ import { REPOSITORY_ROOT } from "../evidence/manifest";
 import type { PlaneControl, PlaneInit, PlaneMessage } from "../../defense/plane/protocol";
 import type { L2Params } from "../../defense/plane/l2-protocol";
 import type { FenceRequest, FinalityReport } from "../../defense/core/finality";
+import type { DrainTarget } from "../../defense/core/ledger";
 import type { CollectorSink, PlaneFin } from "./collector";
 
 const PLANE_ENTRY = path.join(REPOSITORY_ROOT, "defense", "plane", "main.ts");
@@ -67,8 +68,11 @@ export class PlaneProcess {
       this.send({ type: "ack", received });
     } else if (message.type === "fin_result") {
       // A fenced FIN (continuous evidence) is answered with the producer's finality report; it is passed on unchanged.
-      const finality = (message as { finality?: FinalityReport }).finality;
-      const fin: PlaneFin = { drained: message.drained, channel: message.channel, advisory: message.advisory, ...(finality !== undefined && { finality }) };
+      const { finality, drainTarget } = message as { finality?: FinalityReport; drainTarget?: DrainTarget };
+      const fin: PlaneFin = {
+        drained: message.drained, channel: message.channel, advisory: message.advisory,
+        ...(finality !== undefined && { finality }), ...(drainTarget !== undefined && { drainTarget }),
+      };
       this.collector.planeFinished(fin);
       this.finWaiter?.(fin);
     } else if (typeof (message as { type?: unknown }).type === "string") {

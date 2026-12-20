@@ -39,12 +39,14 @@ function main(): void {
       } else if (raw.type === "ack") {
         channel?.acknowledge(raw.received);
       } else if (raw.type === "fin" && channel && boundary) {
-        // The fence is applied and reported at the instant the message is handled; the drain then delivers every earlier event first.
+        // The fence is applied and reported at the instant the message is handled, and the delivery target is captured in the same
+        // synchronous step: the fenced drain then delivers every earlier event first while later activity continues.
         const fence = parseFence(raw.fence);
         const report = fence === null ? null : finality.fence(fence);
+        const target = report === null ? null : channel.checkpointTarget();
         if (raw.fence === undefined) await boundary.drainPrivate();
-        const drained = await channel.drain(3_000);
-        send({ type: "fin_result", drained, channel: channel.stats(), stats: boundary.stats(), ...(report !== null && { finality: report }) });
+        const drained = target === null ? await channel.drain(3_000) : await channel.drainThrough(target, 3_000);
+        send({ type: "fin_result", drained, channel: channel.stats(), stats: boundary.stats(), ...(report !== null && target !== null && { finality: report, drainTarget: target }) });
       } else if (raw.type === "stop") {
         await boundary?.close();
         process.exit(0);

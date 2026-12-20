@@ -15,7 +15,8 @@
  *  - Sealing, one segment at a time, in order: wait for the segment's requests at the ingress (bounded by `settleMs`), then FENCE the
  *    segment at every producer (a FIN that carries the fence; the processes keep serving). Each producer, at that instant, starts
  *    refusing every later arrival of the segment's requests before processing them and reports how many of them it is still
- *    processing; its queue drain then delivers every earlier event. The fence is retried (bounded by `finalityMs`) until no producer
+ *    processing; it captures its channel's delivery target at the same instant, and its drain then delivers every earlier event while
+ *    later events keep flowing (defense/core/ledger.ts `drainThrough`). The fence is retried (bounded by `finalityMs`) until no producer
  *    and not the ingress has a request of the segment in progress.
  *  - FINALITY of segment k is established when every producer answered the fence for k with a matching report, drained, and nothing of
  *    k in progress, and the ingress has nothing of k in flight. Then no event can ever again be attributed to a request of k under the
@@ -33,7 +34,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { FINALITY_CONTRACT, nonceSegment, parseFinalityReport, segmentNonce, type FenceRequest, type FinalityReport } from "../../../defense/core/finality";
-import type { AnomalyCode, AppEvent, BoundaryEvent, ClientResultKind, EventFrame, PlaneEvent } from "../../../defense/core/ledger";
+import { parseDrainTarget, type AnomalyCode, type AppEvent, type BoundaryEvent, type ClientResultKind, type EventFrame, type PlaneEvent } from "../../../defense/core/ledger";
 import { assertEvidenceSafe } from "../../evidence/redact";
 import { Collector, DEFAULT_COLLECTOR_LIMITS, type AppFin, type BoundaryFin, type CollectorSink, type PlaneFin, type RequestMeta } from "../collector";
 import type { IngressCounts, IngressLedger } from "./ingress";
@@ -726,8 +727,22 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
     if (channel.sent !== point.received) record(codes.loss, `${watch.name} sent ${channel.sent}, router received ${point.received}`);
     if (channel.emitted !== channel.sent + channel.queued + channel.dropped) record(codes.loss, `${watch.name} counters disagree at the checkpoint`);
     if (channel.dropped === 0 && point.lastSeq !== channel.sent) record(codes.loss, `${watch.name} last seq ${point.lastSeq}, sent ${channel.sent}`);
-    if (point.fin.drained && (channel.queued !== 0 || channel.unacknowledged !== 0 || channel.received !== channel.sent)) {
-      record(codes.loss, `${watch.name} reports a drained checkpoint with pending events`);
+    if (point.fin.drained) {
+      const pending = channel.queued !== 0 || channel.unacknowledged !== 0 || channel.received !== channel.sent;
+      if (point.fin.drainTarget === undefined) {
+        // No delivery target: only a quiescent channel can prove that every event before the fence arrived.
+        if (pending) record(codes.loss, `${watch.name} reports a drained checkpoint with pending events`);
+      } else {
+        // A fenced drain: every event emitted before the fence instant must have been acknowledged by the producer AND received here.
+        // FIFO order then places every event still queued or unacknowledged after the fence, so later activity may continue.
+        // A drop is already recorded as loss above, so the sequence bound is needed (and exact) only for a drop-free stream.
+        const target = parseDrainTarget(point.fin.drainTarget);
+        if (target === null || target.lastSeq > channel.lastSeq || target.dropped > channel.dropped || target.count > channel.sent + channel.queued) {
+          record(codes.loss, `${watch.name} answered the fence with an invalid delivery target`);
+        } else if (channel.received < target.count || point.received < target.count || (target.dropped === 0 && point.lastSeq < target.lastSeq)) {
+          record(codes.loss, `${watch.name} reports a drained checkpoint before its earlier events arrived`);
+        }
+      }
     }
     // The finality report must answer exactly this fence. Anything else (missing, another contract, another segment or attempt, a
     // malformed counters, a watermark below the fence, an overflowed table) means the producer cannot vouch for the segment: fail closed.

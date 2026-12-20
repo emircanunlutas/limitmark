@@ -529,6 +529,29 @@ export type ChannelStats = {
 export type ChannelOptions = { queueCap?: number; windowCap?: number; maxFrameEvents?: number; flushIntervalMs?: number };
 
 /**
+ * What a fenced checkpoint must deliver: every event emitted before the fence instant, captured synchronously at that instant.
+ *  - `lastSeq`: the last sequence number consumed before the fence. Sequence numbers include dropped events.
+ *  - `dropped`: the cumulative drop count at the fence.
+ *  - `count`: how many of those events were not dropped, i.e. the cumulative acknowledgement that covers all of them. Always
+ *    `lastSeq - dropped`, because every emit consumes one sequence number and is either dropped or enqueued.
+ * The channel is FIFO and acknowledgements are cumulative, so once `count` is acknowledged, every event still queued or unacknowledged
+ * was emitted after the fence. A delivery target says nothing about durable storage or about segment finality (core/finality.ts).
+ */
+export type DrainTarget = { lastSeq: number; dropped: number; count: number };
+
+/** Validates an untrusted target (IPC input). Null when absent, malformed or internally inconsistent. */
+export function parseDrainTarget(value: unknown): DrainTarget | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const { lastSeq, dropped, count } = value as Record<string, unknown>;
+  const counter = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  if (!counter(lastSeq) || !counter(dropped) || !counter(count) || count !== lastSeq - dropped) return null;
+  return { lastSeq, dropped, count };
+}
+
+/** A waiter: either for quiescence (strict drain) or for a captured delivery target (fenced checkpoint). */
+type DrainWaiter = { target: number | null; wake: () => void };
+
+/**
  * Bounded, asynchronous emitter with flow control. Properties:
  *  - memory is bounded: at most `queueCap` events wait here and at most `windowCap` events are sent-but-unacknowledged;
  *  - the hot path never does durable or blocking I/O: `emit` is an array push, frames go out on a timer or when a frame fills;
@@ -542,7 +565,7 @@ export class BoundedEventChannel<E extends StreamEvent = PlaneEvent> {
   private readonly maxFrameEvents: number;
   private readonly flushIntervalMs: number;
   private timer: NodeJS.Timeout | null = null;
-  private waiters: (() => void)[] = [];
+  private waiters: DrainWaiter[] = [];
   private nextSeq = 1;
   private emittedCount = 0;
   private droppedCount = 0;
@@ -597,19 +620,54 @@ export class BoundedEventChannel<E extends StreamEvent = PlaneEvent> {
     this.timer.unref();
   }
 
-  private settle(): void {
-    if (this.queue.length === 0 && this.sentCount === this.receivedCount) { const waiting = this.waiters; this.waiters = []; for (const wake of waiting) wake(); }
+  private quiescent(): boolean {
+    return this.queue.length === 0 && this.sentCount === this.receivedCount;
   }
 
-  /** Resolves true when every emitted (non-dropped) event has been acknowledged by the collector, false on timeout. */
-  async drain(timeoutMs: number): Promise<boolean> {
+  private satisfied(target: number | null): boolean {
+    return target === null ? this.quiescent() : this.receivedCount >= target;
+  }
+
+  private settle(): void {
+    if (this.waiters.length === 0) return;
+    const ready = this.waiters.filter((waiter) => this.satisfied(waiter.target));
+    if (ready.length === 0) return;
+    this.waiters = this.waiters.filter((waiter) => !ready.includes(waiter));
+    for (const waiter of ready) waiter.wake();
+  }
+
+  private wait(target: number | null, timeoutMs: number): Promise<boolean> {
     this.flush();
-    if (this.queue.length === 0 && this.sentCount === this.receivedCount) return true;
+    if (this.satisfied(target)) return Promise.resolve(true);
     return new Promise<boolean>((resolve) => {
-      const timeout = setTimeout(() => { this.waiters = this.waiters.filter((w) => w !== wake); resolve(false); }, timeoutMs);
-      const wake = () => { clearTimeout(timeout); resolve(true); };
-      this.waiters.push(wake);
+      let timeout: NodeJS.Timeout | undefined;
+      const waiter: DrainWaiter = { target, wake: () => { clearTimeout(timeout); resolve(true); } };
+      timeout = setTimeout(() => { this.waiters = this.waiters.filter((w) => w !== waiter); resolve(false); }, timeoutMs);
+      this.waiters.push(waiter);
     });
+  }
+
+  /**
+   * Strict drain for final shutdown and finite runs: resolves true when every emitted (non-dropped) event has been acknowledged and
+   * nothing is queued, false on timeout. Under sustained emission it may never become true; a fenced checkpoint uses drainThrough.
+   */
+  async drain(timeoutMs: number): Promise<boolean> {
+    return this.wait(null, timeoutMs);
+  }
+
+  /** The delivery target of a fence taken now. Call it synchronously at the fence instant, with no emit in between. */
+  checkpointTarget(): DrainTarget {
+    return { lastSeq: this.nextSeq - 1, dropped: this.droppedCount, count: this.sentCount + this.queue.length };
+  }
+
+  /**
+   * Fenced checkpoint drain: resolves true once the collector's cumulative acknowledgement covers `target` (every event emitted
+   * before the fence), even if later events keep arriving; false on timeout. Never true for a target this channel could not have
+   * produced (above its own emitted, non-dropped count).
+   */
+  async drainThrough(target: DrainTarget, timeoutMs: number): Promise<boolean> {
+    if (parseDrainTarget(target) === null || target.lastSeq > this.nextSeq - 1 || target.count > this.sentCount + this.queue.length) return false;
+    return this.wait(target.count, timeoutMs);
   }
 
   stats(): ChannelStats {

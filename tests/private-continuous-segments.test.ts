@@ -916,3 +916,75 @@ test("continuous validation yields to ingress and includes anomalies arriving mi
   assert.equal(result.anomalies[0].detail, "during validation");
   assert.deepEqual(result, collector.finalize({ streams: false }));
 });
+
+// ---- DC2012-F1: a fenced checkpoint with a captured delivery target, while later activity continues
+
+/**
+ * Segment 1 holds one request, segment 2 one more. Segment 1's fence answer reports the Plane's delivery target as of the fence instant:
+ * the 4 events of request 1. Request 2's 4 later events were already sent and received here, but the Plane has seen only
+ * `planeAcked` of its events acknowledged. `target` overrides the reported target (null: none reported).
+ */
+function fencedWithLaterActivity(options: { planeAcked: number; target?: Record<string, unknown> | null }) {
+  return harness({
+    limits: { maxRecords: 1 },
+    checkpoint: ({ router, call, fence, channel, sent, producers }) => {
+      const first = call === 1;
+      const target = first ? (options.target === undefined ? { lastSeq: 4, dropped: 0, count: 4 } : options.target) : { lastSeq: sent.plane, dropped: 0, count: sent.plane };
+      const acked = first ? options.planeAcked : sent.plane;
+      router.planeFinished({
+        drained: true, channel: { ...channel(sent.plane), received: acked, unacknowledged: sent.plane - acked }, advisory: {} as never,
+        finality: producers.plane.fence(fence), ...(target !== null && { drainTarget: target as never }),
+      });
+      router.boundaryFinished({ drained: true, channel: channel(sent.boundary), stats: { clockStepMs: 0 } as never, finality: producers.boundary.fence(fence) });
+      router.appFinished({ drained: true, channel: channel(sent.app), stats: { counters: { stateMutations: 0 }, guard: { clockStepMs: 0 } } as never, finality: producers.app.fence(fence) });
+    },
+  });
+}
+
+async function runTwoSegments(h: ReturnType<typeof harness>) {
+  h.holdCheckpoints();
+  h.router.start();
+  h.refused(); // segment 1: plane seq 1..4, closes at maxRecords
+  h.refused(); // segment 2: plane seq 5..8, the later activity
+  h.releaseCheckpoint();
+  await h.router.shutdown("operator");
+  return h.summaries();
+}
+
+test("F1: a fenced checkpoint is final and complete once its earlier events are acknowledged, though later events are still unacknowledged", async () => {
+  const h = fencedWithLaterActivity({ planeAcked: 4 });
+  try {
+    const [one, two] = await runTwoSegments(h);
+    assert.equal(h.failures.length, 0, h.failures.join("; "));
+    assert.deepEqual([one.complete, one.drained, one.finality.established, one.anomalyTotal], [true, true, true, 0]);
+    assert.deepEqual([two.complete, two.finality.established], [true, true]);
+  } finally { h.cleanup(); }
+});
+
+test("F1 control: the same answer without a delivery target is still refused as pending (quiescence remains the only target-free proof)", async () => {
+  const h = fencedWithLaterActivity({ planeAcked: 4, target: null });
+  try {
+    const [one] = await runTwoSegments(h);
+    assert.ok(h.failures.some(detail => detail.includes("drained checkpoint with pending events")), h.failures.join("; "));
+    assert.equal(one.complete, false);
+    assert.ok(one.anomalyCodes.includes("event_channel_loss"));
+  } finally { h.cleanup(); }
+});
+
+for (const [name, acked, target, expected] of [
+  ["an earlier event not yet acknowledged (premature success)", 3, undefined, "before its earlier events arrived"],
+  ["a target beyond what the router received", 8, { lastSeq: 9, dropped: 0, count: 9 }, "invalid delivery target"],
+  ["an internally inconsistent target", 8, { lastSeq: 4, dropped: 0, count: 3 }, "invalid delivery target"],
+  ["a target that hides drops", 8, { lastSeq: 4, dropped: 1, count: 3 }, "invalid delivery target"],
+  ["a malformed target", 8, { lastSeq: "4", dropped: 0, count: 4 }, "invalid delivery target"],
+] as const) {
+  test(`F1 negative: a drained fence answer with ${name} fails closed`, async () => {
+    const h = fencedWithLaterActivity({ planeAcked: acked, target: target as Record<string, unknown> | undefined });
+    try {
+      const [one] = await runTwoSegments(h);
+      assert.ok(h.failures.some(detail => detail.includes(expected)), `${name}: ${h.failures.join("; ")}`);
+      assert.equal(one.complete, false);
+      assert.ok(one.anomalyCodes.includes("event_channel_loss"));
+    } finally { h.cleanup(); }
+  });
+}
