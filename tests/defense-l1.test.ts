@@ -63,6 +63,10 @@ test("header selection keeps case-insensitive counts and the original validation
   assert.deepEqual(withExtraHeaders([["Host", "test"], ["bad name", "x"]]), { kind: "reject", reason: "a7.header_name_invalid" });
   assert.deepEqual(withExtraHeaders([["Host", "test"], ["x", "\t\x01"]]), { kind: "reject", reason: "a7.header_value_invalid" });
   assert.deepEqual(withExtraHeaders([["bad name", "x"], ["x", "a".repeat(8192)]]), { kind: "reject", reason: "a7.header_bytes_exceeded" });
+  // A malformed Host seen earlier in the list must not be decided before every later header passed the alphabet checks.
+  assert.deepEqual(verdict(get("/", [["bad name", "x"]], "bad host")), { kind: "reject", reason: "a7.header_name_invalid" });
+  assert.deepEqual(verdict(get("/", [["x", "\x01"]], "bad host")), { kind: "reject", reason: "a7.header_value_invalid" });
+  assert.deepEqual(verdict(post("name=A", { headers: [["Host", "bad host"], ["Content-Length", "6"], ["Content-TYPE", FORM], ["bad name", "x"]] })), { kind: "reject", reason: "a7.header_name_invalid" });
   assert.deepEqual(verdict(get("/", [["Content-Length", "0"], ["content-LENGTH", "0"]])), { kind: "reject", reason: "a7.framing_invalid" });
 });
 
