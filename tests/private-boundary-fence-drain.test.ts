@@ -69,7 +69,7 @@ test("real Boundary: fenced checkpoints drain to their target under continuous t
     // Also returns what this side had received when it sent the FIN: every such event was emitted before the Boundary handled the fence.
     const fin = (fence?: { segment: number; id: number }) => new Promise<Reply & { routerReceived: number; routerLastSeq: number; floor: { received: number; lastSeq: number } }>(resolve => {
       const floor = { received, lastSeq };
-      finished = (reply => resolve({ ...reply, floor } as never)) as never;
+      finished = (reply: Reply) => resolve({ ...reply, floor } as never);
       child.send({ type: "fin", ...(fence && { fence }) });
     });
 
