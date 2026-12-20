@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { BoundedEventChannel, parseDrainTarget, type EventFrame, type PlaneEvent } from "../defense/core/ledger";
+import { BoundedEventChannel, channelStatsConsistent, parseDrainTarget, type EventFrame, type PlaneEvent } from "../defense/core/ledger";
 
 const EVENT = { nonce: null, kind: "PARSER_REJECTED", code: "x" } as const;
 
@@ -34,20 +34,20 @@ function sustain(channel: BoundedEventChannel) {
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-test("old failure kept for the strict drain: under sustained emission drain() times out although earlier events were acknowledged", async () => {
+test("old failure kept for the strict drain: under sustained emission drain() times out although earlier events were acknowledged", async t => {
   const h = harness();
-  const stop = sustain(h.channel);
+  t.after(sustain(h.channel));
   await pause(30);
   const before = h.channel.stats().lastSeq;
   const drained = await h.channel.drain(200);
-  stop();
   assert.equal(drained, false, "strict drain requires quiescence, which sustained emission never reaches");
   assert.ok(h.channel.stats().received >= before, "every event emitted before the drain was acknowledged meanwhile");
 });
 
-test("drainThrough resolves once every event before the fence is acknowledged, while emission continues", async () => {
+test("drainThrough resolves once every event before the fence is acknowledged, while emission continues", async t => {
   const h = harness();
   const stop = sustain(h.channel);
+  t.after(stop);
   await pause(30);
   const target = h.channel.checkpointTarget();
   const started = performance.now();
@@ -112,14 +112,13 @@ test("partial, duplicate and stale acknowledgements never complete a fenced drai
   assert.equal(resolved, true);
 });
 
-test("a fenced drain with the window full at the fence flushes earlier events as acknowledgements create room", async () => {
+test("a fenced drain with the window full at the fence flushes earlier events as acknowledgements create room", async t => {
   const h = harness({ windowCap: 2, maxFrameEvents: 1 });
   for (let i = 0; i < 8; i++) h.channel.emit(EVENT);
   const target = h.channel.checkpointTarget();
   assert.ok(h.channel.stats().queued > 0, "pre-fence events are still queued behind the window");
-  const stop = sustain(h.channel);
+  t.after(sustain(h.channel));
   const drained = await h.channel.drainThrough(target, 500);
-  stop();
   assert.equal(drained, true);
 });
 
@@ -141,4 +140,38 @@ test("control: with emission stopped both drains resolve at once and agree", asy
   const stats = h.channel.stats();
   assert.equal(stats.received, 1000);
   assert.equal(stats.queued, 0);
+});
+
+test("a target claiming more drops than the channel ever had is refused by drainThrough", async () => {
+  const h = harness({ ack: () => undefined, queueCap: 2, windowCap: 1, maxFrameEvents: 1 });
+  h.channel.emit(EVENT);
+  h.channel.flush(); // seq 1 sent (window 1)
+  for (let i = 0; i < 5; i++) h.channel.emit(EVENT); // seq 2-3 queued (cap 2), seq 4-6 dropped
+  const { dropped } = h.channel.stats();
+  assert.equal(dropped, 3);
+  h.channel.acknowledge(1);
+  assert.equal(h.channel.stats().received, 1, "the forged target's count is already acknowledged");
+  // Consistent in itself and below lastSeq, but more drops than happened: its count would be satisfied too early.
+  assert.equal(await h.channel.drainThrough({ lastSeq: 6, dropped: 5, count: 1 }, 30), false);
+});
+
+test("channel stats from IPC are accepted only when they satisfy the identities the channel always keeps", () => {
+  const h = harness({ ack: () => undefined });
+  for (let i = 0; i < 5; i++) h.channel.emit(EVENT);
+  h.channel.flush();
+  h.channel.acknowledge(2);
+  const real = h.channel.stats();
+  assert.equal(channelStatsConsistent(real), true);
+  for (const [name, bad] of [
+    ["received missing", { ...real, received: undefined }],
+    ["received as text", { ...real, received: String(real.received) }],
+    ["received above sent", { ...real, received: real.sent + 1, unacknowledged: -1 }],
+    ["unacknowledged inconsistent", { ...real, unacknowledged: 0 }],
+    ["lastSeq not emitted", { ...real, lastSeq: real.emitted + 1 }],
+    ["emitted not sent + queued + dropped", { ...real, emitted: real.emitted + 1, lastSeq: real.lastSeq + 1 }],
+    ["fractional", { ...real, queueHighWater: 1.5 }],
+    ["negative", { ...real, queued: -1, emitted: real.emitted - 1, lastSeq: real.lastSeq - 1 }],
+    ["unsafe integer", { ...real, sent: 2 ** 53, received: 2 ** 53 }],
+    ["not an object", null],
+  ] as const) assert.equal(channelStatsConsistent(bad), false, name);
 });

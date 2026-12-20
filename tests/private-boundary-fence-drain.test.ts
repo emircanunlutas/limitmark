@@ -31,6 +31,7 @@ test("real Boundary: fenced checkpoints drain to their target under continuous t
   let idle: NodeJS.Timeout | undefined;
   let finished: ((reply: Reply) => void) | null = null;
   const ack = () => child.connected && child.send({ type: "ack", received: received - unacked });
+  let load: Worker | undefined;
   try {
     const port = await new Promise<number>((resolve, reject) => {
       child.once("exit", code => reject(new Error(`boundary exited early: ${code}`)));
@@ -57,7 +58,7 @@ test("real Boundary: fenced checkpoints drain to their target under continuous t
     });
     // Load runs in its own thread so this thread only ingests and acknowledges, like the router. Unauthenticated GETs: each is refused
     // by the Boundary before any forward, with its events.
-    const load = new Worker(`
+    load = new Worker(`
       const http = require("node:http"); const { parentPort, workerData } = require("node:worker_threads");
       const agent = new http.Agent({ keepAlive: true, maxSockets: 64 });
       let sent = 0, answered = 0, running = true;
@@ -91,8 +92,10 @@ test("real Boundary: fenced checkpoints drain to their target under continuous t
     }
     assert.ok(withLaterPending >= 1, "at least one checkpoint finished with later events still pending (not mere quiescence)");
 
-    const traffic = await new Promise<{ sent: number; answered: number }>(resolve => { load.once("message", resolve); load.postMessage("stop"); });
-    await load.terminate();
+    const running = load;
+    const traffic = await new Promise<{ sent: number; answered: number }>(resolve => { running.once("message", resolve); running.postMessage("stop"); });
+    await running.terminate();
+    load = undefined;
     assert.ok(traffic.answered > 100, `load answered ${traffic.answered}`);
     await new Promise(resolve => setTimeout(resolve, 100));
     const last = await fin();
@@ -103,6 +106,7 @@ test("real Boundary: fenced checkpoints drain to their target under continuous t
     assert.equal(gaps, 0, "every event arrived exactly once, in sequence order");
   } finally {
     clearTimeout(idle);
+    await load?.terminate();
     if (child.connected) child.send({ type: "stop" });
     await new Promise(resolve => { if (child.exitCode !== null) resolve(null); else { child.once("exit", resolve); setTimeout(() => { child.kill(); resolve(null); }, 2_000); } });
   }

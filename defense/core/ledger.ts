@@ -548,6 +548,20 @@ export function parseDrainTarget(value: unknown): DrainTarget | null {
   return { lastSeq, dropped, count };
 }
 
+/**
+ * Validates untrusted channel stats (IPC input) against the identities stats() always satisfies: every counter a non-negative safe
+ * integer, lastSeq = emitted (sequence numbers include drops), emitted = sent + queued + dropped, unacknowledged = sent - received.
+ */
+export function channelStatsConsistent(value: unknown): value is ChannelStats {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const s = value as Record<string, unknown>;
+  const counter = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  const { emitted, dropped, sent, received, queued, unacknowledged, queueHighWater, lastSeq } = s;
+  if (![emitted, dropped, sent, received, queued, unacknowledged, queueHighWater, lastSeq].every(counter)) return false;
+  const n = s as Record<keyof ChannelStats, number>;
+  return n.lastSeq === n.emitted && n.emitted === n.sent + n.queued + n.dropped && n.received <= n.sent && n.unacknowledged === n.sent - n.received;
+}
+
 /** A waiter: either for quiescence (strict drain) or for a captured delivery target (fenced checkpoint). */
 type DrainWaiter = { target: number | null; wake: () => void };
 
@@ -666,7 +680,8 @@ export class BoundedEventChannel<E extends StreamEvent = PlaneEvent> {
    * produced (above its own emitted, non-dropped count).
    */
   async drainThrough(target: DrainTarget, timeoutMs: number): Promise<boolean> {
-    if (parseDrainTarget(target) === null || target.lastSeq > this.nextSeq - 1 || target.count > this.sentCount + this.queue.length) return false;
+    if (parseDrainTarget(target) === null || target.lastSeq > this.nextSeq - 1 || target.dropped > this.droppedCount
+      || target.count > this.sentCount + this.queue.length) return false;
     return this.wait(target.count, timeoutMs);
   }
 

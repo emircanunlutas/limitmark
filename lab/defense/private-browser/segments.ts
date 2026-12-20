@@ -34,7 +34,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { FINALITY_CONTRACT, nonceSegment, parseFinalityReport, segmentNonce, type FenceRequest, type FinalityReport } from "../../../defense/core/finality";
-import { parseDrainTarget, type AnomalyCode, type AppEvent, type BoundaryEvent, type ClientResultKind, type EventFrame, type PlaneEvent } from "../../../defense/core/ledger";
+import { channelStatsConsistent, parseDrainTarget, type AnomalyCode, type AppEvent, type BoundaryEvent, type ClientResultKind, type EventFrame, type PlaneEvent } from "../../../defense/core/ledger";
 import { assertEvidenceSafe } from "../../evidence/redact";
 import { Collector, DEFAULT_COLLECTOR_LIMITS, type AppFin, type BoundaryFin, type CollectorSink, type PlaneFin, type RequestMeta } from "../collector";
 import type { IngressCounts, IngressLedger } from "./ingress";
@@ -86,6 +86,11 @@ const SOURCE = { plane: "p", boundary: "b", app: "a", ingress: "h" } as const;
 class StreamWatch<F extends { drained: boolean; channel: { emitted: number; dropped: number; sent: number; queued: number }; finality?: FinalityReport }> {
   received = 0;
   lastSeq = 0;
+  /**
+   * What had arrived here when the current fence was issued. Every such event was emitted before the producer handled the fence (one
+   * ordered channel each way), so a delivery target below it is stale or forged.
+   */
+  fenceFloor = { received: 0, lastSeq: 0 };
   /** Highest cumulative drop count already recorded as an anomaly. */
   droppedAccounted = 0;
   /** Highest cumulative fenced-arrival and violation counts already accounted. */
@@ -569,7 +574,10 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
       for (;;) {
         attempts++;
         const fence: FenceRequest = { segment: segment.seq, id: ++this.fenceIds };
-        for (const watch of Object.values(this.streams)) watch.checkpoint = null;
+        for (const watch of Object.values(this.streams)) {
+          watch.checkpoint = null;
+          watch.fenceFloor = { received: watch.received, lastSeq: watch.lastSeq };
+        }
         this.checkpointActive = true;
         try {
           await this.options.checkpoint(limits.checkpointMs, fence);
@@ -720,12 +728,27 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
     }
     const channel = point.fin.channel;
     if (!point.fin.drained && !retryUndrained) record(codes.loss, `${watch.name} could not drain its queue at the checkpoint`);
+    if (!channelStatsConsistent(channel)) {
+      // Malformed or self-contradictory counters prove nothing about delivery, whether a delivery target or quiescence is claimed.
+      record(codes.loss, `${watch.name} reported malformed or inconsistent channel counters at the checkpoint`);
+    } else {
+      this.checkDelivery(watch, point, record);
+    }
+    // The finality report must answer exactly this fence. Anything else (missing, another contract, another segment or attempt, a
+    // malformed counters, a watermark below the fence, an overflowed table) means the producer cannot vouch for the segment: fail closed.
+    this.checkFinality(watch, point, fence, record);
+  }
+
+  /** Delivery checks on counters already validated by channelStatsConsistent. */
+  private checkDelivery<F extends PlaneFin | BoundaryFin | AppFin>(watch: StreamWatch<F>, point: NonNullable<StreamWatch<F>["checkpoint"]>,
+    record: (code: AnomalyCode, detail: string) => void): void {
+    const codes = CODES[watch.name];
+    const channel = point.fin.channel;
     if (channel.dropped > watch.droppedAccounted) {
       record(codes.loss, `${watch.name} dropped ${channel.dropped - watch.droppedAccounted} events`);
       watch.droppedAccounted = channel.dropped;
     }
     if (channel.sent !== point.received) record(codes.loss, `${watch.name} sent ${channel.sent}, router received ${point.received}`);
-    if (channel.emitted !== channel.sent + channel.queued + channel.dropped) record(codes.loss, `${watch.name} counters disagree at the checkpoint`);
     if (channel.dropped === 0 && point.lastSeq !== channel.sent) record(codes.loss, `${watch.name} last seq ${point.lastSeq}, sent ${channel.sent}`);
     if (point.fin.drained) {
       const pending = channel.queued !== 0 || channel.unacknowledged !== 0 || channel.received !== channel.sent;
@@ -739,13 +762,17 @@ export class SegmentRouter implements CollectorSink, IngressLedger {
         const target = parseDrainTarget(point.fin.drainTarget);
         if (target === null || target.lastSeq > channel.lastSeq || target.dropped > channel.dropped || target.count > channel.sent + channel.queued) {
           record(codes.loss, `${watch.name} answered the fence with an invalid delivery target`);
+        } else if (target.lastSeq < watch.fenceFloor.lastSeq || target.count < watch.fenceFloor.received) {
+          record(codes.loss, `${watch.name} answered the fence with a delivery target older than events received before the fence`);
         } else if (channel.received < target.count || point.received < target.count || (target.dropped === 0 && point.lastSeq < target.lastSeq)) {
           record(codes.loss, `${watch.name} reports a drained checkpoint before its earlier events arrived`);
         }
       }
     }
-    // The finality report must answer exactly this fence. Anything else (missing, another contract, another segment or attempt, a
-    // malformed counters, a watermark below the fence, an overflowed table) means the producer cannot vouch for the segment: fail closed.
+  }
+
+  private checkFinality<F extends PlaneFin | BoundaryFin | AppFin>(watch: StreamWatch<F>, point: NonNullable<StreamWatch<F>["checkpoint"]>,
+    fence: FenceRequest, record: (code: AnomalyCode, detail: string) => void): void {
     const report = parseFinalityReport(point.fin.finality);
     if (!report || report.segment !== fence.segment || report.id !== fence.id) {
       record("producer_not_final", `${watch.name} answered the fence without a matching finality report`);
