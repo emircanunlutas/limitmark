@@ -9,6 +9,7 @@ import { compileFunction } from "node:vm";
 import { ModuleKind, ScriptTarget, transpileModule } from "typescript";
 import { assertEvidenceSafe } from "../../lab/evidence/redact";
 import * as profileModule from "../../lab/defense/private-browser/finite-profile";
+import * as inventory from "../../lab/defense/private-browser/finite-inventory";
 import * as documents from "../../lab/defense/private-browser/finite-documents";
 import { requireFinite } from "../../lab/defense/private-browser/finite-plan";
 import type { FinitePlan } from "../../lab/defense/private-browser/finite-plan";
@@ -127,6 +128,7 @@ export async function ownershipCase(t: TestContext, fault: Fault) {
     "./finite-plan": { finitePlan: () => plan, requireFinite },
     "./finite-profile": profileModule,
     "./finite-peer": { FinitePeer: Peer },
+    "./finite-inventory": inventory,
   });
   const opening = startFiniteWindow({} as FinitePlan);
   if (fault === "prepare" || fault === "activate") {

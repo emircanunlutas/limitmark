@@ -11,8 +11,11 @@ import test, { type TestContext } from "node:test";
 import { MUTATION_TARGET, NONCE_HEADER } from "../defense/core/types";
 import { Collector } from "../lab/defense/collector";
 import { DOCUMENT_TICKET_HEADER, DocumentPermits } from "../lab/defense/private-browser/document-permits";
-import { FINITE_REQUESTS_PER_GROUP, FiniteDocuments, type FiniteDocumentPlan } from "../lab/defense/private-browser/finite-documents";
-import { finiteScope } from "../lab/defense/private-browser/finite-profile";
+import { finiteGroupStock, SINGLE_DOCUMENT_STOCK, FiniteDocuments, type FiniteDocumentPlan } from "../lab/defense/private-browser/finite-documents";
+import { documentGatewayAudit } from "../lab/defense/private-browser/finite-ledger";
+import { DOCUMENT_BATCH, initializeMember, receiveInventory, type InventoryBatch } from "../lab/defense/private-browser/finite-inventory";
+import type { MemberBoot } from "../lab/defense/private-browser/finite-plan";
+import { finiteProfile, finiteScope } from "../lab/defense/private-browser/finite-profile";
 import { encodeInquiryAudit, openGatewayAudit } from "../lab/defense/private-browser/gateway-audit-writer";
 import { createPrivateBrowserIngress, DOCUMENT_REF_HEADER, RECEIPT_HEADER, runLedger } from "../lab/defense/private-browser/ingress";
 import { createStagingGateway, type AuditEvent } from "../lab/defense/private-browser/staging-gateway";
@@ -50,9 +53,16 @@ test("the two-page profile has a finite inventory and cannot widen a legacy docu
   const { plan, runId, windowId } = planFor(513);
   const make = (changes: Partial<FiniteDocumentPlan>) => new FiniteDocuments({ ...plan, ...changes }, visitor, windowId, runId, () => {});
   assert.equal(make({}).total, 513);
+  assert.equal(finiteGroupStock("documents", 1), 1_800_000);
+  for (const family of ["documents", "form", "enrollment", "credited", "transaction"]) {
+    assert.equal(finiteGroupStock(family, 2), 120_000);
+    if (family !== "documents") assert.equal(finiteGroupStock(family, 1), 120_000);
+  }
+  assert.throws(() => new FiniteDocuments({ ...plan, operations: new Array<Operation>(120_001) },
+    visitor, windowId, runId, () => {}, 2), /Invalid finite documents/);
   const [first, second] = plan.operations;
   for (const operations of [
-    [], new Array<Operation>(FINITE_REQUESTS_PER_GROUP + 1), [first, first], [first, { ...second, ticketSha256: first.ticketSha256 }],
+    [], new Array<Operation>(SINGLE_DOCUMENT_STOCK + 1), [first, first], [first, { ...second, ticketSha256: first.ticketSha256 }],
     [first, { ...second, operationId: first.operationId }], [{ ...first, operationId: runId }], [{ ...first, operationId: windowId }],
     [{ ...first, ticketSha256: "not-a-digest" }], [{ ...first, page: "/test-talep-et" as Operation["page"] }],
   ]) assert.throws(() => make({ operations }), /Invalid finite/);
@@ -62,6 +72,91 @@ test("the two-page profile has a finite inventory and cannot widen a legacy docu
   assert.throws(() => new DocumentPermits({
     visitor, windowId, expiresAtMs: Date.now() + 120_000, expectedBody: reference(home), operations: plan.operations,
   }, new AbortController().signal, () => {}), /Invalid document window/);
+});
+
+function batchPlan(count = DOCUMENT_BATCH + 1) {
+  const { plan, runId, windowId, tickets } = planFor(count);
+  const member: MemberBoot = {
+    type: "init", runId, worker: 0, generation: "0".repeat(32), profile: finiteProfile({ family: "documents" }),
+    assignment: { visitor, visitorSha256: hash(visitor), windowId, browserPort: 18643, ingressPort: 18642,
+      operations: count, documents: plan, submissions: 0 },
+    manifestSha256: hash(JSON.stringify(plan)), device: "1", inode: "2", expiresAtMs: Date.now() + 30_000,
+    browserTls: browser, gatewayTls: { ...gateway, ca: server.cert }, ingressTls: { ...server, ca: gateway.cert },
+    runtimeUrl: "", proof: "",
+  };
+  return { member, tickets, plan };
+}
+
+test("bounded inventory transfer keeps the original plan, page and step binding until the final command", async () => {
+  for (const n of [DOCUMENT_BATCH, DOCUMENT_BATCH + 1, DOCUMENT_BATCH * 2]) {
+    const { member, tickets, plan } = batchPlan(n);
+    const inbox = receiveInventory();
+    let batches = 0;
+    let expectedTime = 70_000;
+    const result = await initializeMember({
+      async command(message, expect, socket, timeout) {
+        assert(!socket && timeout && timeout > 0 && timeout <= expectedTime);
+        expectedTime = timeout;
+        if (expect === "indexed") {
+          batches++;
+          const batch = structuredClone(message) as InventoryBatch;
+          assert(batch.rows.length <= DOCUMENT_BATCH);
+          return { type: expect, end: inbox.append(batch) };
+        }
+        assert.equal(expect, "ready");
+        const init = structuredClone(message) as MemberBoot;
+        assert.equal(init.assignment.documents!.operations.length, batches ? 0 : n);
+        const docs = inbox.open(init, () => {})!;
+        assert.throws(() => inbox.open(init, () => {}));
+        assert.deepEqual(docs.operations, plan.operations.map(o => o.operationId));
+        assert(docs.charge());
+        const id = docs.take(parsed(tickets[n - 1]), visitor)!;
+        assert.equal(id, docs.operations[n - 1]);
+        assert(docs.dispatch(id));
+        assert.equal(docs.reserve(id, "/gizlilik")!.step, n);
+        return { type: expect };
+      },
+    }, member, () => {});
+    assert.equal(result.type, "ready");
+    assert.equal(batches, n <= DOCUMENT_BATCH ? 0 : Math.ceil(n / DOCUMENT_BATCH));
+    assert.equal(member.assignment.documents!.operations.length, n);
+  }
+});
+
+test("missing, reordered, rebound, duplicated and tampered batches cannot initialize a member", async () => {
+  const { member } = batchPlan();
+  for (const fault of ["ack", "missing", "order", "duplicate", "size", "run", "window", "tamper", "collision", "digest", "inline", "stop"]) {
+    const inbox = receiveInventory();
+    let calls = 0;
+    await assert.rejects(initializeMember({
+      async command(message, expect) {
+        calls++;
+        if (expect === "indexed") {
+          const batch = structuredClone(message) as InventoryBatch;
+          if (fault === "ack") return { type: expect, end: -1 };
+          if (calls === 2) {
+            if (fault === "missing") return { type: expect, end: batch.total };
+            if (fault === "order") batch.offset--;
+            if (fault === "size") batch.rows = [];
+            if (fault === "run") batch.runId = randomUUID();
+            if (fault === "window") batch.windowId = randomUUID();
+            if (fault === "tamper") batch.rows = [{ ...batch.rows[0], page: "/" }];
+            if (fault === "collision") batch.rows = [member.assignment.documents!.operations[0]];
+          }
+          const end = inbox.append(batch);
+          if (fault === "duplicate") inbox.append(batch);
+          return { type: expect, end };
+        }
+        const init = structuredClone(message) as MemberBoot & { inventorySha256?: string };
+        if (fault === "digest") delete init.inventorySha256;
+        if (fault === "inline") init.assignment.documents = member.assignment.documents;
+        inbox.open(init, () => {});
+        return { type: expect };
+      },
+    }, member, () => { if (calls && fault === "stop") throw new Error("Stopped"); }));
+    if (fault === "ack" || fault === "stop") assert.equal(calls, 1);
+    assert.throws(() => inbox.open(member, () => {}));
+  }
 });
 
 // Unit-level state checks. The live tests below exercise the actual parser and authentication.
@@ -83,6 +178,34 @@ function dispatched() {
   assert(docs.dispatch(id));
   return { docs, id, receipt: f.runId + ".r1" };
 }
+
+test("compact gateway audit binds each unique delivery to its own receipt, status and durable finish", () => {
+  const { docs, id, receipt } = dispatched();
+  const a = documentGatewayAudit(docs);
+  const auth = { id, visitor, kind: "visitor_authorized" } as const;
+  const reply = { id, receipt, status: 200, kind: "ingress_response" } as const;
+  const finish = { id, kind: "delivery_finished" } as const;
+  assert.throws(() => a.observe({ ...auth, id: randomUUID() }));
+  assert.throws(() => a.observe({ ...auth, visitor: "other" }));
+  a.observe(auth);
+  assert.throws(() => a.observe(auth));
+  assert.throws(() => a.observe(finish));
+  a.observe({ id, kind: "gateway_queued" });
+  assert.throws(() => a.observe(reply));
+  assert(docs.reserve(id, "/gizlilik")!.bind(receipt));
+  assert.throws(() => a.observe({ ...reply, receipt: docs.runId + ".r2" }));
+  assert.throws(() => a.observe({ ...reply, status: 503 }));
+  a.observe(reply);
+  assert.throws(() => a.observe(reply));
+  assert.throws(() => a.observe({ id, kind: "delivery_reset" }));
+  assert(docs.accepts(id, receipt, privacy));
+  a.observe(finish);
+  assert.equal(a.complete, false);
+  assert(docs.finish(id));
+  assert(a.complete);
+  assert.throws(() => a.observe(finish));
+  assert.throws(() => a.observe(auth));
+});
 
 test("reservation binds the target and the ledger's next receipt exactly once", () => {
   const wrong = dispatched();
