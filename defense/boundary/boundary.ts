@@ -19,6 +19,8 @@ import { EGRESS_ERROR_KINDS } from "../core/ledger";
 import { admitHopRequest, newAdmissionStats, type PbAdmissionConfig, type Refused } from "../core/hop-admission";
 import { issueBa, type BaIssuerConfig } from "../core/hop-proof";
 import { ClockFence, ReplayGuard } from "../core/replay-guard";
+import type { SharedReplay } from "../core/shared-replay";
+import { inFiniteScope, type FiniteScope } from "../core/finite-scope";
 import { READ_ONLY_PAGE_TARGETS } from "../core/read-only-scope";
 import { HOP_BA_HEADER, HOP_PB_HEADER, readMeasurementTag, semanticWireHeaders } from "../core/semantic-request";
 import { MUTATION_TARGET, OB_REASONS, type ObReason } from "../core/types";
@@ -35,6 +37,11 @@ export type BoundaryOptions = {
   kidB: string;
   appId: string;
   limits: BoundaryLimits;
+  /** Only the finite multi-process launcher supplies its role-bound replay endpoint. */
+  sharedReplay?: SharedReplay;
+  finiteScope?: FiniteScope;
+  maxConnections?: number;
+  privateReadSockets?: number;
   readOnlyAssets?: readonly string[];
   /** Opens only the guarded inquiry POST alongside the private read scope. */
   privateInquiry?: true;
@@ -70,9 +77,11 @@ export function createBoundary(options: BoundaryOptions): Boundary {
     : new Set([...READ_ONLY_PAGE_TARGETS, ...validateStaticAssets(options.readOnlyAssets)]);
   const wall = options.now ?? (() => Date.now());
   const mono = options.mono ?? (() => performance.now());
-  const guard = new ReplayGuard(options.limits.replayCapacity, mono);
+  if (options.sharedReplay !== undefined && options.sharedReplay.role !== "pb") throw new Error("Expected a Boundary replay endpoint");
+  const guard = options.sharedReplay ?? new ReplayGuard(options.limits.replayCapacity, mono);
   const fence = new ClockFence(wall, mono);
   const admissionStats = newAdmissionStats();
+  if (options.sharedReplay) admissionStats.signatures = { own: 0, lineage: 0 };
   const admission: PbAdmissionConfig = {
     role: "pb", keyP: options.keyP, kidP: options.kidP, boundaryId: options.boundaryId, guard, fence, now: wall,
     bodyDeadlineMs: options.limits.bodyDeadlineMs, stats: admissionStats,
@@ -81,7 +90,7 @@ export function createBoundary(options: BoundaryOptions): Boundary {
   const upstream = Object.freeze({ host: "127.0.0.1" as const, port: options.appPort });
   const owners = new RequestOwners();
   const oneShot = new http.Agent({ keepAlive: false });
-  const pool = readOnlyTargets !== null ? new PrivateReadPool() : undefined;
+  const pool = readOnlyTargets !== null ? new PrivateReadPool(options.privateReadSockets) : undefined;
   const sockets = new Set<import("node:net").Socket>();
   const counters = {
     arrived: 0, admitted: 0, rejected: 0, appProofsIssued: 0, relayed: 0, forwardResponded: 0, forwardFailed: 0, responded: 0, aborted: 0, parserRejected: 0, protocolRefused: 0,
@@ -93,7 +102,7 @@ export function createBoundary(options: BoundaryOptions): Boundary {
   const server = http.createServer({ maxHeaderSize: 16_384, requestTimeout: 15_000, headersTimeout: 10_000, keepAliveTimeout: 5_000, requireHostHeader: false }, (req, res) => {
     owners.track(handle(req, res).catch(() => { if (!res.writableEnded) res.destroy(); }));
   });
-  server.maxConnections = 512;
+  server.maxConnections = options.maxConnections ?? 512;
   server.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
 
   // The HTTP parser refused the bytes before any request existed: anonymous, bounded, counted.
@@ -146,7 +155,8 @@ export function createBoundary(options: BoundaryOptions): Boundary {
     if (!outcome.ok) { refuse(res, outcome); return; }
     const { method, target } = outcome.request;
     const inquiry = options.privateInquiry === true && method === "POST" && target === MUTATION_TARGET;
-    if (readOnlyTargets !== null && !inquiry && (method !== "GET" || !readOnlyTargets.has(target))) {
+    if ((options.finiteScope && !inFiniteScope(options.finiteScope, method, target))
+      || (readOnlyTargets !== null && !inquiry && (method !== "GET" || !readOnlyTargets.has(target)))) {
       const { nonce, hop, pbTag } = outcome;
       refuse(res, { ok: false, reason: "ob.read_scope_denied", nonce }, { hop, pbTag });
       return;
@@ -247,6 +257,7 @@ export function createBoundary(options: BoundaryOptions): Boundary {
     }),
     stats: () => ({
       ...counters, rejectedByReason: { ...rejectedByReason }, forwardFailedByKind: { ...forwardFailedByKind }, replay: guard.stats(),
+      ...(admissionStats.signatures && { pbVerified: admissionStats.signatures.own }),
       contentReadsStarted: admissionStats.contentReadsStarted, contentBytesRead: admissionStats.contentBytesRead, clockStepMs: fence.stepMs(), clockStep: fence.stepDetected(),
     }),
   };
