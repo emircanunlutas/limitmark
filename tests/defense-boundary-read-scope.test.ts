@@ -151,7 +151,10 @@ test("the inquiry profile adds one proof-bound POST to the closed read scope", a
 
 test("the private-browser chain composes its Boundary with the release's read scope", () => {
   const chain = readFileSync(path.join(__dirname, "..", "lab", "defense", "private-browser", "chain.ts"), "utf8");
-  const start = /ChainBoundaryProcess\.start\(sink, \{([\s\S]*?)\}\);/.exec(chain)?.[1] ?? "";
+  const starts = [...chain.matchAll(/ChainBoundaryProcess\.start\(sink, \{([\s\S]*?)\n    \}, 20_000, cohort && launchRole\("pb", cohort\)\);/g)];
+  assert.equal(starts.length, 1, "one scoped Boundary launcher, with a PB-only finite endpoint");
+  assert.equal((chain.match(/ChainBoundaryProcess\.start\(/g) ?? []).length, 1);
+  const start = starts[0][1];
   assert.match(start, /\breadOnlyAssets: assets,/, "a private chain Boundary without its scope would silently forward authenticated out-of-scope requests");
   // One asset list feeds the Plane's static asset gate and the Boundary's scope, so the two layers cannot drift apart.
   assert.match(chain, /\bassets: \[\.\.\.assets\],/);

@@ -15,6 +15,10 @@ import { READ_ONLY_PAGE_TARGETS, staticAssetTargets } from "./browser-scope";
 
 import { openInquiryLab, type InquiryLabConfig, type StagingInquiryConfig } from "./protected-inquiry";
 import { MUTATION_TARGET } from "../../defense/core/lanes";
+import { inFiniteScope } from "../../defense/core/finite-scope";
+import { finiteScope } from "./private-browser/finite-profile";
+import { finiteReplayPort } from "./private-browser/finite-replay";
+import { connectAuthority } from "./private-browser/finite-wire";
 
 /** A fin may carry an evidence-finality fence (defense/core/finality.ts); the reply then carries its report. */
 type Control = Exclude<AppControl, { type: "fault" } | { type: "fin" }> | { type: "fin"; fence?: unknown };
@@ -32,7 +36,12 @@ function empty(res: http.ServerResponse, status: number, refused = false): void 
   res.end();
 }
 
-async function start(init: AppInit & { inquiry?: InquiryLabConfig | StagingInquiryConfig }, send: (message: Message) => void) {
+async function start(init: AppInit & { inquiry?: InquiryLabConfig | StagingInquiryConfig; finite?: true }, send: (message: Message) => void) {
+  const owner = init.finite === true ? connectAuthority("ba") : undefined;
+  const profile = owner?.binding.profile;
+  if (profile && (!init.inquiry || !("browserOrigin" in init.inquiry) || process.env.LIMITMARK_APP_SLOT
+    || init.limits.replayCapacity !== profile.tiers.replayCapacity)) throw new Error("Inconsistent finite app profile");
+  const scope = profile && finiteScope(profile.family);
   const inquiry = init.inquiry && await openInquiryLab(init.inquiry);
   if (inquiry) {
     process.env.REQUEST_SUBMISSION_MODE = "demo";
@@ -45,6 +54,7 @@ async function start(init: AppInit & { inquiry?: InquiryLabConfig | StagingInqui
     keyP: importPublicKey(init.publicKeyP), kidP: init.kidP,
     appId: init.appId, boundaryId: init.boundaryId,
     ...init.limits,
+    ...(owner && { sharedReplay: finiteReplayPort("ba", owner.transport) }),
   });
   const channel = new BoundedEventChannel<AppEvent>({ send }, init.channel);
   // Every event passes the finality bookkeeping first. A request of a fenced evidence segment is refused before any event or execution.
@@ -70,7 +80,7 @@ async function start(init: AppInit & { inquiry?: InquiryLabConfig | StagingInqui
   }, (req, res) => {
     owners.track(handle(req, res).catch(() => failed(res)));
   });
-  server.maxConnections = 256;
+  server.maxConnections = profile?.tiers.appConnections ?? 256;
   server.on("connect", (_req, socket) => { counters.protocolRefused++; socket.destroy(); });
   server.on("checkContinue", refuseExpectation);
   server.on("checkExpectation", refuseExpectation);
@@ -106,6 +116,9 @@ async function start(init: AppInit & { inquiry?: InquiryLabConfig | StagingInqui
     const decision = await guard(req);
     if (!decision.ok) return refuse(res, decision.reason, decision.nonce);
     const { identity } = decision;
+    if (scope && !inFiniteScope(scope, decision.facts.method, decision.facts.url)) {
+      return refuse(res, "ob.read_scope_denied", identity.nonce);
+    }
     if (!finality.admit(identity.nonce)) return fenced(res);
     counters.admitted++;
     served.received++;
