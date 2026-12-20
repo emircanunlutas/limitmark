@@ -20,7 +20,7 @@
  *   P3  no refunds: a mutation decision is ONE synchronous function with no await. Once it takes a bucket token and a use, neither is
  *       ever returned, whatever happens downstream. There is no refund, rollback or decrement anywhere in this file (a static test pins it).
  */
-import { createHash } from "node:crypto";
+import { createHash, hash } from "node:crypto";
 import { AUTHORIZATION_PAGE_TARGET, MUTATION_TARGET, type LayerRequest } from "./types";
 import { CreditFilter, type FilterStats } from "./credit-filter";
 import { FORM_ROUTE_TARGETS } from "./enrollment";
@@ -347,7 +347,9 @@ export type LanesSnapshot = {
   digest: string;
 };
 
-export const creditTagOf = (digest: Buffer): string => createHash("sha256").update(`cr:${digest.toString("base64url")}`).digest("base64url").slice(0, 16);
+// The tag binds the base64url ledger key. Use the encoding already made for this lookup.
+const tagFromLedgerKey = (key: string): string => hash("sha256", `cr:${key}`, "base64url").slice(0, 16);
+export const creditTagOf = (digest: Buffer): string => tagFromLedgerKey(digest.toString("base64url"));
 
 export class JourneyLanes {
   readonly filter: CreditFilter;
@@ -408,7 +410,7 @@ export class JourneyLanes {
     const taken = this.credited.take(digest.readUInt32LE(8));
     if (!taken.ok) return { class: cls, lane: "credited", outcome: "shed", shedReason: "lane_budget", dt: taken.dt, lvl: taken.lvl, lseq: taken.lseq, ...(taken.held && { held: true }) };
     this.ledger.commit(key, epoch);
-    return { class: cls, lane: "credited", outcome: "admitted", creditTag: creditTagOf(digest), dt: taken.dt, lvl: taken.lvl, lseq: taken.lseq };
+    return { class: cls, lane: "credited", outcome: "admitted", creditTag: tagFromLedgerKey(key), dt: taken.dt, lvl: taken.lvl, lseq: taken.lseq };
   }
 
   /**
@@ -424,10 +426,11 @@ export class JourneyLanes {
   enroll(token: string): { ok: true; creditTag: string } | { ok: false; reason: "already_enrolled" } {
     const digest = this.filter.digest(token);
     const epoch = this.filter.advance();
-    if (this.ledger.committed(digest.toString("base64url"), epoch) !== undefined) return { ok: false, reason: "already_enrolled" };
+    const key = digest.toString("base64url");
+    if (this.ledger.committed(key, epoch) !== undefined) return { ok: false, reason: "already_enrolled" };
     if (this.filter.hasInActive(digest)) return { ok: false, reason: "already_enrolled" };
     this.filter.insert(digest);
-    return { ok: true, creditTag: creditTagOf(digest) };
+    return { ok: true, creditTag: tagFromLedgerKey(key) };
   }
 
   /** Counts a FINAL decision (including failure-generated ones) so the aggregate counters can be reconciled against the lifecycle. */
