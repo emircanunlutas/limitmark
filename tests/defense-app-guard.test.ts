@@ -23,7 +23,7 @@ let counter = 0;
 const nonce = () => String(++counter).padStart(22, "A");
 
 type Rig = { root: HopTrustRoot; port: number; origin: ReturnType<typeof createSyntheticOrigin>; events: AppEvent[]; facts: RequestFacts[]; guardStats: ReturnType<typeof createAppGuard>["stats"]; close(): Promise<void> };
-async function rig(options: { maxConcurrent?: number; clocks?: Pick<AppGuardOptions, "now" | "mono"> } = {}): Promise<Rig> {
+async function rig(options: { maxConcurrent?: number; merged?: (headers: http.IncomingHttpHeaders) => void; clocks?: Pick<AppGuardOptions, "now" | "mono"> } = {}): Promise<Rig> {
   const root = new HopTrustRoot();
   const material = root.keyMaterial();
   const built = createAppGuard({
@@ -32,7 +32,12 @@ async function rig(options: { maxConcurrent?: number; clocks?: Pick<AppGuardOpti
   });
   const events: AppEvent[] = []; const facts: RequestFacts[] = [];
   let seq = 0;
-  const guard = async (req: http.IncomingMessage): Promise<AppGuardDecision> => { const decision = await built.guard(req); if (decision.ok) facts.push(decision.facts); return decision; };
+  const guard = async (req: http.IncomingMessage): Promise<AppGuardDecision> => {
+    options.merged?.(req.headers);
+    const decision = await built.guard(req);
+    if (decision.ok) facts.push(decision.facts);
+    return decision;
+  };
   const origin = createSyntheticOrigin({ instance: "protected", maxConcurrent: options.maxConcurrent, onObservation: () => undefined, guard, onApp: (event) => { events.push({ ...event, seq: ++seq, t: 0 }); } });
   const port = await origin.listen();
   return { root, port, origin, events, facts, guardStats: built.stats, close: () => origin.close() };
@@ -168,6 +173,51 @@ test("every refusal looks the same from outside: one status, no body, the connec
       shapes.add(`${reply.status}|${reply.body.length}|${/connection: close/i.test(reply.raw)}|${/x-ba0-outcome: refused/i.test(reply.raw)}`);
     }
     assert.deepEqual([...shapes], ["403|0|true|true"]);
+  } finally { await r.close(); }
+});
+
+test("merged headers must match every verified value and absence before the guard commits either reservation", async () => {
+  let alter: ((headers: http.IncomingHttpHeaders) => void) | undefined;
+  const r = await rig({ merged: (headers) => alter?.(headers) });
+  try {
+    const cases: [OracleRequest, (headers: http.IncomingHttpHeaders) => void][] = [
+      [GET, (headers) => { headers.host = "other.test"; }],
+      [GET, (headers) => { delete headers.host; }],
+      [GET, (headers) => { headers.origin = ORIGIN; }],
+      [GET, (headers) => { headers["content-type"] = FORM; }],
+      [VALID_POST, (headers) => { delete headers.origin; }],
+      [VALID_POST, (headers) => { headers.origin = "https://other.test"; }],
+      [VALID_POST, (headers) => { delete headers["content-type"]; }],
+      [VALID_POST, (headers) => { headers["content-type"] = "text/plain"; }],
+    ];
+    for (const [request, edit] of cases) {
+      const proof = chainHeaders(r.root, request, nonce());
+      alter = edit;
+      assert.equal((await send(r.port, request, proof)).status, 403);
+      alter = undefined;
+      assert.equal((await send(r.port, request, proof)).status, 403);
+    }
+    const stats = r.guardStats().replay;
+    assert.deepEqual([stats.burned, stats.committed, stats.open, stats.replayRejected], [cases.length * 2, 0, 0, cases.length]);
+    assert.equal(r.origin.appStats().refusedByReason["ob.canon_error"], cases.length);
+    assert.equal(r.origin.appStats().executed, 0);
+    assert.deepEqual(r.facts, []);
+  } finally { await r.close(); }
+});
+
+test("overlapping guards project only their own verified header values", async () => {
+  const r = await rig();
+  try {
+    const requests = Array.from({ length: 12 }, (_, i) => ({ ...(i % 2 ? VALID_POST : GET), host: `site-${i}.test` }));
+    const replies = await Promise.all(requests.map((request) => send(r.port, request, chainHeaders(r.root, request, nonce()))));
+    assert.equal(replies.length, r.facts.length);
+    for (const request of requests) {
+      const facts = r.facts.find((entry) => entry.host === request.host);
+      assert.ok(facts);
+      assert.deepEqual([facts.method, facts.url, facts.origin, facts.contentType, facts.body],
+        [request.method, request.target, request.origin, request.contentType, request.method === "POST" ? request.body : null]);
+    }
+    assert.equal(r.guardStats().replay.open, 0);
   } finally { await r.close(); }
 });
 
