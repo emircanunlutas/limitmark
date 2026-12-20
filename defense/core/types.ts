@@ -195,8 +195,10 @@ export const SPOOFABLE_HEADER_PATTERNS: readonly RegExp[] = [
   /^x-http-method-override$/,
 ];
 
+// The policy consists of independent, anchored, flag-free alternatives. Compile them once so a normal header needs one match.
+const SPOOFABLE_HEADER = new RegExp(SPOOFABLE_HEADER_PATTERNS.map((pattern) => pattern.source).join("|"));
 export function isSpoofableHeader(lowerCaseName: string): boolean {
-  return SPOOFABLE_HEADER_PATTERNS.some((pattern) => pattern.test(lowerCaseName));
+  return SPOOFABLE_HEADER.test(lowerCaseName);
 }
 
 /**

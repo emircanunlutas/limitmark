@@ -35,29 +35,24 @@ const TARGET_CHARS = /^[\x21-\x7e]+$/;
 const BODY_CHARS = /^[A-Za-z0-9\-._~*+%=&]*$/;
 const CONTENT_LENGTH = /^(?:0|[1-9][0-9]{0,8})$/;
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
-const HEX = /^[0-9A-Fa-f]{2}$/;
+const BAD_ESCAPE = /%(?![0-9A-Fa-f]{2})/;
 
 const reject = (reason: RejectReason): LayerVerdict => ({ kind: "reject", reason });
 const PASS: LayerVerdict = { kind: "pass" };
 
-function utf8Fatal(bytes: Uint8Array): boolean {
-  try { new TextDecoder("utf-8", { fatal: true }).decode(bytes); return true; } catch { return false; }
-}
-
-/** Decodes an urlencoded component into bytes; null when a `%` is not followed by two hex digits. */
-function decodeComponent(raw: string): Uint8Array | null {
-  const out: number[] = [];
-  for (let index = 0; index < raw.length; index++) {
-    const character = raw[index];
-    if (character === "%") {
-      const pair = raw.slice(index + 1, index + 3);
-      if (!HEX.test(pair)) return null;
-      out.push(Number.parseInt(pair, 16));
-      index += 2;
-    } else if (character === "+") out.push(0x20);
-    else out.push(raw.charCodeAt(index));
-  }
-  return Uint8Array.from(out);
+/**
+ * BODY_CHARS already restricted the wire bytes to ASCII. For grammar only, '+' and the space it denotes are
+ * equivalent: neither is legal in a field name or token, and other values need only valid UTF-8.
+ * Never forward this text. The original bytes are what the semantic gate binds.
+ */
+function decodeForGrammar(raw: string): string | null {
+  if (!raw.includes("%")) return raw;
+  if (BAD_ESCAPE.test(raw)) return null;
+  try {
+    // Strict UTF-8, including the original TextDecoder's removal of one leading BOM per component.
+    const decoded = decodeURIComponent(raw);
+    return decoded.charCodeAt(0) === 0xfeff ? decoded.slice(1) : decoded;
+  } catch { return null; }
 }
 
 export class ShapeGate implements Layer {
@@ -96,20 +91,27 @@ export class ShapeGate implements Layer {
     let headerBytes = 0;
     for (const [name, value] of request.headers) headerBytes += name.length + value.length + 4;
     if (headerBytes > L1_LIMITS.maxHeaderBytes) return reject("a7.header_bytes_exceeded");
+    // Collect the relevant fields during alphabet validation. Defer their verdicts until every header has passed it.
+    let host = "", length = "", contentType = "";
+    let hosts = 0, lengths = 0, contentTypes = 0;
+    let hasTransferEncoding = false;
     for (const [name, value] of request.headers) {
-      if (!HEADER_NAME.test(name.toLowerCase())) return reject("a7.header_name_invalid");
+      const lower = name.toLowerCase();
+      if (!HEADER_NAME.test(lower)) return reject("a7.header_name_invalid");
       if (!HEADER_VALUE.test(value)) return reject("a7.header_value_invalid");
+      switch (lower) {
+        case "host": hosts++; host = value; break;
+        case "content-length": lengths++; length = value; break;
+        case "transfer-encoding": hasTransferEncoding = true; break;
+        case "content-type": contentTypes++; contentType = value; break;
+      }
     }
-    const named = (wanted: string) => request.headers.filter(([name]) => name.toLowerCase() === wanted).map(([, value]) => value);
-    const hosts = named("host");
-    if (hosts.length !== 1 || !HOST_VALUE.test(hosts[0])) return reject("a7.host_header_invalid");
+    if (hosts !== 1 || !HOST_VALUE.test(host)) return reject("a7.host_header_invalid");
 
     // 4. framing: a Content-Length only, never Transfer-Encoding, and no body on a GET
-    const lengths = named("content-length");
-    const hasTransferEncoding = named("transfer-encoding").length > 0;
-    if (hasTransferEncoding || lengths.length > 1) return reject("a7.framing_invalid");
-    if (lengths.length === 1 && !CONTENT_LENGTH.test(lengths[0])) return reject("a7.framing_invalid");
-    const declared = lengths.length === 1 ? Number(lengths[0]) : null;
+    if (hasTransferEncoding || lengths > 1) return reject("a7.framing_invalid");
+    if (lengths === 1 && !CONTENT_LENGTH.test(length)) return reject("a7.framing_invalid");
+    const declared = lengths === 1 ? Number(length) : null;
     if (request.method === "GET") {
       if (declared !== null && declared !== 0) return reject("a7.framing_invalid");
       return PASS;
@@ -117,8 +119,7 @@ export class ShapeGate implements Layer {
     if (declared === null) return reject("a7.framing_invalid");
 
     // 5. POST: content type, then body size/state, all decided without parsing the body
-    const contentTypes = named("content-type");
-    if (contentTypes.length !== 1 || contentTypes[0] !== FORM_CONTENT_TYPE) return reject("a7.content_type_invalid");
+    if (contentTypes !== 1 || contentType !== FORM_CONTENT_TYPE) return reject("a7.content_type_invalid");
     if (declared > L1_LIMITS.maxBodyBytes || request.bodyStatus === "declared_oversize" || request.bodyStatus === "overflow") return reject("a7.body_too_large");
     if (request.bodyStatus === "timeout") return reject("a7.body_read_timeout");
     if (request.bodyStatus === "aborted") return reject("a7.body_incomplete");
@@ -145,14 +146,14 @@ export class ShapeGate implements Layer {
       const rawValue = pair.slice(separator + 1);
       if (rawName.length > L1_LIMITS.maxFieldNameBytes * 3) return reject("a7.form_field_not_allowed");
       if (rawValue.length > L1_LIMITS.maxFieldEncodedBytes) return reject("a7.form_field_too_long");
-      const nameBytes = decodeComponent(rawName);
-      const valueBytes = decodeComponent(rawValue);
-      if (nameBytes === null || valueBytes === null || !utf8Fatal(nameBytes) || !utf8Fatal(valueBytes)) return reject("a7.body_encoding_invalid");
-      const name = new TextDecoder().decode(nameBytes);
+      const name = decodeForGrammar(rawName);
+      if (name === null) return reject("a7.body_encoding_invalid");
+      const value = decodeForGrammar(rawValue);
+      if (value === null) return reject("a7.body_encoding_invalid");
       if (!ALLOWED_FORM_FIELDS.has(name)) return reject("a7.form_field_not_allowed");
       if (seen.has(name)) return reject("a7.form_field_duplicate");
       seen.add(name);
-      if (name === "submissionToken" && !TOKEN.test(new TextDecoder().decode(valueBytes))) return reject("a7.form_token_malformed");
+      if (name === "submissionToken" && !TOKEN.test(value)) return reject("a7.form_token_malformed");
     }
     return PASS;
   }

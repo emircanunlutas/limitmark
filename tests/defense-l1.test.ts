@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { REJECT_REASONS, REJECT_STAGE, type BodyStatus, type LayerRequest, type RejectReason } from "../defense/core/types";
-import { ShapeGate } from "../defense/layers/a7-shape-gate";
+import { ALLOWED_FORM_FIELDS, ShapeGate } from "../defense/layers/a7-shape-gate";
 
 const TOKEN = "T".repeat(43);
 const enc = (text: string) => new Uint8Array(Buffer.from(text, "latin1"));
@@ -23,6 +23,51 @@ test("valid requests pass", () => {
   for (const target of ["/", "/gizlilik", "/test-talep-et", "/test-talep-et?hizmet=web", "/test-talep-et/tesekkurler"]) assert.deepEqual(verdict(get(target)), { kind: "pass" }, target);
   assert.deepEqual(verdict(post(`name=A&email=a%40b.co&service=web&submissionToken=${TOKEN}`)), { kind: "pass" });
   assert.deepEqual(verdict(post("")), { kind: "pass" });
+});
+
+test("the grammar checks strict UTF-8, strips one leading BOM and leaves the wire bytes untouched", () => {
+  for (const field of ALLOWED_FORM_FIELDS) assert.doesNotMatch(field, /[+ ]/);
+  for (const body of [
+    "%6eame=G%C3%BCl+%F0%9F%8C%90&notes=%2B%26%3D%25%00",
+    "%EF%BB%BFname=value&notes=",
+    "submission%54oken=%EF%BB%BF%54" + TOKEN.slice(1),
+    "name=" + "a".repeat(12_000),
+    "notes=" + "+".repeat(12_000),
+  ]) {
+    const request = post(body);
+    assert.deepEqual(verdict(request), { kind: "pass" });
+    assert.deepEqual(request.body, enc(body));
+  }
+  for (const value of ["%", "%3", "%3z", "%%20", "%F0%90%80", "%80", "%C0%AF", "%ED%A0%80", "%F4%90%80%80", "%E2+%AC"]) {
+    for (const body of ["name=" + value, value + "=x", "unknown=" + value, "name=a&%6Eame=" + value]) {
+      assert.deepEqual(verdict(post(body)), { kind: "reject", reason: "a7.body_encoding_invalid" }, body);
+    }
+  }
+  assert.deepEqual(verdict(post("name=a&%6Eame=b")), { kind: "reject", reason: "a7.form_field_duplicate" });
+  for (const name of ["%EF%BB%BF%EF%BB%BFname", "n+ame", "n%2Bame", "n%20ame", "%256Eame"]) {
+    assert.deepEqual(verdict(post(name + "=a")), { kind: "reject", reason: "a7.form_field_not_allowed" }, name);
+  }
+  for (const suffix of ["+", "%2B", "%20", "%EF%BB%BF"]) {
+    assert.deepEqual(verdict(post("submissionToken=" + TOKEN.slice(1) + suffix)), { kind: "reject", reason: "a7.form_token_malformed" });
+  }
+});
+
+test("header selection keeps case-insensitive counts and the original validation order", () => {
+  const good: [string, string][] = [["HOST", "test"], ["Content-Length", "6"], ["Content-TYPE", FORM]];
+  const withExtraHeaders = (extra: [string, string][]) => verdict(post("name=A", { headers: [...good, ...extra] }));
+  assert.deepEqual(withExtraHeaders([]), { kind: "pass" });
+  assert.deepEqual(withExtraHeaders([["content-type", FORM]]), { kind: "reject", reason: "a7.content_type_invalid" });
+  assert.deepEqual(withExtraHeaders([["content-type", "x"], ["Content-LENGTH", "6"]]), { kind: "reject", reason: "a7.framing_invalid" });
+  assert.deepEqual(withExtraHeaders([["Transfer-Encoding", "chunked"]]), { kind: "reject", reason: "a7.framing_invalid" });
+  assert.deepEqual(withExtraHeaders([["CONTENT-length", "x"], ["Host", "test"]]), { kind: "reject", reason: "a7.host_header_invalid" });
+  assert.deepEqual(withExtraHeaders([["Host", "test"], ["bad name", "x"]]), { kind: "reject", reason: "a7.header_name_invalid" });
+  assert.deepEqual(withExtraHeaders([["Host", "test"], ["x", "\t\x01"]]), { kind: "reject", reason: "a7.header_value_invalid" });
+  assert.deepEqual(withExtraHeaders([["bad name", "x"], ["x", "a".repeat(8192)]]), { kind: "reject", reason: "a7.header_bytes_exceeded" });
+  // A malformed Host seen earlier in the list must not be decided before every later header passed the alphabet checks.
+  assert.deepEqual(verdict(get("/", [["bad name", "x"]], "bad host")), { kind: "reject", reason: "a7.header_name_invalid" });
+  assert.deepEqual(verdict(get("/", [["x", "\x01"]], "bad host")), { kind: "reject", reason: "a7.header_value_invalid" });
+  assert.deepEqual(verdict(post("name=A", { headers: [["Host", "bad host"], ["Content-Length", "6"], ["Content-TYPE", FORM], ["bad name", "x"]] })), { kind: "reject", reason: "a7.header_name_invalid" });
+  assert.deepEqual(verdict(get("/", [["Content-Length", "0"], ["content-LENGTH", "0"]])), { kind: "reject", reason: "a7.framing_invalid" });
 });
 
 const cases: [string, LayerRequest, RejectReason][] = [

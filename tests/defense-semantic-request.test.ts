@@ -7,7 +7,7 @@ import {
   type HeaderClass,
 } from "../defense/core/semantic-request";
 import type { LayerRequest } from "../defense/core/types";
-import { ALL_REJECT_REASONS, REJECT_REASONS, REJECT_STATUS, REJECT_STAGE, SEMANTIC_REJECT_REASONS } from "../defense/core/types";
+import { ALL_REJECT_REASONS, REJECT_REASONS, REJECT_STATUS, REJECT_STAGE, SEMANTIC_REJECT_REASONS, SPOOFABLE_HEADER_PATTERNS, isSpoofableHeader } from "../defense/core/types";
 import { SemanticGate } from "../defense/plane/semantic-gate";
 import { ShapeGate } from "../defense/layers/a7-shape-gate";
 
@@ -17,6 +17,21 @@ const get = (target: string, headers: H = [HOST]): LayerRequest => ({ method: "G
 const post = (body: string, headers: H = [HOST, ["content-type", FORM_CONTENT_TYPE], ["content-length", String(Buffer.byteLength(body))]]): LayerRequest =>
   ({ method: "POST", target: "/api/public-inquiries", headers, bodyStatus: "complete", body: new Uint8Array(Buffer.from(body)) });
 const reasonOf = (request: LayerRequest) => { const built = buildApprovedRequest(request); return built.ok ? "ok" : built.reason; };
+
+test("the shared header matcher retains every prefix and exact-name boundary", () => {
+  for (const pattern of SPOOFABLE_HEADER_PATTERNS) assert.equal(pattern.flags, "");
+  for (const prefix of ["x-ba0-", "x-forwarded-", "x-limitmark-", "x-vercel-"]) {
+    assert.ok(isSpoofableHeader(prefix));
+    assert.ok(isSpoofableHeader(prefix + "extra"));
+    assert.ok(!isSpoofableHeader(prefix.slice(0, -1)));
+    assert.ok(!isSpoofableHeader("extra-" + prefix));
+  }
+  for (const name of ["forwarded", "x-real-ip", "x-client-ip", "true-client-ip", "cf-connecting-ip", "cf-ipcountry", "x-original-url", "x-rewrite-url", "x-http-method-override"]) {
+    assert.ok(isSpoofableHeader(name));
+    assert.ok(!isSpoofableHeader(name + "-extra"));
+    assert.ok(!isSpoofableHeader("extra-" + name));
+  }
+});
 
 test("every header name has exactly one class, and the classes match the written policy", () => {
   const expected: Record<string, HeaderClass> = {

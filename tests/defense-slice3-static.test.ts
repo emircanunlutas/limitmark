@@ -126,9 +126,14 @@ const REPLAY_STORAGE_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
   "defense/core/replay-guard.ts": "17c904dfe2b7014c31778a79360c13c8c9a378636a314d1a989507034df9c459",
 };
 
+/** L1 collects header facts during validation and decodes form components once. Bounds, verdicts and grammar stay fixed. */
+const L1_PARSING_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
+  "defense/layers/a7-shape-gate.ts": "7fb22adbf0de88b11a7310fe0c4a3a429f378d4e5a94fadb4d619ea27da40228",
+};
+
 test("Slice-1/2 files retain exact baseline pins outside the explicitly pinned amendments", () => {
   for (const [file, expected] of Object.entries(BASELINE_SHA256)) {
-    const pinned = REPLAY_STORAGE_AMENDMENT_SHA256[file] ?? PRESSURE_AMENDMENT_SHA256[file] ?? OWNERSHIP_SHA256[file] ?? TRANSPORT_AMENDMENT_SHA256[file] ?? PRIVATE_INQUIRY_AMENDMENT_SHA256[file] ?? READ_SCOPE_AMENDMENT_SHA256[file] ?? FINALITY_FENCE_AMENDMENT_SHA256[file] ?? CLOCK_SECURITY_AMENDMENT_SHA256[file] ?? expected;
+    const pinned = L1_PARSING_AMENDMENT_SHA256[file] ?? REPLAY_STORAGE_AMENDMENT_SHA256[file] ?? PRESSURE_AMENDMENT_SHA256[file] ?? OWNERSHIP_SHA256[file] ?? TRANSPORT_AMENDMENT_SHA256[file] ?? PRIVATE_INQUIRY_AMENDMENT_SHA256[file] ?? READ_SCOPE_AMENDMENT_SHA256[file] ?? FINALITY_FENCE_AMENDMENT_SHA256[file] ?? CLOCK_SECURITY_AMENDMENT_SHA256[file] ?? expected;
     assert.equal(createHash("sha256").update(read(file)).digest("hex"), pinned, `${file} changed`);
   }
   for (const [file, expected] of Object.entries(OWNERSHIP_SHA256)) {
@@ -136,6 +141,7 @@ test("Slice-1/2 files retain exact baseline pins outside the explicitly pinned a
     assert.equal(createHash("sha256").update(read(file)).digest("hex"), expected, `${file} changed`);
   }
   for (const file of Object.keys(PRESSURE_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256);
+  for (const file of Object.keys(L1_PARSING_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256);
   for (const file of Object.keys(REPLAY_STORAGE_AMENDMENT_SHA256)) assert.ok(file in PRESSURE_AMENDMENT_SHA256);
   for (const file of Object.keys(FINALITY_FENCE_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256, `${file} amends a baseline pin`);
   for (const file of Object.keys(READ_SCOPE_AMENDMENT_SHA256)) assert.ok(file in BASELINE_SHA256, `${file} amends a baseline pin`);
