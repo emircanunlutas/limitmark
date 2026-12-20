@@ -23,8 +23,8 @@ const pbConfig = { kid: "pb-test", privateKey: P.privateKey, boundaryId: ID_BOUN
 const baConfig = { kid: "ba-test", privateKey: B.privateKey, appId: ID_APP, lifetimeMs: 1_500, now: () => NOW };
 const CORR = "c".repeat(22);
 
-function issuePair() {
-  const approved = approve(get());
+function issuePair(request: LayerRequest = get()) {
+  const approved = approve(request);
   const pb = issuePb(pbConfig, approved, { hop: 7, corr: CORR });
   const decoded = decodeProof(pb.header, "pb");
   assert.ok(decoded.ok);
@@ -154,6 +154,59 @@ test("decoding is strict: non-canonical encodings, wrong shapes and every malfor
   assert.deepEqual([...decodeCanonicalB64("QQ") ?? []], [0x41], "QQ is the canonical encoding of one byte");
   assert.equal(decodeCanonicalB64("QR"), null, "the same byte with non-zero trailing bits is not canonical");
   assert.equal(decodeCanonicalB64("QQ", 2), null, "expected length is enforced");
+});
+
+test("proof UTF-8 is strict, retains a leading BOM, and does not affect the next decode", () => {
+  const { pb, ba } = issuePair();
+  for (const [role, proof] of [["pb", pb], ["ba", ba]] as const) {
+    const [payload, signature] = proof.header.split(".");
+    const bytes = Buffer.from(payload, "base64url");
+    const header = (value: Buffer) => value.toString("base64url") + "." + signature;
+    const malformed = { ok: false, reason: "ob.proof_malformed" };
+    const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+    assert.deepEqual(decodeProof(header(Buffer.concat([bom, bytes])), role), malformed);
+    // A real replacement character is valid UTF-8. Replacing an invalid byte by it would give the wrong reason.
+    assert.deepEqual(decodeProof(header(Buffer.from('["ba0-\ufffd"]')), role), { ok: false, reason: "ob.version_unsupported" });
+    for (const invalid of [[0x80], [0xc0, 0xaf], [0xed, 0xa0, 0x80], [0xf0, 0x9f, 0x98], [0xf4, 0x90, 0x80, 0x80]]) {
+      const bad = Buffer.concat([Buffer.from('["ba0-'), Buffer.from(invalid), Buffer.from('"]')]);
+      assert.deepEqual(decodeProof(header(bad), role), malformed);
+      const decoded = decodeProof(proof.header, role);
+      assert.ok(decoded.ok);
+      assert.deepEqual(decoded.value.payload, bytes);
+    }
+  }
+});
+
+test("both proof roles require Host and enforce the method's Content-Type on every decode", () => {
+  const host: [string, string] = ["host", "limitmark.test"];
+  const origin: [string, string] = ["origin", "https://limitmark.test"];
+  const type: [string, string] = ["content-type", FORM];
+  const post: LayerRequest = {
+    method: "POST", target: "/api/public-inquiries", headers: [host, origin, type, ["content-length", "6"]],
+    bodyStatus: "complete", body: Buffer.from("name=A"),
+  };
+  for (const request of [post, get()]) {
+    const { pb, ba, approved } = issuePair(request);
+    for (const [role, proof] of [["pb", pb], ["ba", ba]] as const) {
+      const [payload, signature] = proof.header.split(".");
+      const fields = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as unknown[];
+      const invalid = request.method === "POST"
+        ? [[type, origin], [host, origin], [["content-type", "text/plain"], host], [type, type, host], [host, type]]
+        : [[origin], [type, host], [host, host]];
+      for (const pairs of invalid) {
+        fields[10] = pairs; // Only structure is checked here. Signature verification is a separate step.
+        const header = Buffer.from(JSON.stringify(fields)).toString("base64url") + "." + signature;
+        const refusal = decodeProof(header, role);
+        assert.deepEqual(refusal, { ok: false, reason: "ob.proof_malformed" });
+        const repeated = decodeProof(header, role);
+        assert.deepEqual(repeated, refusal);
+        assert.notEqual(repeated, refusal);
+      }
+      const decoded = decodeProof(proof.header, role);
+      assert.ok(decoded.ok);
+      assert.deepEqual(decoded.value.claims.request.pairs, approved.pairs);
+    }
+  }
 });
 
 test("window checks: kid, audience, lifetime shape, freshness, then the verifier-start fence, in that order", () => {

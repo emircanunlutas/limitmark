@@ -14,8 +14,9 @@
  * defense/ that signs caller-chosen facts: test-only minting lives under lab/ and encodes independently. Key custody is the real control;
  * the capability check prevents accidental misuse and is pinned by a static test.
  *
- * Pure apart from the CSPRNG and the clock the caller passes in. Imports only node:crypto and its siblings.
+ * Pure apart from the CSPRNG and the clock the caller passes in. Imports only node:buffer, node:crypto and its siblings.
  */
+import { isUtf8 } from "node:buffer";
 import { createHash, createPrivateKey, createPublicKey, randomBytes, sign as edSign, verify as edVerify, type KeyObject } from "node:crypto";
 import type { ObReason } from "./types";
 import {
@@ -102,6 +103,7 @@ function encodeEnvelope(role: HopRole, claims: Claims, privateKey: KeyObject): s
 export type Decoded = { claims: Claims; payload: Buffer; signature: Buffer };
 export type DecodeResult = { ok: true; value: Decoded } | { ok: false; reason: ObReason };
 
+const fail = (reason: ObReason): DecodeResult => ({ ok: false, reason });
 const isInt = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 const isString = (value: unknown): value is string => typeof value === "string";
 
@@ -112,17 +114,20 @@ function parseRequest(raw: unknown[]): RequestClaims | null {
   if (!Array.isArray(pairsRaw) || pairsRaw.length > BOUND_HEADER_NAMES.length) return null;
   const pairs: HeaderPair[] = [];
   let previous = "";
+  let hasHost = false;
+  let contentType: string | undefined;
   for (const pair of pairsRaw) {
     if (!Array.isArray(pair) || pair.length !== 2 || !isString(pair[0]) || !isString(pair[1])) return null;
     if (!(BOUND_HEADER_NAMES as readonly string[]).includes(pair[0]) || pair[0] <= previous || canonicalValue(pair[1]) !== pair[1]) return null;
     previous = pair[0];
+    if (pair[0] === "host") hasHost = true;
+    if (pair[0] === "content-type") contentType = pair[1];
     pairs.push([pair[0], pair[1]] as const);
   }
   if (!isInt(bodyLen) || bodyLen > MAX_SEMANTIC_BODY || !isString(bodySha256) || decodeCanonicalB64(bodySha256, 32) === null) return null;
-  const has = (name: string) => pairs.find(([key]) => key === name)?.[1];
-  if (has("host") === undefined) return null;
-  if (method === "GET" && (bodyLen !== 0 || bodySha256 !== EMPTY_BODY_SHA256 || has("content-type") !== undefined)) return null;
-  if (method === "POST" && has("content-type") !== FORM_CONTENT_TYPE) return null;
+  if (!hasHost) return null;
+  if (method === "GET" && (bodyLen !== 0 || bodySha256 !== EMPTY_BODY_SHA256 || contentType !== undefined)) return null;
+  if (method === "POST" && contentType !== FORM_CONTENT_TYPE) return null;
   return { method, target, pairs, bodyLen, bodySha256 };
 }
 
@@ -131,7 +136,6 @@ function parseRequest(raw: unknown[]): RequestClaims | null {
  * one `ob.version_unsupported`). A re-serialisation that is not byte-identical to the signed text is malformed.
  */
 export function decodeProof(header: string, expected: HopRole): DecodeResult {
-  const fail = (reason: ObReason): DecodeResult => ({ ok: false, reason });
   if (header.length > HEADER_MAX[expected]) return fail("ob.proof_oversize");
   if (header.length === 0 || header.trim() !== header || header.includes(",")) return fail("ob.proof_malformed");
   const parts = header.split(".");
@@ -140,9 +144,13 @@ export function decodeProof(header: string, expected: HopRole): DecodeResult {
   const signature = decodeCanonicalB64(parts[1], 64);
   if (payload === null || signature === null) return fail("ob.proof_malformed");
   let text: string;
-  try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(payload); } catch { return fail("ob.proof_malformed"); }
   let parsed: unknown;
-  try { parsed = JSON.parse(text); } catch { return fail("ob.proof_malformed"); }
+  try {
+    // Reject invalid bytes before conversion can replace them. Preserve a leading BOM for the strict JSON check.
+    if (!isUtf8(payload)) return fail("ob.proof_malformed");
+    text = payload.toString("utf8");
+    parsed = JSON.parse(text);
+  } catch { return fail("ob.proof_malformed"); }
   if (!Array.isArray(parsed) || JSON.stringify(parsed) !== text) return fail("ob.proof_malformed");
   const roleString = parsed[0];
   if (roleString !== PB_ROLE && roleString !== BA_ROLE) return fail(isString(roleString) && roleString.startsWith("ba0-") ? "ob.version_unsupported" : "ob.proof_malformed");
