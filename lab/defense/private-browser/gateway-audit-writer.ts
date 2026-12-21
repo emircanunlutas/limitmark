@@ -60,7 +60,9 @@ export function openGatewayAudit<Event>(path: string, encode: (event: Event, at:
   let failure: Failure | undefined;
   let closeRequested = false;
   let closed = false;
-  let timer: NodeJS.Timeout | undefined;
+  let deadlineTimer: NodeJS.Timeout | undefined;
+  let flushTimer: NodeJS.Timeout | undefined;
+  let flushAt = 0;
   let resolveClose!: () => void;
   let rejectClose!: (error: unknown) => void;
   const drained = new Promise<void>((resolve, reject) => { resolveClose = resolve; rejectClose = reject; });
@@ -72,7 +74,8 @@ export function openGatewayAudit<Event>(path: string, encode: (event: Event, at:
   function fail(reason: Failure) {
     if (failure) return;
     failure = reason;
-    clearTimeout(timer);
+    clearTimeout(deadlineTimer);
+    clearTimeout(flushTimer);
     const error = new Error("Gateway audit failed: " + reason);
     for (const pending of queue.splice(0)) pending.reject(error);
     bytes = 0;
@@ -92,21 +95,39 @@ export function openGatewayAudit<Event>(path: string, encode: (event: Event, at:
     }
   }
 
-  function pump() {
+  function pump(windowElapsed = false) {
     if (busy) return;
     const head = queue[0];
     if (!head) return closeIfDrained();
-    const remaining = head.deadline - performance.now();
+    const now = performance.now();
+    const remaining = head.deadline - now;
     if (remaining <= 0) {
       fail("deadline");
       return closeIfDrained();
     }
+    // One non-sliding window when the descriptor becomes available. Rows that
+    // arrived during I/O retain their original deadlines, including that wait.
+    const wait = limits.auditFlushMs;
+    if (!windowElapsed && !closeRequested && queue.length < groupLimit && wait > 0 && wait < remaining) {
+      if (!flushTimer) {
+        flushAt = now + wait;
+        flushTimer = setTimeout(() => pump(true), wait);
+      }
+      if (now < flushAt) return;
+    }
+    let outstanding = Math.min(groupLimit, queue.length);
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = undefined;
+      // An append can run after the cutoff but before the timer callback.
+      // Leave those rows charged for the next write, even at the group cap.
+      while (outstanding > 1 && queue[outstanding - 1].enqueuedAt >= flushAt) outstanding--;
+    }
     busy = true;
-    timer = setTimeout(() => fail("deadline"), Math.ceil(remaining));
+    deadlineTimer = setTimeout(() => fail("deadline"), Math.ceil(remaining));
 
     // Snapshot only the prefix already waiting. Keep it charged to both bounds
     // through fsync. Later arrivals can never share this acknowledgement.
-    let outstanding = Math.min(groupLimit, queue.length);
     const data = outstanding === 1 ? head.data : Buffer.concat(queue.slice(0, outstanding).map(row => row.data));
 
     function acknowledge(reason?: Failure) {
@@ -129,7 +150,7 @@ export function openGatewayAudit<Event>(path: string, encode: (event: Event, at:
     }
 
     function done(reason?: Failure) {
-      clearTimeout(timer);
+      clearTimeout(deadlineTimer);
       acknowledge(reason);
     }
 
@@ -179,7 +200,7 @@ export function openGatewayAudit<Event>(path: string, encode: (event: Event, at:
     },
     close(): Promise<void> {
       closeRequested = true;
-      closeIfDrained();
+      pump();
       return drained;
     },
     get status() {

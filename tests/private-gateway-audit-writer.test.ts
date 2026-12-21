@@ -6,6 +6,7 @@ import { get } from "node:https";
 import { createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { encodeInquiryAudit, encodeReadAudit, openGatewayAudit } from "../lab/defense/private-browser/gateway-audit-writer";
@@ -81,6 +82,16 @@ function controlledIo() {
 
 function encodeLine(line: string) {
   return JSON.stringify(line) + "\n";
+}
+
+function auditClock(t: TestContext) {
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  return (ms: number, serviceTimers = true) => {
+    elapsed += ms;
+    if (serviceTimers) t.mock.timers.tick(ms);
+  };
 }
 
 test("CR1 audit sinks preserve field order, nulls, newlines and exclusive private files", async t => {
@@ -189,6 +200,154 @@ test("group commit snapshots a bounded FIFO prefix and charges it until its own 
   assert.deepEqual(trace.calls, ["write", "fsync", "write", "fsync", "write", "fsync", "close"]);
   assert.equal(readFileSync(path, "utf8"), rows.map(encodeLine).join(""));
   assert.deepEqual(writer.status, { records: 0, bytes: 0, failure: undefined });
+});
+
+test("each available batch gets one fixed window and acknowledges only the synced prefix", async t => {
+  const tick = auditClock(t);
+  const path = auditPath(t);
+  const trace = controlledIo();
+  const concurrency = { auditFlushMs: 2 };
+  const writer = openGatewayAudit(path, encodeLine, { groupCommit: true, concurrency, io: trace.io });
+  concurrency.auditFlushMs = 0;
+  const acked: string[] = [];
+  const append = (line: string) => writer.append(line).then(() => { acked.push(line); });
+  const a = append("a");
+  tick(1);
+  const b = append("b");
+  assert.deepEqual(trace.calls, []);
+  assert.equal(writer.status.bytes, 8);
+  tick(1);
+  const first = await trace.write();
+  assert.equal(first.data.toString(), '"a"\n"b"\n');
+  first.complete();
+  const sync = await trace.sync();
+  const c = append("c");
+  tick(6);
+  assert.equal(writer.status.records, 3);
+  assert.deepEqual(acked, []);
+  sync.complete();
+  await Promise.all([a, b]);
+  // The tail waited behind the first sync. Its own window can now include
+  // another row, without sliding the timer or reusing the first sync.
+  await setImmediate();
+  tick(1);
+  const d = append("d");
+  assert.deepEqual(trace.calls, ["write", "fsync"]);
+  tick(1);
+  const tail = await trace.write();
+  assert.equal(tail.data.toString(), '"c"\n"d"\n');
+  assert.deepEqual(acked, ["a", "b"]);
+  tail.complete();
+  const closing = writer.close();
+  assert.deepEqual(trace.closed, []);
+  (await trace.sync()).complete();
+  await Promise.all([c, d, closing]);
+  assert.deepEqual(acked, ["a", "b", "c", "d"]);
+  assert.deepEqual(trace.calls, ["write", "fsync", "write", "fsync", "close"]);
+  assert.equal(readFileSync(path, "utf8"), '"a"\n"b"\n"c"\n"d"\n');
+});
+
+for (const [auditFlushMs, auditGroup, arrival] of [[5, 16, 6], [2, 3, 2]] as const) {
+  test(`an expired ${auditFlushMs} ms window excludes an arrival at ${arrival} ms before the timer runs`, async t => {
+    const tick = auditClock(t);
+    const trace = controlledIo();
+    const writer = openGatewayAudit(auditPath(t), encodeLine, {
+      groupCommit: true, concurrency: { auditFlushMs, auditGroup }, io: trace.io,
+    });
+    const first = writer.append("a");
+    tick(auditFlushMs - 1);
+    const inside = writer.append("b");
+    tick(arrival - (auditFlushMs - 1), false); // Same turn, monotonic clock advanced.
+    const late = writer.append("c");
+    assert.deepEqual(trace.calls, ["write"]);
+    const batch = await trace.write();
+    assert.equal(batch.data.toString(), '"a"\n"b"\n');
+    batch.complete();
+    const closing = writer.close();
+    (await trace.sync()).complete();
+    await Promise.all([first, inside]);
+    assert.equal(writer.status.records, 1);
+    const tail = await trace.write();
+    assert.equal(tail.data.toString(), '"c"\n');
+    tail.complete();
+    (await trace.sync()).complete();
+    await Promise.all([late, closing]);
+    assert.deepEqual(trace.calls, ["write", "fsync", "write", "fsync", "close"]);
+  });
+}
+
+test("a full group or close flushes immediately and a cancelled timer cannot flush the next group", async t => {
+  const tick = auditClock(t);
+  const trace = controlledIo();
+  const writer = openGatewayAudit(auditPath(t), encodeLine, {
+    groupCommit: true, concurrency: { auditFlushMs: 5, auditGroup: 2 }, io: trace.io,
+  });
+  const a = writer.append("a");
+  tick(2);
+  const b = writer.append("b");
+  const first = await trace.write();
+  assert.equal(first.data.toString(), '"a"\n"b"\n');
+  first.complete();
+  (await trace.sync()).complete();
+  await Promise.all([a, b]);
+  const c = writer.append("c");
+  tick(3);
+  assert.deepEqual(trace.calls, ["write", "fsync"]);
+  const closing = writer.close();
+  const tail = await trace.write();
+  assert.equal(tail.data.toString(), '"c"\n');
+  tail.complete();
+  (await trace.sync()).complete();
+  await Promise.all([c, closing, writer.close()]);
+  tick(10_000);
+  assert.deepEqual(trace.calls, ["write", "fsync", "write", "fsync", "close"]);
+  assert.equal(writer.status.failure, undefined);
+});
+
+test("the writer skips a window that would exhaust a queued record's original ACK deadline", async t => {
+  const tick = auditClock(t);
+  const trace = controlledIo();
+  const writer = openGatewayAudit(auditPath(t), encodeLine, {
+    groupCommit: true, concurrency: { auditFlushMs: 5, auditGroup: 2 }, io: trace.io, deadlineMs: 10,
+  });
+  const a = Promise.all([writer.append("a"), writer.append("a2")]);
+  (await trace.write()).complete();
+  const b = assert.rejects(writer.append("b"), /deadline/);
+  tick(5);
+  (await trace.sync()).complete();
+  await a;
+  (await trace.write()).complete();
+  const late = await trace.sync();
+  tick(5);
+  await b;
+  const closing = writer.close();
+  assert.deepEqual(trace.closed, []);
+  late.complete();
+  await closing;
+  assert.equal(writer.status.failure, "deadline");
+});
+
+test("a delayed flush cannot restart the original ACK deadline or revive a failed queue", async t => {
+  for (const fault of ["deadline", "bound"] as const) {
+    await t.test(fault, async t => {
+      const tick = auditClock(t);
+      const trace = controlledIo();
+      const failures: string[] = [];
+      const writer = openGatewayAudit(auditPath(t), encodeLine, {
+        groupCommit: true, concurrency: { auditFlushMs: 5 }, io: trace.io,
+        onFailure: reason => failures.push(reason),
+      });
+      const rejected = ["a", "b"].map(row => assert.rejects(writer.append(row), new RegExp(fault)));
+      if (fault === "bound") rejected.push(assert.rejects(writer.append("x".repeat(32768)), /bound/));
+      tick(10_000);
+      await Promise.all(rejected);
+      await assert.rejects(writer.append("retry"), new RegExp(fault));
+      await writer.close();
+      assert.deepEqual(failures, [fault]);
+      assert.deepEqual(trace.calls, ["close"]);
+      assert.deepEqual(writer.status, { records: 0, bytes: 0, failure: fault });
+    });
+  }
 });
 
 test("without group commit, queued rows keep one write and one fsync each, and only the inquiry launcher opts in", async t => {

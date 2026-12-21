@@ -44,6 +44,14 @@ The [document collector](finite-document-collector.ts) validates each completed 
 
 The [document profile](finite-documents.ts) binds each ticket to a visitor, window, operation, exact page, receipt, size and SHA-256. Only `/` and `/gizlilik` are eligible. Every form release waits for the corresponding enrollment disposition. Form and enrollment are separate observations of the same protected read path. Credited and transaction profiles require actual submissions. They retain the existing admission rates, use limits and database semantics. An attempt rate and a successful mutation rate must be reported separately.
 
+## Durable gateway audit
+
+Each group has one FIFO writer. Finite documents default to `concurrency.auditFlushMs = 5`. Other families default to zero. Set an integer from 0 through 5 at startup. Zero starts I/O immediately and can still group rows already waiting. Set `concurrency.auditGroup = 1` for one write and one sync per row with no batching delay.
+
+When the descriptor is free and the first row is waiting, the writer starts one fixed window. Arrivals cannot restart it. A row arriving at or after the monotonic cutoff goes into the next batch even if the timer callback is delayed. A full group, close request or insufficient time before the oldest acknowledgment deadline starts the write immediately. Event-loop scheduling, prior I/O and storage can take longer than the window. Every row keeps its original deadline from enqueue.
+
+The writer seals a FIFO prefix before writing it. The rows remain charged to the byte and record limits until their own sync succeeds and their acknowledgments are released in order. Later rows require another sync. A failed or short write, sync error, overflow or expired deadline latches failure and rejects all unacknowledged rows. The existing delivery checks, file readback and final reconciliation still apply.
+
 ## End of a window
 
 The supervisor verifies the disposable database, acquires an exclusive marker on its pinned volume and requires an empty, quiescent baseline. Every group's window is spent before activation. A competing supervisor cannot use alternative window IDs to multiply the budgets. A preparation failure before activation releases the marker after termination. Existing spend records remain consumed.
