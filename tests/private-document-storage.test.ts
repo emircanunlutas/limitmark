@@ -23,6 +23,7 @@ function mount(t: TestContext) {
   let nextFd = 100;
   const state = { free: 3n * 1024n ** 3n, writable: true, failSync: "", swapOnOpen: "", reads: 0 };
   const synced: string[] = [];
+  const inspected: string[] = [];
   const windowId = randomUUID();
   const path = join(WINDOW_ROOT, windowId);
   const file = (name: string) => join(path, name);
@@ -46,7 +47,10 @@ function mount(t: TestContext) {
     ...item, size: BigInt(item.data.length), isDirectory: () => item.directory, isFile: () => !item.directory,
   });
   t.mock.method(fs, "statSync", (name: string) => { assert.equal(name, "/"); return { dev: 1n }; });
-  t.mock.method(fs, "lstatSync", (name: string) => stat(get(name)));
+  t.mock.method(fs, "lstatSync", (name: string) => {
+    inspected.push(name);
+    return stat(get(name));
+  });
   t.mock.method(fs, "realpathSync", (name: string) => get(name).name);
   t.mock.method(fs, "accessSync", (name: string, mode: number) => {
     assert.ok(get(name).directory);
@@ -108,7 +112,7 @@ function mount(t: TestContext) {
     store.beforeListen();
     return store;
   }
-  return { files, file, get, path, state, synced, grant, claim, prepare, ready };
+  return { files, file, get, path, state, synced, inspected, grant, claim, prepare, ready };
 }
 
 test("document storage exclusively spends the fixed window, syncs the manifest and publishes redacted evidence", t => {
@@ -198,6 +202,25 @@ test("storage checks guard free space, write access and the original directory f
   assert.throws(() => store.publish("journey.json", {}), /EACCES/);
   state.writable = true;
   get(path).ino++;
+  assert.throws(store.check, /identity/);
+});
+
+test("each check inspects the current pinned files and catches shrinkage from the latest observation", t => {
+  const { prepare, file, path, inspected, get } = mount(t);
+  const store = prepare();
+  inspected.length = 0;
+  store.check();
+  const initial = [WINDOW_ROOT, path, file("spent.json")];
+  assert.deepEqual(inspected, initial);
+  store.beforeListen();
+  const journal = get(file("journal.jsonl"));
+  for (const size of [100, 120]) {
+    inspected.length = 0;
+    journal.data = Buffer.alloc(size);
+    store.check();
+    assert.deepEqual(inspected, [...initial, ...streams.map(file)]);
+  }
+  journal.data = Buffer.alloc(110);
   assert.throws(store.check, /identity/);
 });
 
