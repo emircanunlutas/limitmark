@@ -99,8 +99,15 @@ function claim({ device, inode }: WindowVolume, windowId: string, manifest: obje
     || fs.statSync("/", { bigint: true }).dev === device) throw new Error("Expected a dedicated document volume");
   const path = join(WINDOW_ROOT, windowId);
   assertEvidenceSafe(manifest);
-  const pinned = new Map<string, fs.BigIntStats>();
-  function verify(name: string, stat: fs.BigIntStats) {
+  // Only the path strings are fixed. Recheck each pinned file on every check.
+  const files = {
+    "spent.json": join(path, "spent.json"),
+    "gateway.jsonl": join(path, "gateway.jsonl"),
+    "journal.jsonl": join(path, "journal.jsonl"),
+  } as const;
+  type PinnedName = keyof typeof files;
+  const pinned = new Map<PinnedName, fs.BigIntStats>();
+  function verify(name: PinnedName, stat: fs.BigIntStats) {
     const saved = pinned.get(name);
     if (!stat.isFile() || stat.dev !== device || stat.nlink !== 1n || stat.uid !== BigInt(process.geteuid!())
       || (stat.mode & 0o7777n) !== 0o600n || (saved && (stat.ino !== saved.ino || stat.birthtimeNs !== saved.birthtimeNs
@@ -122,17 +129,17 @@ function claim({ device, inode }: WindowVolume, windowId: string, manifest: obje
   function check() {
     checkRoot();
     directory(path, device, claimed);
-    for (const name of pinned.keys()) verify(name, fs.lstatSync(join(path, name), { bigint: true }));
+    for (const name of pinned.keys()) verify(name, fs.lstatSync(files[name], { bigint: true }));
   }
   publish(path, "spent.json", manifest);
-  verify("spent.json", fs.lstatSync(join(path, "spent.json"), { bigint: true }));
+  verify("spent.json", fs.lstatSync(files["spent.json"], { bigint: true }));
   return {
     path, check,
     beforeListen() {
       check();
       // The gateway writer and the collector must have created both files before admission.
-      for (const name of ["gateway.jsonl", "journal.jsonl"]) {
-        const fd = fs.openSync(join(path, name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      for (const name of ["gateway.jsonl", "journal.jsonl"] as const) {
+        const fd = fs.openSync(files[name], fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
         try {
           const stat = fs.fstatSync(fd, { bigint: true });
           if (!stat.isFile() || stat.dev !== device || stat.size !== 0n || stat.nlink !== 1n) {
@@ -147,7 +154,7 @@ function claim({ device, inode }: WindowVolume, windowId: string, manifest: obje
     },
     async verifyClosed(name: "gateway.jsonl" | "journal.jsonl", bytes: number, digest: string) {
       check();
-      const fd = fs.openSync(join(path, name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      const fd = fs.openSync(files[name], fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
       try {
         const stat = fs.fstatSync(fd, { bigint: true });
         if (!pinned.has(name) || !Number.isSafeInteger(bytes) || bytes < 1 || stat.size !== BigInt(bytes)) {
@@ -165,7 +172,7 @@ function claim({ device, inode }: WindowVolume, windowId: string, manifest: obje
     },
     readClosed(name: "gateway.jsonl" | "journal.jsonl") {
       check();
-      const fd = fs.openSync(join(path, name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      const fd = fs.openSync(files[name], fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
       try {
         const stat = fs.fstatSync(fd, { bigint: true });
         const limit = name === "gateway.jsonl" ? 1_048_576n : 8_388_608n;

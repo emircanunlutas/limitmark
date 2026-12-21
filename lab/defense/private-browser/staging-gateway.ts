@@ -9,6 +9,7 @@ import { Agent, createServer, request, type ServerOptions } from "node:https";
 import { Socket } from "node:net";
 import { resolve } from "node:path";
 import { pipeline, type Duplex } from "node:stream";
+import { createSecureContext } from "node:tls";
 import { pathToFileURL } from "node:url";
 import { L1_LIMITS, MUTATION_TARGET, RESPONSE_RELAY_HEADERS } from "../../../defense/core/types";
 import { receiveRelayBody, type RelayBody } from "../../../defense/transport/relay-body";
@@ -96,11 +97,15 @@ export function createStagingGateway(options: {
     || credentials.get(documents.visitor)?.length !== 32 || !documents.live())) {
     throw new Error("Expected an isolated document window for one visitor");
   }
-  if (!Number.isInteger(ingressPort) || ingressPort < 1 || ingressPort > 65535 || !ingressTls.ca) {
+  const { ca, cert, key } = ingressTls;
+  if (!Number.isInteger(ingressPort) || ingressPort < 1 || ingressPort > 65535 || !ca) {
     throw new Error("Expected a loopback ingress port and an explicit ingress CA");
   }
+  // One private configuration for this gateway's fixed peer and credential generation.
+  // Each new socket still performs its own verified handshake.
   const ingressAgent = new Agent({
-    ...ingressTls, minVersion: "TLSv1.3", rejectUnauthorized: true,
+    secureContext: createSecureContext({ ca, cert, key, minVersion: "TLSv1.3" }),
+    rejectUnauthorized: true,
     keepAlive: true, maxSockets: limits.gatewayMtlsSockets, maxFreeSockets: Math.min(4, limits.gatewayMtlsSockets), timeout: 4_000,
     // New connections must present the gateway leaf, including after a pooled connection retires.
     maxCachedSessions: 0,

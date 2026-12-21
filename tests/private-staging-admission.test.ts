@@ -254,6 +254,60 @@ test("private staging admission refuses waiting reads at shutdown and closes its
   }
 });
 
+test("private staging pins each gateway's own client context across fresh handshakes", async t => {
+  const browser = syntheticTlsCertificate();
+  const server = syntheticTlsCertificate();
+  const first = syntheticTlsCertificate("gateway-a");
+  const second = syntheticTlsCertificate("gateway-b");
+  const peers: string[] = [];
+  const ingress = createServer({
+    ...server, ca: [first.cert, second.cert], requestCert: true, rejectUnauthorized: true, minVersion: "TLSv1.3",
+  }, (req, res) => {
+    const socket = req.socket as TLSSocket;
+    assert(socket.authorized && !socket.isSessionReused());
+    peers.push(socket.getPeerCertificate().fingerprint256!);
+    res.setHeader("connection", "close");
+    res.end("ok");
+  });
+  async function listen(s: typeof ingress) {
+    t.after(() => { s.closeAllConnections(); s.close(); });
+    s.listen(0, "127.0.0.1");
+    await once(s, "listening");
+    return (s.address() as { port: number }).port;
+  }
+  const token = randomBytes(32).toString("base64url");
+  const authorization = "Basic " + Buffer.from("reviewer:" + token).toString("base64");
+  const options = {
+    browserTls: browser, ingressPort: await listen(ingress), audit() {},
+    credentials: new Map([["reviewer", createHash("sha256").update(token).digest()]]),
+  };
+  const ca = Buffer.from(server.cert);
+  const a = await listen(createStagingGateway({ ...options, ingressTls: { ...first, ca } }));
+  const b = await listen(createStagingGateway({ ...options, ingressTls: { ...second, ca: server.cert } }));
+  const untrusted = await listen(createStagingGateway({ ...options, ingressTls: { ...first, ca: browser.cert } }));
+  function get(port: number) {
+    return new Promise<number | undefined>((resolve, reject) => {
+      request({ hostname: "127.0.0.1", port, ca: browser.cert, agent: false, headers: { authorization } },
+        res => res.resume().once("end", () => resolve(res.statusCode))).once("error", reject).end();
+    });
+  }
+  assert.equal(await get(a), 200);
+  // Discard the caller's input. New sockets must use this gateway's original trust snapshot.
+  ca.fill(0);
+  assert.equal(await get(b), 200);
+  assert.equal(await get(untrusted), 502);
+  assert.equal(await get(a), 200);
+  assert.deepEqual(peers, [first, second, first].map(pair => new X509Certificate(pair.cert).fingerprint256));
+  const legacy = createServer({
+    ...server, ca: first.cert, requestCert: true, rejectUnauthorized: true, maxVersion: "TLSv1.2",
+  }, (_req, res) => res.end("unexpected"));
+  const downgrade = await listen(createStagingGateway({
+    ...options, ingressPort: await listen(legacy), ingressTls: { ...first, ca: server.cert },
+  }));
+  assert.equal(await get(downgrade), 502);
+  assert.throws(() => createStagingGateway({ ...options, ingressTls: { ...first, key: second.key, ca: server.cert } }));
+});
+
 test("private staging presents its certificate on every pooled ingress connection and bounds the pool", { timeout: 30_000 }, async () => {
   const ingress = holding();
   const staging = await startStaging({ handler: ingress.handler, visitors: ["first", "second"] });
