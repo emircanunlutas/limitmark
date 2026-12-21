@@ -144,6 +144,7 @@ class StreamState<F> {
 
 export class Collector implements CollectorSink {
   private readonly records = new Map<string, LedgerRecord>();
+  private retiredDocuments?: Set<string>;
   private readonly anomalyList: Anomaly[] = [];
   private anomalyCount = 0;
   private lastSeq = 0;
@@ -186,8 +187,8 @@ export class Collector implements CollectorSink {
   /** Registers a request BEFORE it is dispatched. Returns false when capacity is exhausted (the run is then INVALID). */
   sent(nonce: string, meta: RequestMeta): boolean {
     if (this.frozen) { this.lateEvents++; this.anomaly("late_event_after_finalization", null, "SENT"); return false; }
-    if (this.records.has(nonce)) { this.anomaly("duplicate_nonce_sent", nonce, "SENT"); return false; }
-    if (this.records.size >= this.limits.maxRequests) {
+    if (this.records.has(nonce) || this.retiredDocuments?.has(nonce)) { this.anomaly("duplicate_nonce_sent", nonce, "SENT"); return false; }
+    if (this.size >= this.limits.maxRequests) {
       if (!this.capacityExceeded) { this.capacityExceeded = true; this.anomaly("ledger_capacity_exceeded", null, `maxRequests ${this.limits.maxRequests}`); }
       return false;
     }
@@ -383,7 +384,28 @@ export class Collector implements CollectorSink {
 
   *allRecords(): IterableIterator<LedgerRecord> { yield* this.records.values(); }
   recordFor(nonce: string): LedgerRecord | undefined { return this.records.get(nonce); }
-  get size(): number { return this.records.size; }
+  get size(): number { return this.records.size + (this.retiredDocuments?.size ?? 0); }
+
+  /**
+   * Private, finite documents only. Keep every nonce spent and the complete journal.
+   * A late observation still fails on lookup. Final producer and channel validation
+   * still happens at FIN. No partial success or intermediate checkpoint is exposed.
+   */
+  protected retireDocument(record: LedgerRecord, audit: (record: LedgerRecord) => void) {
+    const { nonce } = record;
+    if (this.frozen || this.external || !this.originStreams || !this.laneStreams ||
+        record.meta.method !== "GET" || record.meta.lane !== "protected" ||
+        this.records.get(nonce) !== record || this.anomalyCount) throw new Error("Invalid finite retirement");
+    const found: Anomaly[] = [];
+    this.validateRecord(record, found);
+    if (found.length) {
+      for (const item of found) this.anomaly(item.code, nonce, item.detail);
+      throw new Error("Invalid finite lifecycle");
+    }
+    audit(record);
+    (this.retiredDocuments ??= new Set()).add(nonce);
+    this.records.delete(nonce);
+  }
   get channel(): { received: number; lastSeq: number; droppedReported: number; fin: PlaneFin | null; crashed: string | null; late: number } {
     return { received: this.planeEventsReceived, lastSeq: this.lastSeq, droppedReported: this.planeDroppedReported, fin: this.fin, crashed: this.planeCrashed, late: this.lateEvents };
   }

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { createHash } from "node:crypto";
-import { finiteId, FINITE_REQUESTS_PER_GROUP } from "./finite-documents";
+import { finiteId, finiteGroupStock } from "./finite-documents";
 import { join } from "node:path";
 import { assertEvidenceSafe } from "../../evidence/redact";
 import type { DocumentPermits } from "./document-permits";
@@ -83,10 +83,10 @@ export function claimFiniteGeneration(volume: WindowVolume, firstRunId: string, 
 
 /** Each member consumes a durable, unique window in the same supervisor-pinned volume. */
 export function claimFiniteDirectory(volume: WindowVolume, plan: {
-  windowId: string; runId: string; visitor: string; family: string; operations: number; manifestSha256: string; expiresAtMs: number;
+  windowId: string; runId: string; visitor: string; family: string; groups: number; operations: number; manifestSha256: string; expiresAtMs: number;
 }) {
   if (!finiteId(plan.windowId) || !finiteId(plan.runId) || plan.windowId === plan.runId
-    || !Number.isSafeInteger(plan.operations) || plan.operations < 1 || plan.operations > FINITE_REQUESTS_PER_GROUP
+    || !Number.isSafeInteger(plan.operations) || plan.operations < 1 || plan.operations > finiteGroupStock(plan.family, plan.groups)
     || !/^[a-f0-9]{64}$/.test(plan.manifestSha256)) throw new Error("Invalid finite window");
   return claim(volume, plan.windowId, {
     schema: "private-finite-window-v1", windowRef: "window." + plan.windowId, runId: plan.runId, visitor: plan.visitor,

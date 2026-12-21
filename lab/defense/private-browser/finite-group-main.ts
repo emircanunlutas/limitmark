@@ -5,7 +5,7 @@ import { REPOSITORY_ROOT } from "../../evidence/manifest";
 import { staticAssetTargets } from "../browser-scope";
 import { startDefenseChain } from "./chain";
 import { claimFiniteDirectory } from "./document-storage";
-import { FiniteDocuments } from "./finite-documents";
+import { receiveInventory, type InventoryBatch } from "./finite-inventory";
 import { openMemberLedger } from "./finite-ledger";
 import { finiteDeadline, requireFinite, type MemberBoot } from "./finite-plan";
 import { finiteProfile, finiteScope } from "./finite-profile";
@@ -20,6 +20,8 @@ function send(message: object) {
   process.send(message, (err: Error | null) => { if (err) fatal(); });
 }
 
+const inventory = receiveInventory();
+
 async function prepare(member: MemberBoot) {
   const { worker, generation, runId, proof, runtimeUrl, assignment, expiresAtMs } = member;
   const { visitor, visitorSha256, windowId, browserPort, ingressPort, operations } = assignment;
@@ -32,7 +34,7 @@ async function prepare(member: MemberBoot) {
     && /^[a-zA-Z0-9_-]{1,48}$/.test(visitor) && /^[0-9a-f]{64}$/.test(visitorSha256));
   const volume = { device: BigInt(member.device), inode: BigInt(member.inode) };
   const store = claimFiniteDirectory(volume, {
-    windowId, runId, visitor, family, operations, expiresAtMs, manifestSha256: member.manifestSha256,
+    windowId, runId, visitor, family, groups: profile.groups, operations, expiresAtMs, manifestSha256: member.manifestSha256,
   });
   let checkService: (() => boolean) | undefined;
   const live = () => {
@@ -40,7 +42,7 @@ async function prepare(member: MemberBoot) {
     store.check();
     if (!process.connected || (checkService && !checkService())) fatal();
   };
-  const documents = assignment.documents && new FiniteDocuments(assignment.documents, visitor, windowId, runId, live);
+  const documents = inventory.open(member, live);
   if (documents) {
     requireFinite(documents.total === operations);
     documents.signal.addEventListener("abort", fatal, { once: true });
@@ -105,7 +107,7 @@ async function prepare(member: MemberBoot) {
       checkService = undefined;
       await chain.stop();
       const { events, openDecisions, mutated, summary } = await ledger.close();
-      const proofs = groupProofs(collector.allRecords(), { plane, boundary, app });
+      const proofs = documents ? collector.documentProofs() : groupProofs(collector.allRecords(), { plane, boundary, app });
       requireFinite(proofs.totals.mutated === mutated.length);
       const channels = { plane: plane.channel, boundary: boundary.channel, app: app.channel };
       const report = { worker, runId, summary, proofs, channels, ingress: ingress.counts() };
@@ -122,6 +124,10 @@ setInterval(() => send({ type: "finite_alive" }), HEARTBEAT_MS).unref();
 let next = "init";
 let group: Awaited<ReturnType<typeof prepare>>;
 async function handle(command: { type: string }) {
+  if (next === "init" && command?.type === "inventory") {
+    send({ type: "indexed", end: inventory.append(command as InventoryBatch) });
+    return;
+  }
   if (!command || command.type !== next || !next) fatal();
   next = "";
   if (command.type === "init") {

@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { PlaneEvent } from "../../../defense/core/ledger";
-import { Collector, DEFAULT_COLLECTOR_LIMITS } from "../collector";
+import { DEFAULT_COLLECTOR_LIMITS } from "../collector";
+import { FiniteDocumentCollector } from "./finite-document-collector";
 import { encodeInquiryAudit, openGatewayAudit } from "./gateway-audit-writer";
 import type { AuditEvent } from "./staging-gateway";
 import type { FiniteDocuments } from "./finite-documents";
@@ -14,7 +15,7 @@ type Decision = { stage: "authorized" | "queued" | "response" | "finished"; rece
 type Directory = ReturnType<typeof claimFiniteDirectory>;
 
 /** Evidence queues are local. Only the authority decides whether a delivered form enrolled. */
-class MemberCollector extends Collector {
+class MemberCollector extends FiniteDocumentCollector {
   readonly byNonce = new Map<string, Pending>();
   readonly byReceipt = new Map<string, Pending>();
 
@@ -43,6 +44,38 @@ class MemberCollector extends Collector {
   }
 }
 
+/**
+ * A document step is one-use. Its receipt is bound in strict r1..rN order at ingress.
+ * Keep a byte per step through close so a second authorization or delivery never counts.
+ */
+export function documentGatewayAudit(documents: FiniteDocuments) {
+  const stage = new Uint8Array(documents.total);
+  let responses = 0, deliveries = 0;
+  return {
+    observe({ id, kind, visitor, status, receipt }: AuditEvent) {
+      const step = documents.step(id);
+      requireFinite(step);
+      const i = step - 1;
+      if (kind === "visitor_authorized") {
+        requireFinite(stage[i] === 0 && visitor === documents.visitor);
+        stage[i] = 1;
+      } else if (kind === "gateway_queued") {
+        requireFinite(stage[i] === 1);
+        stage[i] = 2;
+      } else if (kind === "ingress_response") {
+        requireFinite((stage[i] === 1 || stage[i] === 2) && status === 200 && receipt && receipt === documents.receipt(id));
+        stage[i] = 3;
+        responses++;
+      } else {
+        requireFinite(kind === "delivery_finished" && stage[i] === 3);
+        stage[i] = 4;
+        deliveries++;
+      }
+    },
+    get complete() { return documents.complete && responses === documents.total && deliveries === documents.total; },
+  };
+}
+
 export function openMemberLedger(
   member: MemberBoot, store: Directory, documents: FiniteDocuments | undefined, fail: () => never, live: () => void,
 ) {
@@ -52,6 +85,12 @@ export function openMemberLedger(
   }, fail);
   collector.enableOriginStreams();
   collector.enableLaneStreams();
+  const delivery = documents && documentGatewayAudit(documents);
+  if (documents) {
+    const { queuedEvents, unackedEvents } = member.profile.tiers;
+    const pending = concurrency.ingressInFlight + 3 * (queuedEvents + unackedEvents);
+    collector.enableDocumentAudit(operations, Math.min(operations, pending));
+  }
   const ledger = runLedger(collector, runId);
   const records = new Map<string, Decision>();
   const statuses = new Map<string, number>();
@@ -87,7 +126,9 @@ export function openMemberLedger(
         live();
         const { kind, id, receipt, status } = event;
         const record = records.get(id);
-        if (kind === "visitor_authorized") {
+        if (delivery) {
+          delivery.observe(event);
+        } else if (kind === "visitor_authorized") {
           requireFinite(!record && records.size < operations && event.visitor === visitor);
           records.set(id, { stage: "authorized" });
         } else if (kind === "gateway_queued") {
@@ -116,17 +157,19 @@ export function openMemberLedger(
       await writer.close();
       const verdict = collector.finalize();
       requireFinite(journal && !journal.overflow && !verdict.anomalyTotal && !writer.status.failure && !writer.status.records
-        && !writer.status.bytes && records.size === operations && statuses.size === operations && posts === submissions
+        && !writer.status.bytes && posts === submissions
         && collector.size === operations && !collector.byReceipt.size && !collector.byNonce.size
-        && (!documents || documents.complete));
+        && (delivery ? delivery.complete && collector.checkedDocuments === operations
+          : records.size === operations && statuses.size === operations));
       for (const decision of records.values()) requireFinite(decision.stage === "finished");
       const gatewaySha256 = hash.digest("hex");
       await store.verifyClosed("gateway.jsonl", bytes, gatewaySha256);
       await store.verifyClosed("journal.jsonl", journal.bytes, journal.sha256);
       const events: PlaneEvent[] = [];
       const mutated: string[] = [];
-      let openDecisions = 0;
+      let openDecisions = collector.checkedDocuments;
       const responseCodes: Record<string, number> = {};
+      if (delivery) responseCodes[200] = collector.checkedDocuments;
       for (const record of collector.allRecords()) {
         const completion = record.harness.find(e => e.kind === "CLIENT_COMPLETED");
         const status = statuses.get(runId + "." + record.rid);
