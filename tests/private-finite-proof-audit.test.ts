@@ -176,6 +176,37 @@ test("all four document feeds can finish last, a later receipt can finish first,
   }
 });
 
+test("retirement validates the document lifecycle even with complete feeds and an intact proof chain", () => {
+  const { records: [r], fin } = fixture("document");
+  // A later Plane event contradicts the correlated ingress. Neither the tags nor the counts change.
+  r.plane[8].uncorrelated = true;
+  assert.equal(groupProofs([r], fin).totals.approved, 1);
+  const c = receipts(1);
+  assert(c.sent(r.nonce, r.meta));
+  const f = feeds(c, r);
+  f.plane(); f.boundary(); f.app();
+  assert.equal(c.anomalyTotalSoFar, 0);
+  assert.throws(f.response, /Invalid finite lifecycle/);
+  assert.equal(c.checkedDocuments, 0);
+  assert.equal(c.anomalyTotalSoFar, 1);
+  finalize(c, fin);
+  assert.throws(() => c.documentProofs());
+});
+
+test("a non-200 client response is refused before document retirement", () => {
+  const { records: [r], fin } = fixture("document");
+  const c = receipts(1);
+  assert(c.sent(r.nonce, r.meta));
+  const f = feeds(c, r);
+  f.plane(); f.boundary(); f.app();
+  assert.throws(() => c.clientCompleted(r.nonce, {
+    result: "response", status: 503, outcomeHeader: "proxied", latencyMs: 1,
+  }), /Inconsistent finite window/);
+  assert.equal(c.checkedDocuments, 0);
+  finalize(c, fin);
+  assert.throws(() => c.documentProofs());
+});
+
 test("retirement retains nonce uniqueness, a strict incomplete-receipt limit, and late-event rejection", () => {
   for (const fault of ["full", "duplicate", "late", "missing", "unknown", "tampered"]) {
     const { records: [r, next], fin } = fixture("document", "document");
