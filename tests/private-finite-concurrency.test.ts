@@ -48,8 +48,9 @@ test("finite defaults match the existing gateway, ingress, pool and writer", () 
   assert.equal(wider.gatewayTokens, 176);
 });
 
-test("the document audit window survives profile validation, including explicit immediate and per-row controls", () => {
-  assert.equal(finiteProfile({ family: "documents" }).concurrency.auditFlushMs, 5);
+test("the document audit window defaults to zero and preserves explicit delays across validation", () => {
+  assert.equal(finiteProfile({ family: "documents" }).concurrency.auditFlushMs, 0);
+  assert.equal(finiteProfile({ family: "documents", concurrency: { auditGroup: 8 } }).concurrency.auditFlushMs, 0);
   assert.equal(finiteProfile({ family: "documents", concurrency: { auditGroup: 1 } }).concurrency.auditFlushMs, 0);
   assert.equal(finiteProfile({ family: "credited" }).concurrency.auditFlushMs, 0);
   for (const auditFlushMs of [0, 1, 2, 3, 4, 5]) {

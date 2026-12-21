@@ -46,9 +46,9 @@ The [document profile](finite-documents.ts) binds each ticket to a visitor, wind
 
 ## Durable gateway audit
 
-Each group has one FIFO writer. Finite documents default to `concurrency.auditFlushMs = 5`. Other families default to zero. Set an integer from 0 through 5 at startup. Zero starts I/O immediately and can still group rows already waiting. Set `concurrency.auditGroup = 1` for one write and one sync per row with no batching delay.
+Each group has one FIFO writer. All families default to `concurrency.auditFlushMs = 0`. The writer starts I/O as soon as the descriptor is free and can still group rows already waiting. To allow more rows to join a batch, set an integer delay from 1 through 5 ms at startup. Set `concurrency.auditGroup = 1` for one write and one sync per row with no batching delay.
 
-When the descriptor is free and the first row is waiting, the writer starts one fixed window. Arrivals cannot restart it. A row arriving at or after the monotonic cutoff goes into the next batch even if the timer callback is delayed. A full group, close request or insufficient time before the oldest acknowledgment deadline starts the write immediately. Event-loop scheduling, prior I/O and storage can take longer than the window. Every row keeps its original deadline from enqueue.
+With a positive delay, the writer starts one fixed window when the descriptor is free and the first row is waiting. Arrivals cannot restart it. A row arriving at or after the monotonic cutoff goes into the next batch even if the timer callback is delayed. A full group, close request or insufficient time before the oldest acknowledgment deadline starts the write immediately. Event-loop scheduling, prior I/O and storage can take longer than the window. Every row keeps its original deadline from enqueue.
 
 The writer seals a FIFO prefix before writing it. The rows remain charged to the byte and record limits until their own sync succeeds and their acknowledgments are released in order. Later rows require another sync. A failed or short write, sync error, overflow or expired deadline latches failure and rejects all unacknowledged rows. The existing delivery checks, file readback and final reconciliation still apply.
 
