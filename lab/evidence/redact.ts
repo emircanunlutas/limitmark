@@ -97,6 +97,30 @@ function scanString(path: string, key: string, value: string, relaxedVersionFiel
   if (/^[A-Za-z0-9_+/=-]{32,}$/.test(value) && !/^[0-9a-f]{40,64}$/.test(value) && normalized !== "runid") throw new EvidenceViolation(path, "long token-like string");
 }
 
+function assertSafeKey(key: string, childPath: string): void {
+  const normalized = normalizeKey(key);
+  if (FORBIDDEN_EXACT_KEYS.has(normalized)) throw new EvidenceViolation(childPath, "forbidden key");
+  if (FORBIDDEN_KEY_FRAGMENTS.some((fragment) => normalized.includes(fragment))) throw new EvidenceViolation(childPath, "forbidden key");
+  // Keys are data too: an IP, a URL, a token or a path can hide in a key just as well as in a value.
+  if (!SAFE_KEY.test(key)) throw new EvidenceViolation(childPath, "object key is not a plain label");
+  // Keys are never version strings, so the dotted-quad relaxation of the `environment` VALUES does not apply to them.
+  const keyViolation = findViolation(key, false);
+  if (keyViolation) throw new EvidenceViolation(childPath, `object key: ${keyViolation}`);
+  // A long label is fine (camelCase metric names); a hex string or a long digit-rich string is a token, not a label.
+  if (/^[0-9a-f]{32,}$/i.test(key) || (key.length >= 24 && (key.match(/\d/g) ?? []).length >= 4)) throw new EvidenceViolation(childPath, "object key looks like a token");
+}
+
+// Fixed journal and gateway labels must pass the same policy at module load.
+// Only exact names qualify. Never remember input keys or skip scanning their values.
+const VALIDATED_EVENT_KEYS = Object.freeze(Object.fromEntries([
+  "at", "ba", "cls", "cls2", "egress", "err", "fwd", "gateRef", "hop", "j", "k", "kind", "lane", "m", "ms",
+  "out", "outcome", "pb", "phase", "reason", "receipt", "result", "rid", "scn", "seq", "spoofed", "src",
+  "st", "stage", "status", "stripped", "uncorr", "visitor",
+].map(key => {
+  assertSafeKey(key, `$.${key}`);
+  return [key, true];
+})));
+
 /**
  * Walks a JSON-like value. `environment` (collector-built) may contain dotted version strings that
  * look like IPv4 (e.g. a kernel release), so IP detection is relaxed there only; every other rule applies.
@@ -107,18 +131,9 @@ export function assertEvidenceSafe(value: unknown, path = "$", relaxedVersionFie
   if (Array.isArray(value)) { value.forEach((child, index) => assertEvidenceSafe(child, `${path}[${index}]`, relaxedVersionField)); return; }
   if (typeof value === "object") {
     for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-      const normalized = normalizeKey(key);
       const childPath = `${path}.${key}`;
-      if (FORBIDDEN_EXACT_KEYS.has(normalized)) throw new EvidenceViolation(childPath, "forbidden key");
-      if (FORBIDDEN_KEY_FRAGMENTS.some((fragment) => normalized.includes(fragment))) throw new EvidenceViolation(childPath, "forbidden key");
-      // Keys are data too: an IP, a URL, a token or a path can hide in a key just as well as in a value.
-      if (!SAFE_KEY.test(key)) throw new EvidenceViolation(childPath, "object key is not a plain label");
+      if (!Object.hasOwn(VALIDATED_EVENT_KEYS, key)) assertSafeKey(key, childPath);
       const inRelaxedField = relaxedVersionField || (path === "$" && key === "environment");
-      // Keys are never version strings, so the dotted-quad relaxation of the `environment` VALUES does not apply to them.
-      const keyViolation = findViolation(key, false);
-      if (keyViolation) throw new EvidenceViolation(childPath, `object key: ${keyViolation}`);
-      // A long label is fine (camelCase metric names); a hex string or a long digit-rich string is a token, not a label.
-      if (/^[0-9a-f]{32,}$/i.test(key) || (key.length >= 24 && (key.match(/\d/g) ?? []).length >= 4)) throw new EvidenceViolation(childPath, "object key looks like a token");
       assertEvidenceSafe(child, childPath, inRelaxedField);
     }
     return;

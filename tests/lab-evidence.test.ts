@@ -33,6 +33,24 @@ test("evidence refuses secrets and identities hiding in values", () => {
   assert.throws(() => assertEvidenceSafe({ metrics: { fn: () => 1 } }), refused);
 });
 
+test("fixed event labels still scan every value and every unexpected key at its original path", () => {
+  const record = { kind: "ingress_response", receipt: 3, status: 200, result: [{ stage: "done" }] };
+  assert.doesNotThrow(() => assertEvidenceSafe(record));
+  const cases = [
+    [{ status: "203.0.113.7" }, "status", "raw IPv4 address"],
+    [{ "s tatus": 200 }, "s tatus", "object key is not a plain label"],
+    [{ status: { api_key: 1 } }, "status.api_key", "forbidden key"],
+    [{ visitor: ["ok", undefined] }, "visitor[1]", "unsupported value type undefined"],
+    [{ environment: { release: "203.0.113.7" } }, "environment.release", "raw IPv4 address"],
+  ] as const;
+  for (const [value, path, rule] of cases) {
+    assert.throws(() => assertEvidenceSafe({ ...record, result: [record, value] }, "$journal"),
+      { name: "EvidenceViolation", path: `$journal.result[1].${path}`, rule });
+  }
+  assert.throws(() => assertEvidenceSafe({ environment: { "203.0.113.7": 1 } }),
+    { name: "EvidenceViolation", path: "$.environment.203.0.113.7", rule: "object key: raw IPv4 address" });
+});
+
 test("evidence accepts the aggregates it is meant to carry", () => {
   assert.doesNotThrow(() => assertEvidenceSafe({
     schemaVersion: 1, runId: "20261002T203758Z-connectivity-baseline-056e00", result: "PASS", startedAt: "2026-10-02T20:37:58.040Z",
