@@ -88,9 +88,9 @@ function auditClock(t: TestContext) {
   let elapsed = 0;
   t.mock.method(performance, "now", () => elapsed);
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  return (ms: number) => {
+  return (ms: number, serviceTimers = true) => {
     elapsed += ms;
-    t.mock.timers.tick(ms);
+    if (serviceTimers) t.mock.timers.tick(ms);
   };
 }
 
@@ -246,6 +246,35 @@ test("each available batch gets one fixed window and acknowledges only the synce
   assert.deepEqual(trace.calls, ["write", "fsync", "write", "fsync", "close"]);
   assert.equal(readFileSync(path, "utf8"), '"a"\n"b"\n"c"\n"d"\n');
 });
+
+for (const [auditFlushMs, auditGroup, arrival] of [[5, 16, 6], [2, 3, 2]] as const) {
+  test(`an expired ${auditFlushMs} ms window excludes an arrival at ${arrival} ms before the timer runs`, async t => {
+    const tick = auditClock(t);
+    const trace = controlledIo();
+    const writer = openGatewayAudit(auditPath(t), encodeLine, {
+      groupCommit: true, concurrency: { auditFlushMs, auditGroup }, io: trace.io,
+    });
+    const first = writer.append("a");
+    tick(auditFlushMs - 1);
+    const inside = writer.append("b");
+    tick(arrival - (auditFlushMs - 1), false); // Same turn, monotonic clock advanced.
+    const late = writer.append("c");
+    assert.deepEqual(trace.calls, ["write"]);
+    const batch = await trace.write();
+    assert.equal(batch.data.toString(), '"a"\n"b"\n');
+    batch.complete();
+    const closing = writer.close();
+    (await trace.sync()).complete();
+    await Promise.all([first, inside]);
+    assert.equal(writer.status.records, 1);
+    const tail = await trace.write();
+    assert.equal(tail.data.toString(), '"c"\n');
+    tail.complete();
+    (await trace.sync()).complete();
+    await Promise.all([late, closing]);
+    assert.deepEqual(trace.calls, ["write", "fsync", "write", "fsync", "close"]);
+  });
+}
 
 test("a full group or close flushes immediately and a cancelled timer cannot flush the next group", async t => {
   const tick = auditClock(t);

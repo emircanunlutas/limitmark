@@ -62,6 +62,7 @@ export function openGatewayAudit<Event>(path: string, encode: (event: Event, at:
   let closed = false;
   let deadlineTimer: NodeJS.Timeout | undefined;
   let flushTimer: NodeJS.Timeout | undefined;
+  let flushAt = 0;
   let resolveClose!: () => void;
   let rejectClose!: (error: unknown) => void;
   const drained = new Promise<void>((resolve, reject) => { resolveClose = resolve; rejectClose = reject; });
@@ -98,7 +99,8 @@ export function openGatewayAudit<Event>(path: string, encode: (event: Event, at:
     if (busy) return;
     const head = queue[0];
     if (!head) return closeIfDrained();
-    const remaining = head.deadline - performance.now();
+    const now = performance.now();
+    const remaining = head.deadline - now;
     if (remaining <= 0) {
       fail("deadline");
       return closeIfDrained();
@@ -107,19 +109,25 @@ export function openGatewayAudit<Event>(path: string, encode: (event: Event, at:
     // arrived during I/O retain their original deadlines, including that wait.
     const wait = limits.auditFlushMs;
     if (!windowElapsed && !closeRequested && queue.length < groupLimit && wait > 0 && wait < remaining) {
-      flushTimer ??= setTimeout(() => pump(true), wait);
-      return;
+      if (!flushTimer) {
+        flushAt = now + wait;
+        flushTimer = setTimeout(() => pump(true), wait);
+      }
+      if (now < flushAt) return;
     }
+    let outstanding = Math.min(groupLimit, queue.length);
     if (flushTimer) {
       clearTimeout(flushTimer);
       flushTimer = undefined;
+      // An append can run after the cutoff but before the timer callback.
+      // Leave those rows charged for the next write, even at the group cap.
+      while (outstanding > 1 && queue[outstanding - 1].enqueuedAt >= flushAt) outstanding--;
     }
     busy = true;
     deadlineTimer = setTimeout(() => fail("deadline"), Math.ceil(remaining));
 
     // Snapshot only the prefix already waiting. Keep it charged to both bounds
     // through fsync. Later arrivals can never share this acknowledgement.
-    let outstanding = Math.min(groupLimit, queue.length);
     const data = outstanding === 1 ? head.data : Buffer.concat(queue.slice(0, outstanding).map(row => row.data));
 
     function acknowledge(reason?: Failure) {
