@@ -30,14 +30,14 @@ async function until(check: () => boolean, what: string, ms = 5000) {
 }
 
 /** The production writer on a real file, with an fsync gate and an fsync fault injector. */
-function gatedWriter(t: TestContext, groupCommit = false) {
+function gatedWriter(t: TestContext, groupCommit = false, auditFlushMs = 0) {
   const directory = mkdtempSync(join(tmpdir(), "cr1-r2-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   let paused = false;
   let failNext = false;
   let held: (() => void) | undefined;
   const writer = openGatewayAudit(join(directory, "gateway.jsonl"), encodeReadAudit, {
-    groupCommit,
+    groupCommit, concurrency: auditFlushMs ? { auditFlushMs } : undefined,
     io: {
       write: (fd, bytes, done) => write(fd, bytes, 0, bytes.length, null, done),
       fsync(fd, done) {
@@ -162,9 +162,9 @@ async function saturate(staging: Awaited<ReturnType<typeof startStaging>>, ingre
   return { paths, clients };
 }
 
-for (const fail of [false, true]) {
-  test("grouped authorizations wait for their own fsync before " + (fail ? "503" : "dispatch"), { timeout: 20_000 }, async t => {
-    const fifo = gatedWriter(t, true);
+for (const auditFlushMs of [0, 5]) for (const fail of [false, true]) {
+  test(`grouped authorizations (${auditFlushMs} ms) wait for their own fsync before ${fail ? "503" : "dispatch"}`, { timeout: 20_000 }, async t => {
+    const fifo = gatedWriter(t, true, auditFlushMs);
     const staging = await startStaging({ handler: holding().handler, onAudit: fifo.append });
     try {
       fifo.pause();

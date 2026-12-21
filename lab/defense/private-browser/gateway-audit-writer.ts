@@ -60,7 +60,8 @@ export function openGatewayAudit<Event>(path: string, encode: (event: Event, at:
   let failure: Failure | undefined;
   let closeRequested = false;
   let closed = false;
-  let timer: NodeJS.Timeout | undefined;
+  let deadlineTimer: NodeJS.Timeout | undefined;
+  let flushTimer: NodeJS.Timeout | undefined;
   let resolveClose!: () => void;
   let rejectClose!: (error: unknown) => void;
   const drained = new Promise<void>((resolve, reject) => { resolveClose = resolve; rejectClose = reject; });
@@ -72,7 +73,8 @@ export function openGatewayAudit<Event>(path: string, encode: (event: Event, at:
   function fail(reason: Failure) {
     if (failure) return;
     failure = reason;
-    clearTimeout(timer);
+    clearTimeout(deadlineTimer);
+    clearTimeout(flushTimer);
     const error = new Error("Gateway audit failed: " + reason);
     for (const pending of queue.splice(0)) pending.reject(error);
     bytes = 0;
@@ -92,7 +94,7 @@ export function openGatewayAudit<Event>(path: string, encode: (event: Event, at:
     }
   }
 
-  function pump() {
+  function pump(windowElapsed = false) {
     if (busy) return;
     const head = queue[0];
     if (!head) return closeIfDrained();
@@ -101,8 +103,19 @@ export function openGatewayAudit<Event>(path: string, encode: (event: Event, at:
       fail("deadline");
       return closeIfDrained();
     }
+    // One non-sliding window when the descriptor becomes available. Rows that
+    // arrived during I/O retain their original deadlines, including that wait.
+    const wait = limits.auditFlushMs;
+    if (!windowElapsed && !closeRequested && queue.length < groupLimit && wait > 0 && wait < remaining) {
+      flushTimer ??= setTimeout(() => pump(true), wait);
+      return;
+    }
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = undefined;
+    }
     busy = true;
-    timer = setTimeout(() => fail("deadline"), Math.ceil(remaining));
+    deadlineTimer = setTimeout(() => fail("deadline"), Math.ceil(remaining));
 
     // Snapshot only the prefix already waiting. Keep it charged to both bounds
     // through fsync. Later arrivals can never share this acknowledgement.
@@ -129,7 +142,7 @@ export function openGatewayAudit<Event>(path: string, encode: (event: Event, at:
     }
 
     function done(reason?: Failure) {
-      clearTimeout(timer);
+      clearTimeout(deadlineTimer);
       acknowledge(reason);
     }
 
@@ -179,7 +192,7 @@ export function openGatewayAudit<Event>(path: string, encode: (event: Event, at:
     },
     close(): Promise<void> {
       closeRequested = true;
-      closeIfDrained();
+      pump();
       return drained;
     },
     get status() {

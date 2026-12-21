@@ -66,7 +66,11 @@ export function finiteProfile(input: FiniteInput): FiniteProfile {
     const minimum = k === "replayIoThreads" ? 0 : 1;
     if (!Number.isSafeInteger(t[k]) || t[k] < minimum || t[k] > max[k]) invalid();
   }
-  const c = finiteConcurrency(input.concurrency);
+  const configured = finiteConcurrency(input.concurrency);
+  // Only finite document groups opt in by default. Preserve an explicit zero
+  // through the supervisor snapshot and every subsequent worker validation.
+  const c = family === "documents" && configured.auditGroup > 1 && !Object.hasOwn(input.concurrency ?? {}, "auditFlushMs")
+    ? Object.freeze({ ...configured, auditFlushMs: 5 }) : configured;
   if (t.replayIoThreads > groups || c.ingressReadSockets > t.planeConnections || t.planeReadSockets > t.boundaryConnections
     || t.boundaryReadSockets > t.appConnections || t.frameEvents > Math.min(t.queuedEvents, t.unackedEvents)
     || t.replayCapacity < c.ingressInFlight * groups) invalid();

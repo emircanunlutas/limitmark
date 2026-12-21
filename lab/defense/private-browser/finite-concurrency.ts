@@ -19,6 +19,7 @@ const defaults = Object.freeze({
   auditRecords: 88,
   auditBytes: 32 * 1024,
   auditGroup: 16,
+  auditFlushMs: 0,
 });
 
 export type FiniteConcurrency = { -readonly [K in keyof typeof defaults]: number };
@@ -48,6 +49,7 @@ const ceilings: Readonly<FiniteConcurrency> = {
   auditRecords: 4 * 512,
   auditBytes: 1024 * 1024,
   auditGroup: 256,
+  auditFlushMs: 5,
 };
 
 /** Validate and snapshot startup data before opening a file, pool or listener. */
@@ -64,7 +66,8 @@ export function finiteConcurrency(input?: FiniteConcurrencyInput): Readonly<Fini
     const descriptor = Object.getOwnPropertyDescriptor(input, name)!;
     if (!descriptor.enumerable || !("value" in descriptor)) throw invalid();
     const value: unknown = descriptor.value;
-    const minimum = name === "gatewayWaiting" || name === "gatewayWaitingPerVisitor" || name === "gatewayPipelined" ? 0 : 1;
+    const minimum = name === "gatewayWaiting" || name === "gatewayWaitingPerVisitor" ||
+      name === "gatewayPipelined" || name === "auditFlushMs" ? 0 : 1;
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum || value > ceilings[name]) throw invalid();
     limits[name] = value;
   }

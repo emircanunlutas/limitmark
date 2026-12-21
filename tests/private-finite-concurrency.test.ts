@@ -11,6 +11,7 @@ import test, { type TestContext } from "node:test";
 import type { FiniteScope } from "../defense/core/finite-scope";
 import { Collector } from "../lab/defense/collector";
 import { finiteConcurrency, type FiniteConcurrencyInput } from "../lab/defense/private-browser/finite-concurrency";
+import { finiteProfile } from "../lab/defense/private-browser/finite-profile";
 import { openGatewayAudit } from "../lab/defense/private-browser/gateway-audit-writer";
 import { createPrivateBrowserIngress, MAX_IN_FLIGHT, RECEIPT_HEADER, runLedger } from "../lab/defense/private-browser/ingress";
 import { createStagingGateway, type AuditEvent } from "../lab/defense/private-browser/staging-gateway";
@@ -26,7 +27,7 @@ test("finite defaults match the existing gateway, ingress, pool and writer", () 
   assert.deepEqual(original, {
     gatewayConnections: 48, gatewayActive: 12, gatewayWaiting: 16, gatewayWaitingPerVisitor: 12,
     gatewayPipelined: 8, gatewayTokens: 76, gatewayMtlsSockets: 12, ingressConnections: 32,
-    ingressInFlight: 16, ingressReadSockets: 16, auditRecords: 88, auditBytes: 32768, auditGroup: 16,
+    ingressInFlight: 16, ingressReadSockets: 16, auditRecords: 88, auditBytes: 32768, auditGroup: 16, auditFlushMs: 0,
   });
   assert.equal(MAX_IN_FLIGHT, 16);
   assert.deepEqual(finiteConcurrency({}), original);
@@ -35,7 +36,7 @@ test("finite defaults match the existing gateway, ingress, pool and writer", () 
   const config = finiteConcurrency(input);
   input.gatewayActive = 2;
   assert(Object.isFrozen(config));
-  assert.deepEqual(config, { ...tiny(), gatewayTokens: 7, gatewayMtlsSockets: 1 });
+  assert.deepEqual(config, { ...tiny(), gatewayTokens: 7, gatewayMtlsSockets: 1, auditFlushMs: 0 });
   assert.deepEqual(finiteConcurrency(config), config);
   assert.equal(finiteConcurrency({ gatewayWaiting: 0 }).gatewayWaitingPerVisitor, 0);
   assert.equal(finiteConcurrency({ gatewayWaiting: 2 }).gatewayWaitingPerVisitor, 2);
@@ -45,6 +46,19 @@ test("finite defaults match the existing gateway, ingress, pool and writer", () 
   });
   assert.equal(wider.gatewayWaitingPerVisitor, 12);
   assert.equal(wider.gatewayTokens, 176);
+});
+
+test("the document audit window survives profile validation, including explicit immediate and per-row controls", () => {
+  assert.equal(finiteProfile({ family: "documents" }).concurrency.auditFlushMs, 5);
+  assert.equal(finiteProfile({ family: "documents", concurrency: { auditGroup: 1 } }).concurrency.auditFlushMs, 0);
+  assert.equal(finiteProfile({ family: "credited" }).concurrency.auditFlushMs, 0);
+  for (const auditFlushMs of [0, 1, 2, 3, 4, 5]) {
+    const concurrency = { auditFlushMs };
+    const profile = finiteProfile({ family: "documents", concurrency });
+    concurrency.auditFlushMs = 6;
+    assert.equal(profile.concurrency.auditFlushMs, auditFlushMs);
+    assert.deepEqual(finiteProfile(profile), profile);
+  }
 });
 
 test("startup accepts only complete, bounded, internally consistent data fields", () => {
@@ -58,7 +72,7 @@ test("startup accepts only complete, bounded, internally consistent data fields"
     { gatewayWaiting: 1, gatewayWaitingPerVisitor: 2 }, { gatewayWaiting: 0, gatewayWaitingPerVisitor: 1 },
     { gatewayConnections: 8 }, { gatewayWaiting: 49 }, { gatewayMtlsSockets: 11 }, { gatewayMtlsSockets: 33 },
     { ingressConnections: 15 }, { ingressInFlight: 11 }, { ingressReadSockets: 15 }, { ingressReadSockets: 513 },
-    { auditRecords: 87 }, { auditBytes: 8191 }, { auditGroup: 89 }, { auditBytes: 1048577 },
+    { auditRecords: 87 }, { auditBytes: 8191 }, { auditGroup: 89 }, { auditBytes: 1048577 }, { auditFlushMs: 6 },
   ];
   for (const key of Object.keys(finiteConcurrency())) {
     for (const value of [NaN, Infinity, -1, 1.5, 2 ** 53, "1", true, null]) malformed.push({ [key]: value });
@@ -80,6 +94,7 @@ test("invalid allocations fail at construction, before opening files, sockets or
   const concurrency = { gatewayActive: 0 };
   const tls = { cert: "", ca: "", key: "" };
   assert.throws(() => openGatewayAudit(path, String, { concurrency }), /finite concurrency/);
+  assert.throws(() => openGatewayAudit(path, String, { concurrency: { auditFlushMs: 6 } }), /finite concurrency/);
   assert.throws(() => openGatewayAudit(path, String, { concurrency: tiny(), deadlineMs: 10001 }), /audit deadline/);
   assert.equal(existsSync(path), false);
   assert.throws(() => createStagingGateway({
@@ -90,11 +105,11 @@ test("invalid allocations fail at construction, before opening files, sockets or
   }), /finite concurrency/);
 });
 
-for (const groupCommit of [true, false]) {
-  test("configured writer snapshots only its waiting prefix with groupCommit " + groupCommit, async t => {
+for (const [groupCommit, auditGroup, auditFlushMs] of [[true, 2, 0], [false, 2, 0], [true, 1, 5], [false, 2, 5]] as const) {
+  test(`immediate writer with groupCommit ${groupCommit}, cap ${auditGroup} and ${auditFlushMs} ms`, async t => {
     const path = auditFile(t);
     const chunks: string[] = [];
-    const input = tiny();
+    const input: FiniteConcurrencyInput = { ...tiny(), auditGroup, auditFlushMs };
     const writer = openGatewayAudit(path, (row: string) => row, {
       groupCommit, concurrency: input,
       io: {
@@ -113,7 +128,7 @@ for (const groupCommit of [true, false]) {
     assert.deepEqual(acks, []);
     assert.equal(writer.status.records, 4);
     await Promise.all([...pending, writer.close()]);
-    assert.deepEqual(chunks, groupCommit ? ["a", "bc", "d"] : [..."abcd"]);
+    assert.deepEqual(chunks, groupCommit && auditGroup > 1 ? ["a", "bc", "d"] : [..."abcd"]);
     assert.deepEqual(acks, [..."abcd"]);
     assert.equal(readFileSync(path, "utf8"), "abcd");
   });
