@@ -6,7 +6,9 @@ import type { AppEvent, BoundaryEvent, ChannelStats, PlaneEvent } from "../defen
 import type { ReplayStats } from "../defense/core/replay-guard";
 import type { PlaneL2Advisory } from "../defense/plane/l2-protocol";
 import type { AppFin, BoundaryFin, LedgerRecord, PlaneFin } from "../lab/defense/collector";
-import { groupProofs, reconcileProofs, type GroupProofs } from "../lab/defense/private-browser/finite-proof-audit";
+import { DEFAULT_COLLECTOR_LIMITS } from "../lab/defense/collector";
+import { FiniteDocumentCollector } from "../lab/defense/private-browser/finite-document-collector";
+import { groupProofAudit, groupProofs, reconcileProofs, type GroupProofs } from "../lab/defense/private-browser/finite-proof-audit";
 import type { FiniteReplaySnapshot } from "../lab/defense/private-browser/finite-replay";
 
 function replay(committed: number, purged = 0, highWater = committed): ReplayStats {
@@ -125,6 +127,146 @@ test("a single ledger pass joins both issuances, all three checks, execution and
   assert.doesNotMatch(wire, /private-inquiry-row|NNNN|PPPP|BBBB|CCCC|nonce|rid|inquiryId/);
   fin.app.stats.guard.replay.open++;
   assert.equal(proofs.ba.open, 0);
+});
+
+function receipts(n: number, pending = n) {
+  const c = new FiniteDocumentCollector(null, { ...DEFAULT_COLLECTOR_LIMITS, maxRequests: n });
+  c.enableOriginStreams();
+  c.enableLaneStreams();
+  c.enableDocumentAudit(n, pending);
+  return c;
+}
+
+function feeds(c: FiniteDocumentCollector, record: LedgerRecord) {
+  const { nonce } = record;
+  return {
+    plane: () => c.ingestFrame({ type: "events", events: record.plane, dropped: 0 }),
+    boundary: () => c.ingestBoundaryFrame({ type: "events", events: record.boundary, dropped: 0 }),
+    app: () => c.ingestAppFrame({ type: "events", events: record.app, dropped: 0 }),
+    response: () => c.clientCompleted(nonce, { result: "response", status: 200, outcomeHeader: "proxied", latencyMs: 1 }),
+  };
+}
+
+function finalize(c: FiniteDocumentCollector, fin: ReturnType<typeof fixture>["fin"]) {
+  c.planeFinished(fin.plane);
+  c.boundaryFinished(fin.boundary);
+  c.appFinished(fin.app);
+  c.freeze();
+}
+
+test("all four document feeds can finish last, a later receipt can finish first, and final totals match full retention", () => {
+  for (const last of ["plane", "app", "boundary", "response"] as const) {
+    const { records, fin } = fixture("document", "document");
+    const c = receipts(2);
+    for (const r of records) assert(c.sent(r.nonce, r.meta));
+    const [first, second] = records.map(r => feeds(c, r));
+    for (const [name, feed] of Object.entries(first)) if (name !== last) feed();
+    assert.equal(c.checkedDocuments, 0);
+    if (last === "response") for (const feed of Object.values(second)) feed();
+    assert.equal(c.checkedDocuments, last === "response" ? 1 : 0);
+    first[last]();
+    if (last !== "response") for (const feed of Object.values(second)) feed();
+    assert.equal(c.size, 2);
+    assert.equal(c.checkedDocuments, 2);
+    assert.equal([...c.allRecords()].length, 0);
+    assert.throws(() => c.documentProofs());
+    finalize(c, fin);
+    assert.deepEqual(c.documentProofs(), groupProofs(records, fin));
+    assert.throws(() => c.documentProofs());
+  }
+});
+
+test("retirement validates the document lifecycle even with complete feeds and an intact proof chain", () => {
+  const { records: [r], fin } = fixture("document");
+  // A later Plane event contradicts the correlated ingress. Neither the tags nor the counts change.
+  r.plane[8].uncorrelated = true;
+  assert.equal(groupProofs([r], fin).totals.approved, 1);
+  const c = receipts(1);
+  assert(c.sent(r.nonce, r.meta));
+  const f = feeds(c, r);
+  f.plane(); f.boundary(); f.app();
+  assert.equal(c.anomalyTotalSoFar, 0);
+  assert.throws(f.response, /Invalid finite lifecycle/);
+  assert.equal(c.checkedDocuments, 0);
+  assert.equal(c.anomalyTotalSoFar, 1);
+  finalize(c, fin);
+  assert.throws(() => c.documentProofs());
+});
+
+test("a non-200 client response is refused before document retirement", () => {
+  const { records: [r], fin } = fixture("document");
+  const c = receipts(1);
+  assert(c.sent(r.nonce, r.meta));
+  const f = feeds(c, r);
+  f.plane(); f.boundary(); f.app();
+  assert.throws(() => c.clientCompleted(r.nonce, {
+    result: "response", status: 503, outcomeHeader: "proxied", latencyMs: 1,
+  }), /Inconsistent finite window/);
+  assert.equal(c.checkedDocuments, 0);
+  finalize(c, fin);
+  assert.throws(() => c.documentProofs());
+});
+
+test("retirement retains nonce uniqueness, a strict incomplete-receipt limit, and late-event rejection", () => {
+  for (const fault of ["full", "duplicate", "late", "missing", "unknown", "tampered"]) {
+    const { records: [r, next], fin } = fixture("document", "document");
+    const c = receipts(2, 1);
+    assert(c.sent(r.nonce, r.meta));
+    const f = feeds(c, r);
+    if (fault === "full") assert.equal(c.sent(next.nonce, next.meta), false);
+    else if (fault === "unknown") assert.throws(() => c.acceptAppEvent({ ...r.app[0], kind: "APP_REFUSED", nonce: null }));
+    else {
+      f.boundary(); f.plane(); f.response();
+      if (fault === "tampered") {
+        r.app[1].baTag = r.app[1].pbTag;
+        assert.throws(f.app);
+      } else if (fault !== "missing") {
+        f.app();
+        assert.equal(c.checkedDocuments, 1);
+        if (fault === "late") assert.throws(() => c.acceptBoundaryEvent(r.boundary[0]));
+        if (fault === "duplicate") assert.equal(c.sent(r.nonce, r.meta), false);
+      }
+    }
+    finalize(c, fin);
+    assert.throws(() => c.documentProofs());
+  }
+});
+
+test("producer loss, bad clocks and finality still invalidate an entirely retired group", () => {
+  for (const fault of ["drop", "late", "anonymous", "clock", "gap", "reservation", "counter", "stopped"]) {
+    const { records: [r], fin } = fixture("document");
+    const c = receipts(1);
+    assert(c.sent(r.nonce, r.meta));
+    for (const feed of Object.values(feeds(c, r))) feed();
+    assert.equal(c.checkedDocuments, 1);
+    if (fault === "drop") c.ingestAppFrame({ type: "events", events: [], dropped: 1 });
+    if (fault === "late") assert.throws(() => c.acceptPlaneEvent(r.plane[0]));
+    if (fault === "anonymous") {
+      assert.throws(() => c.acceptAppEvent({ ...r.app[0], kind: "APP_REFUSED", nonce: null }));
+      assert(c.anomalyTotalSoFar > 0);
+    }
+    if (fault === "clock") fin.app.stats.guard.clockStep = true;
+    if (fault === "gap") fin.plane.channel.lastSeq++;
+    if (fault === "reservation") fin.boundary.stats.replay.open++;
+    if (fault === "counter") fin.app.stats.guard.lineageVerified = 0;
+    if (fault === "stopped") fin.plane.drained = false;
+    finalize(c, fin);
+    assert.throws(() => c.documentProofs());
+  }
+});
+
+test("the incremental audit cannot recover after an attribution error or close twice", () => {
+  const { records: [a, b], fin } = fixture("document", "document");
+  const audit = groupProofAudit(2);
+  audit.add(b);
+  a.app[2].seq = b.app[2].seq;
+  assert.throws(() => audit.add(a), /event attribution/);
+  assert.throws(() => audit.add(b), /closed/);
+  assert.throws(() => audit.finish(fin), /closed/);
+  const missing = groupProofAudit(2);
+  missing.add(b);
+  assert.throws(() => missing.finish(fin), /unattributed/);
+  assert.throws(() => missing.finish(fin), /closed/);
 });
 
 test("a fully shed group accounts for every refusal without any reservations", () => {

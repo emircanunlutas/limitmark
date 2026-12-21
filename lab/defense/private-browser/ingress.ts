@@ -12,7 +12,7 @@ import { L1_LIMITS, MUTATION_TARGET, NONCE_HEADER, OUTCOME_HEADER, RESPONSE_RELA
 import { MAX_RELAYED_ASSET_BYTES, READ_ONLY_PAGE_TARGETS } from "../browser-scope";
 import { newNonce } from "../client";
 import type { Collector, RequestMeta } from "../collector";
-import { FiniteDocuments, FINITE_REQUESTS_PER_GROUP } from "./finite-documents";
+import { FiniteDocuments } from "./finite-documents";
 import { finiteConcurrency, snapshotFiniteScope, type FiniteConcurrencyInput } from "./finite-concurrency";
 
 export const RECEIPT_HEADER = "x-limitmark-receipt";
@@ -192,7 +192,7 @@ export function createPrivateBrowserIngress(options: Options) {
         const value = finiteDocuments ? finiteDocuments.reserve(refs[0], target) : documentReservation?.(refs[0]);
         if (!value || typeof value !== "object" || Array.isArray(value) || "then" in value) return refuse(res, 403);
         const { step, bind } = value;
-        if (!Number.isInteger(step) || step < 1 || step > (finiteDocuments ? FINITE_REQUESTS_PER_GROUP : 512) || typeof bind !== "function") return refuse(res, 403);
+        if (!Number.isInteger(step) || step < 1 || step > (finiteDocuments?.total ?? 512) || typeof bind !== "function") return refuse(res, 403);
         grant = { step, bind: receipt => bind.call(value, receipt) };
       } catch {
         return refuse(res, 403);

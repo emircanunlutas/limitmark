@@ -1,7 +1,7 @@
 import { createHash, randomUUID, X509Certificate } from "node:crypto";
 import { statfsSync } from "node:fs";
 import { WINDOW_ROOT, type WindowVolume } from "./document-storage";
-import { finiteId, FINITE_MAX_MS, FINITE_REQUESTS_PER_GROUP, type FiniteDocumentPlan } from "./finite-documents";
+import { finiteId, FINITE_MAX_MS, finiteGroupStock, type FiniteDocumentPlan } from "./finite-documents";
 import { finiteProfile, type FiniteInput, type FiniteProfile } from "./finite-profile";
 
 type Keys = { cert: string; key: string };
@@ -81,7 +81,7 @@ export function finitePlan(input: FinitePlan) {
   const members = Array.from(input.assignments, (row, worker): MemberBoot => {
     const { windowId, operations, submissions, browserPort, ingressPort, visitor: name, visitorSha256 } = row;
     requireFinite(finiteId(windowId) && visitor(name) && digest(visitorSha256));
-    requireFinite(Number.isSafeInteger(operations) && operations > 0 && operations <= FINITE_REQUESTS_PER_GROUP
+    requireFinite(Number.isSafeInteger(operations) && operations > 0 && operations <= finiteGroupStock(profile.family, profile.groups)
       && Number.isSafeInteger(submissions) && submissions >= 0 && submissions < operations);
     requireFinite((profile.family === "credited" || profile.family === "transaction") === (submissions > 0));
     requireFinite((profile.family === "documents") === (row.documents !== undefined));

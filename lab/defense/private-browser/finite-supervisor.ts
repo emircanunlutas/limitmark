@@ -11,6 +11,7 @@ import { reconcileProofs } from "./finite-proof-audit";
 import { reconcilePolicy } from "./finite-accounting";
 import { finitePlan, requireFinite, type FinitePlan } from "./finite-plan";
 import { FINITE_ROLES, type FiniteRole } from "./finite-profile";
+import { initializeMember } from "./finite-inventory";
 import { FinitePeer } from "./finite-peer";
 import type { FiniteLanesOwner } from "./finite-lanes";
 import type { GroupResult } from "./finite-group-main";
@@ -43,7 +44,7 @@ function reconcile(plan: Plan, results: GroupResult[], finals: FinalState[]) {
   const pb = boundary.snapshot as FiniteReplaySnapshot;
   const ba = application.snapshot as FiniteReplaySnapshot;
   requireFinite(pb.capacity === profile.tiers.replayCapacity && ba.capacity === profile.tiers.replayCapacity);
-  const proofs = reconcileProofs(pb, ba, results);
+  const proofs = reconcileProofs(pb, ba, results, profile.family === "documents" && profile.groups === 1);
   const policy = reconcilePolicy(lane.snapshot as Policy, results);
   requireFinite(proofs.records === total && policy.decisions === total);
   const posted = results.reduce((sum, m) => sum + m.summary.posts, 0);
@@ -117,7 +118,7 @@ export async function startFiniteWindow(input: FinitePlan) {
           requireFinite(reply.worker === worker);
         }));
       }
-      await Promise.all(batch.map(member => groups[member.worker].command(member, "ready", undefined, 70_000)));
+      await Promise.all(batch.map(member => initializeMember(groups[member.worker], member, live)));
     }
     live();
     opening = true;

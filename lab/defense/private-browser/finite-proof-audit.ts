@@ -1,6 +1,7 @@
 /**
- * Finite FIN only. Collector.finalize() still owns stream and lifecycle validation.
- * This pass additionally joins each natural decision to its exact proof chain, then
+ * Finite FIN only. The collector checks lifecycles at retirement or close.
+ * Stream and producer totals remain provisional until finalization.
+ * The request audit joins each natural decision to its exact proof chain, then
  * checks the independent producer counters. No request identity leaves the group.
  */
 import { isDeepStrictEqual } from "node:util";
@@ -12,7 +13,7 @@ import { MAX_SEMANTIC_BODY } from "../../../defense/core/semantic-request";
 import { NONCE_PATTERN } from "../../../defense/core/types";
 import type { PlaneL2Advisory } from "../../../defense/plane/l2-protocol";
 import type { AppFin, BoundaryFin, LedgerRecord, PlaneFin } from "../collector";
-import { FINITE_REQUESTS_PER_GROUP } from "./finite-documents";
+import { FINITE_REQUESTS_PER_GROUP, SINGLE_DOCUMENT_STOCK } from "./finite-documents";
 import type { FiniteReplaySnapshot } from "./finite-replay";
 
 const zero = {
@@ -46,28 +47,32 @@ function verifyTotals(t: ProofTotals) {
 }
 
 /** Each seq must be attributed exactly once, even with interleaved requests. One bit per event. */
-function stream(fin: PlaneFin | BoundaryFin | AppFin, maxEvents: number) {
-  const c = fin.channel;
-  check(fin.drained === true && fin.finality === undefined && fin.drainTarget === undefined && channelStatsConsistent(c) &&
-    c.emitted <= maxEvents * FINITE_REQUESTS_PER_GROUP && c.received === c.emitted && c.dropped === 0 &&
-    c.queued === 0 && c.unacknowledged === 0 && c.queueHighWater <= c.emitted && (!c.emitted || c.queueHighWater > 0),
-  "strict channel drain");
-  const seen = new Uint8Array(Math.ceil(c.emitted / 8));
+function stream(maximum: number) {
+  const seen = new Uint8Array(Math.ceil(maximum / 8));
   let attributed = 0;
+  let greatest = 0;
   return {
     add(events: readonly { seq: number; nonce: string | null }[], nonce: string) {
       let last = 0;
       for (const e of events) {
         const index = e.seq - 1;
         const mask = 1 << (index & 7);
-        check(e.nonce === nonce && positive(e.seq) && e.seq > last && e.seq <= c.emitted &&
+        check(e.nonce === nonce && positive(e.seq) && e.seq > last && e.seq <= maximum &&
           !(seen[index >>> 3] & mask), "event attribution");
         seen[index >>> 3] |= mask;
         last = e.seq;
+        greatest = Math.max(greatest, last);
         attributed++;
       }
     },
-    finish() { check(attributed === c.emitted, "unattributed events"); },
+    finish(fin: PlaneFin | BoundaryFin | AppFin) {
+      const c = fin.channel;
+      check(fin.drained === true && fin.finality === undefined && fin.drainTarget === undefined && channelStatsConsistent(c) &&
+        c.emitted <= maximum && c.received === c.emitted && c.dropped === 0 && c.queued === 0 && c.unacknowledged === 0 &&
+        c.queueHighWater <= c.emitted && (!c.emitted || c.queueHighWater > 0), "strict channel drain");
+      // Unique positive integers, with cardinality and maximum both equal to the producer's count.
+      check(attributed === c.emitted && greatest === c.emitted, "unattributed events");
+    },
   };
 }
 
@@ -150,28 +155,51 @@ function replay(s: ReplayStats, requests: number, width: 1 | 2): ReplayStats {
 }
 
 export function groupProofs(records: Iterable<LedgerRecord>, fin: GroupFin): GroupProofs {
-  const planes = stream(fin.plane, 10), boundaries = stream(fin.boundary, 6), apps = stream(fin.app, 4);
+  const audit = groupProofAudit(FINITE_REQUESTS_PER_GROUP);
+  for (const record of records) audit.add(record);
+  return audit.finish(fin);
+}
+
+/** A receipt can be checked before FIN. A group can only be accepted after the final producer snapshots. */
+export function groupProofAudit(limit: number) {
+  check(positive(limit) && limit <= SINGLE_DOCUMENT_STOCK, "group stock");
+  const planes = stream(10 * limit), boundaries = stream(6 * limit), apps = stream(4 * limit);
   const tags = new Set<string>();
   const decisions: Record<string, number> = {};
   let n = 0, admitted = 0, posts = 0, mutated = 0;
-  for (const record of records) {
-    check(++n <= FINITE_REQUESTS_PER_GROUP, "group size");
-    if (approved(record, tags)) {
-      admitted++;
-      if (record.meta.method === "POST") posts++;
-      if (record.app.length === 4) mutated++;
-    }
-    const d = record.plane[4];
-    const key = d.class + "." + d.lane + "." + d.outcome;
-    decisions[key] = (decisions[key] ?? 0) + 1;
-    planes.add(record.plane, record.nonce);
-    boundaries.add(record.boundary, record.nonce);
-    apps.add(record.app, record.nonce);
-  }
-  planes.finish();
-  boundaries.finish();
-  apps.finish();
+  let unavailable = false;
+  return {
+    add(record: LedgerRecord) {
+      check(!unavailable, "closed proof audit");
+      unavailable = true;
+      check(++n <= limit, "group size");
+      if (approved(record, tags)) {
+        admitted++;
+        if (record.meta.method === "POST") posts++;
+        if (record.app.length === 4) mutated++;
+      }
+      const d = record.plane[4];
+      const key = d.class + "." + d.lane + "." + d.outcome;
+      decisions[key] = (decisions[key] ?? 0) + 1;
+      planes.add(record.plane, record.nonce);
+      boundaries.add(record.boundary, record.nonce);
+      apps.add(record.app, record.nonce);
+      unavailable = false;
+    },
+    finish(fin: GroupFin): GroupProofs {
+      check(!unavailable, "closed proof audit");
+      unavailable = true;
+      planes.finish(fin.plane);
+      boundaries.finish(fin.boundary);
+      apps.finish(fin.app);
+      return closeGroup(fin, n, admitted, posts, mutated, decisions);
+    },
+  };
+}
 
+function closeGroup(
+  fin: GroupFin, n: number, admitted: number, posts: number, mutated: number, decisions: Record<string, number>,
+): GroupProofs {
   const p = fin.plane.advisory as PlaneL2Advisory;
   const { front, hop, l2 } = p;
   const shed = n - admitted;
@@ -237,6 +265,7 @@ function verifyOwner(owner: FiniteReplaySnapshot, role: "pb" | "ba", groups: Map
 
 export function reconcileProofs(
   pb: FiniteReplaySnapshot, ba: FiniteReplaySnapshot, inputs: readonly { worker: number; proofs: GroupProofs }[],
+  singleDocuments = false,
 ): ProofTotals {
   check(Array.isArray(inputs) && inputs.length > 0 && inputs.length <= 128 && pb.capacity === ba.capacity, "replay topology");
   const groups = new Map<number, GroupProofs>();
@@ -247,7 +276,7 @@ export function reconcileProofs(
     check(Object.keys(proofs).length === 3 && Object.hasOwn(proofs, "totals") &&
       Object.hasOwn(proofs, "pb") && Object.hasOwn(proofs, "ba"), "group summary");
     verifyTotals(proofs.totals);
-    check(proofs.totals.records <= FINITE_REQUESTS_PER_GROUP, "group totals");
+    check(proofs.totals.records <= (singleDocuments && inputs.length === 1 ? SINGLE_DOCUMENT_STOCK : FINITE_REQUESTS_PER_GROUP), "group totals");
     for (const field of totalFields) total[field] += proofs.totals[field];
   }
   verifyTotals(total);
