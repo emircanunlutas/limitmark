@@ -172,6 +172,36 @@ test("the 60 s mTLS age drains all admitted requests in order and blocks later p
   assert.equal(early.writableEnded, false);
 });
 
+test("the one-second peer shutdown grace starts only after the last held read finishes", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  function advance(ms: number) { now += ms; t.mock.timers.tick(ms); }
+  const { connect, read, answer, outcomes, ingress } = fixture(t);
+  const socket = connect();
+  // The peer keeps its side open when the ingress finishes writing.
+  t.mock.method(socket, "end", () => { socket.writableEnded = true; });
+  advance(59_500);
+  const first = read(socket);
+  const last = read(socket);
+  advance(500);
+  assert.equal(last.shouldKeepAlive, false);
+  advance(1_500);
+  assert.equal(socket.destructions, 0);
+  answer(first, 0);
+  advance(1_500);
+  assert.equal(socket.destructions, 0);
+  assert.equal(socket.writableEnded, false);
+  assert.equal(ingress.inFlight(), 1);
+  answer(last, 1);
+  assert.deepEqual(outcomes, [["1", "response", 200], ["2", "response", 200]]);
+  assert.equal(socket.writableEnded, true);
+  advance(999);
+  assert.equal(socket.destructions, 0);
+  advance(1);
+  assert.equal(socket.destructions, 1);
+});
+
 test("an overdue mTLS socket cannot reserve work while its age timer is delayed", t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let now = 100;

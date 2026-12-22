@@ -342,10 +342,11 @@ test("LINEAGE REPLAY: a relayed approval is single-use at the App even when the 
 
 test("a BA signed with the Plane's key, or with the PB domain, or with the wrong role string, is refused at the App", async () => {
   const { root, ba } = setup();
+  const now = Date.now();
   for (const [label, spec, reason] of [
     ["signed with K_P", { key: "P" }, "ob.signature_invalid"], ["PB signing domain", { domain: "ba0:pb:ed25519:v2\0" }, "ob.signature_invalid"],
     ["PB role string", { role: "ba0-pb-v2" }, "ob.wrong_hop"], ["audience is the boundary", { aud: root.boundaryId }, "ob.audience_mismatch"],
-    ["kid of the plane", { kid: root.kidP }, "ob.key_unknown"], ["expired", { iat: Date.now() - 20_000, exp: Date.now() - 18_000 }, "ob.expired"],
+    ["kid of the plane", { kid: root.kidP }, "ob.key_unknown"], ["expired", { iat: now - 20_000, exp: now - 18_000 }, "ob.expired"],
   ] as [string, Partial<MintSpec>, string][]) {
     const tag = nonce();
     const pbProof = root.mintPb({ request: GET, corr: tag });

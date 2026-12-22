@@ -204,13 +204,17 @@ function bindingCases(): DirectScenario[] {
 
 function hopCases(): DirectScenario[] {
   const c = (id: string, family: string, reason: ObReason) => bnd(id, family, "GET", rejectedAt(reason));
-  const now = () => Date.now();
+  // Read the clock once per case. A tick between iat and exp would turn the expired case into an invalid lifetime.
+  const timing = (offsetMs: number, lifetimeMs: number) => () => {
+    const iat = Date.now() + offsetMs;
+    return { iat, exp: iat + lifetimeMs };
+  };
   return [
     proofCase(c("hp_wrong_audience", "hop", "ob.audience_mismatch"), { signed: S_GET, mint: (context) => ({ aud: context.root.appId }) }),
     proofCase(c("hp_ba_role_in_pb_slot", "hop", "ob.wrong_hop"), { signed: S_GET, mint: () => ({ role: "ba0-ba-v2" }) }),
-    proofCase(c("tm_expired", "time", "ob.expired"), { signed: S_GET, mint: () => ({ iat: now() - 20_000, exp: now() - 15_000 }) }),
-    proofCase(c("tm_future", "time", "ob.not_yet_valid"), { signed: S_GET, mint: () => ({ iat: now() + 30_000, exp: now() + 34_000 }) }),
-    proofCase(c("tm_lifetime_long", "time", "ob.lifetime_invalid"), { signed: S_GET, mint: () => ({ iat: now(), exp: now() + 60_000 }) }),
+    proofCase(c("tm_expired", "time", "ob.expired"), { signed: S_GET, mint: timing(-20_000, 5_000) }),
+    proofCase(c("tm_future", "time", "ob.not_yet_valid"), { signed: S_GET, mint: timing(30_000, 4_000) }),
+    proofCase(c("tm_lifetime_long", "time", "ob.lifetime_invalid"), { signed: S_GET, mint: timing(0, 60_000) }),
     // Issued before the verifier started but not yet expired: only possible in the first seconds, so it runs at startup.
     proofCase(c("tm_before_fence", "time", "ob.before_fence"), { signed: S_GET, mint: (context) => ({ iat: context.boundarySpawnedAtMs - 50, exp: context.boundarySpawnedAtMs + 4_850 }) }, "startup"),
     proofCase(c("fg_attacker_same_kid", "forged", "ob.signature_invalid"), { signed: S_GET, mint: () => ({ key: "attacker" }) }),

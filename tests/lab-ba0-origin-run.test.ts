@@ -47,7 +47,7 @@ function strings(value: unknown, into: string[] = []): string[] {
 test("a clean local run is APP-NON-BYPASS-VALID: JCR 100%, full lineage, 110 direct requests refused or controlled, three-way mutation, and network non-bypass NOT measured", { timeout: 240_000 }, async () => {
   const outcome = await runBa0Origin({ thresholds: SMALL });
   try {
-    assert.deepEqual(outcome.reasons, []);
+    assert.deepEqual(outcome.reasons, [], outcome.directViolations.length ? outcome.directViolations.slice(0, 5).join("\n") : undefined);
     assert.equal(outcome.verdict, "APP-NON-BYPASS-VALID");
     assert.equal(outcome.anomalyTotal, 0, JSON.stringify(outcome.anomalies.slice(0, 5)));
     assert.equal(outcome.accounting.identitiesOk, true, JSON.stringify(outcome.accounting.identities.filter((identity) => !identity.ok)));
