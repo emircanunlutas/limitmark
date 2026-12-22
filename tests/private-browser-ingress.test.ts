@@ -279,19 +279,31 @@ test("pipelined reads on a keep-alive connection are all admitted and answered",
   });
 });
 
-test("the private ingress retires a pooled mTLS connection on its sixteenth request", async () => {
+test("the private ingress closes a pooled mTLS connection at its jittered limit and the next read starts fresh", async () => {
   await withIngress(async ({ port }) => {
     const agent = new https.Agent({ ...client, ca: server.cert, keepAlive: true, maxSockets: 1, maxCachedSessions: 0 });
     try {
-      for (let i = 1; i <= 17; i++) {
+      let retired = false;
+      for (let i = 1; i <= 1_101; i++) {
         const req = https.get({ host: "127.0.0.1", port, agent });
         const [res] = await once(req, "response") as [http.IncomingMessage];
+        const socket = res.socket as tls.TLSSocket;
+        assert.ok(socket.authorized && socket.getProtocol() === "TLSv1.3" && !socket.isSessionReused());
         await once(res.resume(), "end");
         assert.equal(res.statusCode, 200);
         assert.equal(res.headers[RECEIPT_HEADER], runId + ".r" + i);
-        assert.equal(res.headers.connection, i === 16 ? "close" : "keep-alive");
-        assert.equal(req.reusedSocket, i > 1 && i <= 16);
+        assert.equal(req.reusedSocket, i > 1 && !retired);
+        if (res.headers.connection === "close") {
+          assert.ok(!retired && i >= 900 && i <= 1_100);
+          retired = true;
+        } else {
+          assert.equal(res.headers.connection, "keep-alive");
+          // Leave a second beyond the gateway's four-second idle timeout.
+          assert.equal(res.headers["keep-alive"], "timeout=5, max=1100");
+          if (retired) return;
+        }
       }
+      assert.fail("expected retirement and a fresh socket by request 1,101");
     } finally {
       agent.destroy();
     }

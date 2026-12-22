@@ -1,5 +1,6 @@
 import { FORM_CONTENT_TYPE } from "../../../defense/core/semantic-request";
 import { inFiniteScope, type FiniteScope } from "../../../defense/core/finite-scope";
+import crypto from "node:crypto";
 import { once } from "node:events";
 import http from "node:http";
 import { receiveRelayBody } from "../../../defense/transport/relay-body";
@@ -22,6 +23,10 @@ const DOCUMENT_REF = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0
 const LOOPBACK = "127.0.0.1";
 export { MAX_IN_FLIGHT } from "./finite-concurrency";
 const RESPONSE_DEADLINE_MS = 8_000;
+const REQUESTS_PER_SOCKET = 1_000;
+const REQUEST_JITTER = REQUESTS_PER_SOCKET / 10;
+const MAX_REQUESTS_PER_SOCKET = REQUESTS_PER_SOCKET + REQUEST_JITTER;
+const MAX_SOCKET_AGE_MS = 60_000;
 
 /** Where the ingress records each request it forwards. Admission is refused when no record can be reserved. */
 export type IngressLedger = {
@@ -96,7 +101,7 @@ export function createPrivateBrowserIngress(options: Options) {
   // The first response on a connection that ends it. Node still parses a request pipelined behind such a response and emits it, but
   // that request's response is never given a socket, so it can neither finish nor close.
   const closedBy = new WeakMap<Duplex, http.ServerResponse>();
-  const socketCompletions = new WeakMap<Duplex, Set<() => void>>();
+  const connections = new WeakMap<Duplex, { remaining: number; expires: number; completions: Set<() => void> }>();
 
   class IngressResponse extends http.ServerResponse {
     constructor(...args: ConstructorParameters<typeof http.ServerResponse>) {
@@ -118,10 +123,25 @@ export function createPrivateBrowserIngress(options: Options) {
     connectionsCheckingInterval: 1_000, shouldUpgradeCallback: () => false,
   }, handle);
   server.maxConnections = limits.ingressConnections;
-  server.maxRequestsPerSocket = 16;
+  // Node's ceiling applies to the whole server. Pick the actual retirement point once per authenticated socket.
+  server.maxRequestsPerSocket = MAX_REQUESTS_PER_SOCKET;
   server.on("connection", socket => {
     sockets.add(socket);
     socket.once("close", () => sockets.delete(socket));
+  });
+  server.on("secureConnection", socket => {
+    const expires = performance.now() + MAX_SOCKET_AGE_MS;
+    const remaining = crypto.randomInt(REQUESTS_PER_SOCKET - REQUEST_JITTER, MAX_REQUESTS_PER_SOCKET + 1);
+    const completions = new Set<() => void>();
+    connections.set(socket, { remaining, expires, completions });
+    // Activity can refresh keep-alive, but never this deadline, even during a response.
+    const expiry = setTimeout(() => socket.destroy(), MAX_SOCKET_AGE_MS);
+    expiry.unref();
+    socket.once("close", () => {
+      clearTimeout(expiry);
+      connections.delete(socket);
+      for (const finish of completions) finish();
+    });
   });
   server.on("tlsClientError", () => { counts.tlsErrors++; });
   server.on("drop", () => { counts.busyRefusals++; });
@@ -149,8 +169,17 @@ export function createPrivateBrowserIngress(options: Options) {
   }
 
   function handle(req: http.IncomingMessage, res: http.ServerResponse) {
+    // A delayed timer must never allow a new reservation on an expired connection.
+    const connection = connections.get(req.socket);
+    if (!connection || performance.now() >= connection.expires) {
+      counts.busyRefusals++;
+      req.socket.destroy();
+      return;
+    }
     // Evaluated before this response can mark the connection, so only an earlier response counts.
     const behind = behindClosing(req, res);
+    // Serve the last request normally. Mark its response now so pipelined followers cannot reserve work.
+    if (!behind && --connection.remaining === 0) res.shouldKeepAlive = false;
     if (!res.shouldKeepAlive && !closedBy.has(req.socket)) closedBy.set(req.socket, res);
     const target = req.url ?? "";
     const post = inquiry?.origin !== undefined && req.method === "POST" && target === MUTATION_TARGET;
@@ -273,17 +302,7 @@ export function createPrivateBrowserIngress(options: Options) {
     });
     // Queued responses may never emit a terminal event. Share one socket listener across all admitted requests.
     const socket = req.socket;
-    let pending = socketCompletions.get(socket);
-    if (!pending) {
-      const completions = new Set<() => void>();
-      pending = completions;
-      socketCompletions.set(socket, completions);
-      socket.once("close", () => {
-        socketCompletions.delete(socket);
-        for (const finish of completions) finish();
-      });
-    }
-    const completions = pending;
+    const { completions } = connection;
     completions.add(onSocketClose);
     function onSocketClose() {
       if (!res.writableFinished) complete({ result: "reset" });

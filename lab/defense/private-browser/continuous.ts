@@ -10,7 +10,8 @@
  *    --min-free-mib (5120) on the store's filesystem. At the bound, admission is suspended: the ingress refuses with an empty 503 and
  *    counts an evidence refusal; nothing is forwarded unrecorded. Admission resumes on its own once the store is back under every bound
  *    (pruning of deposited segments happens outside this process; incomplete evidence is never deleted here);
- *  - ingress: 16 requests in flight, 32 connections, 16 requests per connection, 8 s response deadline (ingress.ts).
+ *  - ingress: 16 requests in flight, 32 connections, 8 s response deadline (ingress.ts).
+ *    Connections retire at 1,000 requests ±10% per socket or 60 s after the TLS handshake, whichever comes first.
  *
  * Lifecycle: SIGTERM or SIGINT closes the ingress, seals every segment (reason "operator") and exits 0. If any defensive process exits,
  * a summary cannot be written or a producer breaks a finality fence, the runtime closes the ingress, seals what it has (reason

@@ -66,7 +66,6 @@ async function startStaging(options: {
     });
     options.handler(req, res);
   });
-  ingress.maxRequestsPerSocket = 16;
   ingress.on("secureConnection", socket => {
     peakOpen = Math.max(peakOpen, ++open);
     socket.once("close", () => { open--; });
@@ -337,9 +336,16 @@ test("private staging caps idle mTLS sockets at twelve or the smaller allocation
 
 test("private staging presents its certificate on every pooled ingress connection and bounds the pool", { timeout: 30_000 }, async () => {
   const ingress = holding();
-  const staging = await startStaging({ handler: ingress.handler, visitors: ["first", "second"] });
+  const staging = await startStaging({
+    visitors: ["first", "second"],
+    handler(req, res) {
+      // Force a peer retirement partway through the short sequence.
+      if (req.url === "/sequential-22") res.setHeader("connection", "close");
+      ingress.handler(req, res);
+    },
+  });
   try {
-    // Sequential reads on one visitor connection reuse it, and reach the ingress over pooled connections that it retires after 16 requests.
+    // The same visitor connection survives an ingress reconnect.
     const agent = new Agent({ ca: staging.browserCa, keepAlive: true, maxSockets: 1 });
     const reads: { status: number; reused: boolean }[] = [];
     for (let i = 0; i < 40; i++) {
@@ -355,7 +361,7 @@ test("private staging presents its certificate on every pooled ingress connectio
     assert.equal(reads.filter(read => read.reused).length, 39);
     const perConnection = new Map<TLSSocket, number>();
     for (const entry of staging.forwarded) perConnection.set(entry.socket, (perConnection.get(entry.socket) ?? 0) + 1);
-    assert.deepEqual([...perConnection.values()], [16, 16, 8]);
+    assert.deepEqual([...perConnection.values()], [23, 17]);
 
     staging.resetPeak();
     // Holding both waves forces twelve distinct sockets in each. All twelve must survive the idle gap.
