@@ -138,7 +138,7 @@ Each segment is an ordinary `private-browser-v1` directory under `EVIDENCE_ROOT/
 | Evidence store segments | 4032 | `--store-segments` | admission suspended |
 | Free space on the store filesystem | 5120 MiB | `--min-free-mib` | admission suspended |
 | Ingress concurrency | 16 in flight, 32 connections | — | `busyRefusals` (503 or dropped connection) |
-| [Ingress connection reuse](STAGING.md#private-mtls-pool) | 1,000 requests ±10% per socket or 60 s from the verified TLS handshake, whichever comes first | — | Stop new work and drain admitted requests under their existing 8 s deadlines. |
+| [Ingress connection reuse](STAGING.md#private-mtls-pool) | 1,000 requests ±10% per socket or 60 s from the verified TLS handshake, whichever comes first | — | Signal close on replies from 55 s. Drain admitted requests under their existing 8 s deadlines, then bound the wait for peer closure to 1 s. |
 
 The store is checked every 5 s. Removed entries are skipped during a scan; unreadable entries fail the scan and suspend admission rather than undercounting evidence. While admission is suspended, the processes keep running, the refusals are counted, and admission resumes on its own once every bound is met again. The runtime never deletes evidence. If a defensive process exits, or a summary cannot be written, the runtime stops: it closes the ingress, seals what it has as `service-exited` (never complete) and exits 1, so the supervisor starts a fresh runtime with new keys and a new runtime id. There is no in-process restart of a defensive process. SIGTERM or SIGINT seals every segment as `operator` and exits 0 if finalization succeeds; a failure during operator shutdown escalates the exit to 1. A usage error exits 64; a runtime that cannot start exits 70.
 

@@ -111,6 +111,32 @@ test("each mTLS socket draws one limit from 1,000 ±10% and refuses pipelined wo
   assert.equal(ingress.counts().busyRefusals, 3);
 });
 
+test("the five-second close signal starts at reply time and fences the draining socket before expiry", t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const { connect, read, answer, outcomes, reservations, upstreams, ingress } = fixture(t);
+  const socket = connect();
+  now = 54_999;
+  const reusable = read(socket);
+  answer(reusable);
+  assert.equal(reusable.shouldKeepAlive, true);
+  const first = read(socket);
+  const last = read(socket);
+  now = 55_000;
+  answer(first, 1);
+  assert.equal(first.shouldKeepAlive, true);
+  assert.equal(last.shouldKeepAlive, false);
+  assert.equal(socket.writableEnded, false);
+  // The absolute age check still passes. Only the drain started by the reply can stop this follower.
+  read(socket);
+  assert.equal(reservations(), 3);
+  assert.equal(upstreams.length, 3);
+  assert.equal(ingress.counts().busyRefusals, 1);
+  answer(last, 2);
+  assert.equal(socket.writableEnded, true);
+  assert.deepEqual(outcomes, [["1", "response", 200], ["2", "response", 200], ["3", "response", 200]]);
+});
+
 test("the 60 s mTLS age drains all admitted requests in order and blocks later pipelined work", t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let now = 0;

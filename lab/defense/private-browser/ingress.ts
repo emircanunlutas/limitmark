@@ -27,6 +27,8 @@ const REQUESTS_PER_SOCKET = 1_000;
 const REQUEST_JITTER = REQUESTS_PER_SOCKET / 10;
 const MAX_REQUESTS_PER_SOCKET = REQUESTS_PER_SOCKET + REQUEST_JITTER;
 const MAX_SOCKET_AGE_MS = 60_000;
+const AGE_CLOSE_LEAD_MS = 5_000;
+const CLOSE_GRACE_MS = 1_000;
 
 /** Where the ingress records each request it forwards. Admission is refused when no record can be reserved. */
 export type IngressLedger = {
@@ -109,13 +111,22 @@ export function createPrivateBrowserIngress(options: Options) {
   };
   const connections = new WeakMap<Duplex, Connection>();
 
+  function finishDrain(socket: Duplex) {
+    if (socket.destroyed) return;
+    // A late request clears Node's idle timeout. Bound the wait for the peer's FIN after the last write.
+    const cutoff = setTimeout(() => socket.destroy(), CLOSE_GRACE_MS);
+    cutoff.unref();
+    socket.once("close", () => clearTimeout(cutoff));
+    if (!socket.writableEnded) socket.end();
+  }
+
   function drain(socket: Duplex, connection: Connection) {
     if (connection.draining) return;
     connection.draining = true;
     // HTTP/1.1 writes in request order. Closing an earlier response would strand already admitted followers.
     const last = [...connection.pending.keys()].at(-1);
     if (last) last.shouldKeepAlive = false;
-    else socket.end();
+    else finishDrain(socket);
   }
 
   class IngressResponse extends http.ServerResponse {
@@ -293,8 +304,8 @@ export function createPrivateBrowserIngress(options: Options) {
           const value = response.headers[name];
           if (typeof value === "string") headers[name] = value;
         }
-        // The reply may become ready before a delayed age timer gets its turn.
-        if (performance.now() >= connection.expires) drain(req.socket, connection);
+        // Signal close before the gateway's four-second idle timeout could overlap the age limit.
+        if (performance.now() >= connection.expires - AGE_CLOSE_LEAD_MS) drain(req.socket, connection);
         res.writeHead(status, headers);
         body.end(res);
       }, () => fail("error"));
@@ -318,7 +329,7 @@ export function createPrivateBrowserIngress(options: Options) {
       completed = true;
       connection.pending.delete(res);
       // Headers may have been sent before expiry. Finish the last write before ending that socket.
-      if (connection.draining && !connection.pending.size && !socket.writableEnded && !socket.destroyed) socket.end();
+      if (connection.draining && !connection.pending.size) finishDrain(socket);
       clearTimeout(deadline);
       if (post) req.unpipe(upstream);
       if (!released) upstream.destroy();
