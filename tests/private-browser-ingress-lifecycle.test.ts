@@ -9,6 +9,8 @@ import { createPrivateBrowserIngress, type IngressLedger } from "../lab/defense/
 
 class Peer extends EventEmitter {
   destructions = 0;
+  writableEnded = false;
+  end() { this.writableEnded = true; this.emit("close"); }
   destroy() { this.destructions++; this.emit("close"); }
 }
 
@@ -22,6 +24,7 @@ class Response extends EventEmitter {
   }
 
   writeHead(status: number) { this.status = status; }
+  setHeader() { /* Timeout responses include a receipt. */ }
   end() { /* The test emits lifecycle events independently of end(). */ }
 }
 
@@ -71,7 +74,15 @@ function fixture(t: TestContext) {
     return response;
   }
 
-  return { ingress, connect, read, replies, upstreams, outcomes, reservations: () => reservations };
+  function answer(res: Response, index = replies.length - 1) {
+    const reply = Object.assign(new EventEmitter(), { complete: true, statusCode: 200, headers: {} });
+    replies[index](reply);
+    reply.emit("end");
+    res.writableFinished = true;
+    res.emit("finish");
+  }
+
+  return { ingress, connect, read, answer, replies, upstreams, outcomes, reservations: () => reservations };
 }
 
 test("each mTLS socket draws one limit from 1,000 ±10% and refuses pipelined work past it", t => {
@@ -81,16 +92,13 @@ test("each mTLS socket draws one limit from 1,000 ±10% and refuses pipelined wo
     assert.deepEqual([min, max], [900, 1_101]); // Exclusive upper bound.
     return limits[draws++];
   });
-  const { connect, read, replies, reservations, ingress } = fixture(t);
+  const { connect, read, answer, reservations, ingress } = fixture(t);
   const sockets = limits.map(() => connect());
   for (const [index, socket] of sockets.entries()) {
     for (let i = 1; i < limits[index]; i++) {
       const res = read(socket);
       assert.ok(res.shouldKeepAlive);
-      const reply = Object.assign(new EventEmitter(), { complete: true, statusCode: 200, headers: {} });
-      replies.at(-1)!(reply);
-      reply.emit("end");
-      res.emit("finish");
+      answer(res);
     }
     assert.equal(read(socket).shouldKeepAlive, false);
     const admitted = reservations();
@@ -103,12 +111,12 @@ test("each mTLS socket draws one limit from 1,000 ±10% and refuses pipelined wo
   assert.equal(ingress.counts().busyRefusals, 3);
 });
 
-test("the 60 s mTLS age starts at the handshake, survives activity and resets outstanding work once", t => {
+test("the 60 s mTLS age drains all admitted requests in order and blocks later pipelined work", t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let now = 0;
   t.mock.method(performance, "now", () => now);
   function advance(ms: number) { now += ms; t.mock.timers.tick(ms); }
-  const { connect, read, outcomes, ingress, upstreams } = fixture(t);
+  const { connect, read, answer, outcomes, ingress, reservations } = fixture(t);
   const first = connect();
   const early = connect();
   early.destroy();
@@ -116,18 +124,26 @@ test("the 60 s mTLS age starts at the handshake, survives activity and resets ou
   const second = connect();
   advance(29_999);
   const active = read(first);
-  assert.equal(first.destructions, 0);
-  assert.equal(ingress.inFlight(), 1);
+  const last = read(first);
+  assert.equal(ingress.inFlight(), 2);
   advance(1);
-  assert.equal(first.destructions, 1);
-  assert.equal(second.destructions, 0);
+  read(first);
+  assert.equal(reservations(), 2);
+  assert.equal(ingress.counts().busyRefusals, 1);
+  assert.equal(active.shouldKeepAlive, true);
+  assert.equal(last.shouldKeepAlive, false);
+  assert.equal(first.destructions, 0);
+  answer(active, 0);
+  assert.equal(first.writableEnded, false);
+  answer(last, 1);
+  assert.equal(first.writableEnded, true);
   assert.equal(ingress.inFlight(), 0);
-  active.emit("close");
+  assert.deepEqual(outcomes, [["1", "response", 200], ["2", "response", 200]]);
+  assert.equal(second.writableEnded, false);
   advance(30_000);
-  assert.equal(second.destructions, 1);
+  assert.equal(second.writableEnded, true);
   assert.equal(early.destructions, 1);
-  assert.deepEqual(outcomes, [["1", "reset", undefined]]);
-  assert.equal(upstreams[0].destructions, 1);
+  assert.equal(early.writableEnded, false);
 });
 
 test("an overdue mTLS socket cannot reserve work while its age timer is delayed", t => {
@@ -138,10 +154,41 @@ test("an overdue mTLS socket cannot reserve work while its age timer is delayed"
   const socket = connect();
   now += 60_000;
   read(socket);
-  assert.equal(socket.destructions, 1);
+  assert.equal(socket.writableEnded, true);
   assert.equal(ingress.counts().busyRefusals, 1);
   assert.equal(reservations(), 0);
   assert.equal(upstreams.length, 0);
+});
+
+test("an aged connection draining a response retains the original eight-second deadline", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { connect, read, outcomes, upstreams } = fixture(t);
+  const socket = connect();
+  t.mock.timers.tick(56_000);
+  const held = read(socket);
+  t.mock.timers.tick(7_999);
+  assert.equal(socket.destructions, 0);
+  assert.equal(held.status, undefined);
+  assert.equal(held.shouldKeepAlive, false);
+  t.mock.timers.tick(1);
+  assert.equal(upstreams[0].destructions, 1);
+  held.writableFinished = true;
+  held.emit("finish");
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0][1], "timeout");
+});
+
+test("a response ready before the overdue timer runs still closes the aged socket", t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const { connect, read, answer, outcomes } = fixture(t);
+  const socket = connect();
+  now = 59_999;
+  const active = read(socket);
+  now = 60_000;
+  answer(active);
+  assert.equal(active.shouldKeepAlive, false);
+  assert.deepEqual(outcomes, [["1", "response", 200]]);
 });
 
 test("overlapping socket and response terminal events complete each interrupted reservation exactly once", t => {

@@ -101,7 +101,22 @@ export function createPrivateBrowserIngress(options: Options) {
   // The first response on a connection that ends it. Node still parses a request pipelined behind such a response and emits it, but
   // that request's response is never given a socket, so it can neither finish nor close.
   const closedBy = new WeakMap<Duplex, http.ServerResponse>();
-  const connections = new WeakMap<Duplex, { remaining: number; expires: number; completions: Set<() => void> }>();
+  type Connection = {
+    remaining: number;
+    expires: number;
+    draining: boolean;
+    pending: Map<http.ServerResponse, () => void>;
+  };
+  const connections = new WeakMap<Duplex, Connection>();
+
+  function drain(socket: Duplex, connection: Connection) {
+    if (connection.draining) return;
+    connection.draining = true;
+    // HTTP/1.1 writes in request order. Closing an earlier response would strand already admitted followers.
+    const last = [...connection.pending.keys()].at(-1);
+    if (last) last.shouldKeepAlive = false;
+    else socket.end();
+  }
 
   class IngressResponse extends http.ServerResponse {
     constructor(...args: ConstructorParameters<typeof http.ServerResponse>) {
@@ -132,15 +147,15 @@ export function createPrivateBrowserIngress(options: Options) {
   server.on("secureConnection", socket => {
     const expires = performance.now() + MAX_SOCKET_AGE_MS;
     const remaining = crypto.randomInt(REQUESTS_PER_SOCKET - REQUEST_JITTER, MAX_REQUESTS_PER_SOCKET + 1);
-    const completions = new Set<() => void>();
-    connections.set(socket, { remaining, expires, completions });
-    // Activity can refresh keep-alive, but never this deadline, even during a response.
-    const expiry = setTimeout(() => socket.destroy(), MAX_SOCKET_AGE_MS);
+    const connection: Connection = { remaining, expires, draining: false, pending: new Map() };
+    connections.set(socket, connection);
+    // Stop reuse at the absolute age. Admitted requests retain their original response deadlines.
+    const expiry = setTimeout(() => drain(socket, connection), MAX_SOCKET_AGE_MS);
     expiry.unref();
     socket.once("close", () => {
       clearTimeout(expiry);
       connections.delete(socket);
-      for (const finish of completions) finish();
+      for (const finish of connection.pending.values()) finish();
     });
   });
   server.on("tlsClientError", () => { counts.tlsErrors++; });
@@ -171,9 +186,10 @@ export function createPrivateBrowserIngress(options: Options) {
   function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     // A delayed timer must never allow a new reservation on an expired connection.
     const connection = connections.get(req.socket);
-    if (!connection || performance.now() >= connection.expires) {
+    if (!connection || connection.draining || performance.now() >= connection.expires) {
       counts.busyRefusals++;
-      req.socket.destroy();
+      if (connection) drain(req.socket, connection);
+      else req.socket.destroy();
       return;
     }
     // Evaluated before this response can mark the connection, so only an earlier response counts.
@@ -277,6 +293,8 @@ export function createPrivateBrowserIngress(options: Options) {
           const value = response.headers[name];
           if (typeof value === "string") headers[name] = value;
         }
+        // The reply may become ready before a delayed age timer gets its turn.
+        if (performance.now() >= connection.expires) drain(req.socket, connection);
         res.writeHead(status, headers);
         body.end(res);
       }, () => fail("error"));
@@ -294,6 +312,19 @@ export function createPrivateBrowserIngress(options: Options) {
       if (answer) res.destroy();
       else fail("timeout");
     }, RESPONSE_DEADLINE_MS);
+    const socket = req.socket;
+    const complete = (observed: { result: ClientResultKind; status?: number; outcomeHeader?: string }) => {
+      if (completed) return;
+      completed = true;
+      connection.pending.delete(res);
+      // Headers may have been sent before expiry. Finish the last write before ending that socket.
+      if (connection.draining && !connection.pending.size && !socket.writableEnded && !socket.destroyed) socket.end();
+      clearTimeout(deadline);
+      if (post) req.unpipe(upstream);
+      if (!released) upstream.destroy();
+      ledger.completed(nonce, { ...observed, latencyMs: performance.now() - started });
+      inFlight--;
+    };
     // "finish" records delivery to the TLS socket. The receipt allows a
     // separate client to establish what it actually received.
     res.once("finish", () => complete(answer ?? { result: "error" }));
@@ -301,9 +332,7 @@ export function createPrivateBrowserIngress(options: Options) {
       if (!res.writableFinished) complete({ result: "reset" });
     });
     // Queued responses may never emit a terminal event. Share one socket listener across all admitted requests.
-    const socket = req.socket;
-    const { completions } = connection;
-    completions.add(onSocketClose);
+    connection.pending.set(res, onSocketClose);
     function onSocketClose() {
       if (!res.writableFinished) complete({ result: "reset" });
     }
@@ -321,17 +350,6 @@ export function createPrivateBrowserIngress(options: Options) {
       req.once("error", () => upstream.destroy());
       req.pipe(upstream);
     } else upstream.end();
-
-    function complete(observed: { result: ClientResultKind; status?: number; outcomeHeader?: string }) {
-      if (completed) return;
-      completed = true;
-      completions.delete(onSocketClose);
-      clearTimeout(deadline);
-      if (post) req.unpipe(upstream);
-      if (!released) upstream.destroy();
-      ledger.completed(nonce, { ...observed, latencyMs: performance.now() - started });
-      inFlight--;
-    }
   }
 
   return {

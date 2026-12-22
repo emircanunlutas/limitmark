@@ -25,12 +25,13 @@ async function freePort(): Promise<number> {
 }
 
 /** A fake Plane that records what crosses the ingress and answers with every relayable header plus some that must not pass. */
-async function withIngress(run: (context: { port: number; collector: Collector; seen: http.IncomingHttpHeaders[]; peers: Set<net.Socket>; counts: ReturnType<typeof createPrivateBrowserIngress>["counts"]; inFlight: () => number }) => Promise<void>) {
+async function withIngress(run: (context: { port: number; collector: Collector; seen: http.IncomingHttpHeaders[]; peers: Set<net.Socket>; counts: ReturnType<typeof createPrivateBrowserIngress>["counts"]; inFlight: () => number }) => Promise<void>, hold?: () => Promise<void>) {
   const seen: http.IncomingHttpHeaders[] = [];
   const peers = new Set<net.Socket>();
-  const plane = http.createServer((req, res) => {
+  const plane = http.createServer(async (req, res) => {
     peers.add(req.socket);
     seen.push(req.headers);
+    if (req.url === "/held") await hold?.();
     const headers: http.OutgoingHttpHeaders = { [OUTCOME_HEADER]: "proxied", "set-cookie": "session=1", server: "upstream", "x-powered-by": "upstream" };
     for (const name of RESPONSE_RELAY_HEADERS) headers[name] = name === "content-type" ? "text/plain" : `value-of-${name}`;
     res.writeHead(200, headers);
@@ -277,6 +278,47 @@ test("pipelined reads on a keep-alive connection are all admitted and answered",
     assert.equal(await settled({ inFlight }), 0);
     assert.deepEqual(counts(), { tlsErrors: 0, httpRefusals: 0, busyRefusals: 0, evidenceRefusals: 0, admitted: 3 });
   });
+});
+
+test("an mTLS read spanning 60 seconds succeeds with Connection close, then a fresh verified handshake", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const arrived = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await withIngress(async ({ port, inFlight, counts }) => {
+    const agent = new https.Agent({ ...client, ca: server.cert, keepAlive: true, maxSockets: 1, maxCachedSessions: 0 });
+    async function read(path: string, i: number) {
+      const req = https.get({ host: "127.0.0.1", port, path, agent });
+      const [res] = await once(req, "response") as [http.IncomingMessage];
+      const socket = res.socket as tls.TLSSocket;
+      assert.ok(socket.authorized && socket.getProtocol() === "TLSv1.3" && !socket.isSessionReused());
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.headers[RECEIPT_HEADER], runId + ".r" + i);
+      assert.equal(res.headers.connection, i === 2 ? "close" : "keep-alive");
+      let body = "";
+      for await (const chunk of res) body += chunk;
+      assert.equal(body, "read");
+      return socket;
+    }
+    try {
+      const first = await read("/", 1);
+      now = 59_999;
+      t.mock.timers.tick(now);
+      const held = read("/held", 2);
+      await Promise.race([arrived.promise, held.then(() => assert.fail("held response completed before release"))]);
+      now += 2;
+      t.mock.timers.tick(2);
+      release.resolve();
+      assert.equal(await held, first);
+      assert.notEqual(await read("/", 3), first);
+      assert.equal(inFlight(), 0);
+      assert.deepEqual(counts(), { tlsErrors: 0, httpRefusals: 0, busyRefusals: 0, evidenceRefusals: 0, admitted: 3 });
+    } finally {
+      release.resolve();
+      agent.destroy();
+    }
+  }, () => { arrived.resolve(); return release.promise; });
 });
 
 test("the private ingress closes a pooled mTLS connection at its jittered limit and the next read starts fresh", async () => {
