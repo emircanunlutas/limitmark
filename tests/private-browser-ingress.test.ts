@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
 import http from "node:http";
 import https from "node:https";
@@ -8,6 +10,7 @@ import test from "node:test";
 import { NONCE_HEADER, OUTCOME_HEADER, RESPONSE_RELAY_HEADERS } from "../defense/core/types";
 import { Collector } from "../lab/defense/collector";
 import { createPrivateBrowserIngress, RECEIPT_HEADER, runLedger } from "../lab/defense/private-browser/ingress";
+import { createStagingGateway } from "../lab/defense/private-browser/staging-gateway";
 import { syntheticTlsCertificate } from "./workers/support/synthetic-tls";
 
 const runId = "6924111b-0e3f-42da-b5c1-0ffbbb517462";
@@ -25,12 +28,13 @@ async function freePort(): Promise<number> {
 }
 
 /** A fake Plane that records what crosses the ingress and answers with every relayable header plus some that must not pass. */
-async function withIngress(run: (context: { port: number; collector: Collector; seen: http.IncomingHttpHeaders[]; peers: Set<net.Socket>; counts: ReturnType<typeof createPrivateBrowserIngress>["counts"]; inFlight: () => number }) => Promise<void>) {
+async function withIngress(run: (context: { port: number; collector: Collector; seen: http.IncomingHttpHeaders[]; peers: Set<net.Socket>; counts: ReturnType<typeof createPrivateBrowserIngress>["counts"]; inFlight: () => number }) => Promise<void>, hold?: () => Promise<void>) {
   const seen: http.IncomingHttpHeaders[] = [];
   const peers = new Set<net.Socket>();
-  const plane = http.createServer((req, res) => {
+  const plane = http.createServer(async (req, res) => {
     peers.add(req.socket);
     seen.push(req.headers);
+    if (req.url === "/held") await hold?.();
     const headers: http.OutgoingHttpHeaders = { [OUTCOME_HEADER]: "proxied", "set-cookie": "session=1", server: "upstream", "x-powered-by": "upstream" };
     for (const name of RESPONSE_RELAY_HEADERS) headers[name] = name === "content-type" ? "text/plain" : `value-of-${name}`;
     res.writeHead(200, headers);
@@ -279,19 +283,171 @@ test("pipelined reads on a keep-alive connection are all admitted and answered",
   });
 });
 
-test("the private ingress retires a pooled mTLS connection on its sixteenth request", async () => {
+test("the real gateway never gets a 502 when a pooled read crosses the ingress age limit", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  function advance(ms: number) { now += ms; t.mock.timers.tick(ms); }
+  await withIngress(async ({ port, counts, seen }) => {
+    const browser = syntheticTlsCertificate();
+    const token = randomBytes(32).toString("base64url");
+    const audit: string[] = [];
+    const gateway = createStagingGateway({
+      ingressPort: port, browserTls: browser, ingressTls: { ...client, ca: server.cert },
+      credentials: new Map([["reviewer", createHash("sha256").update(token).digest()]]),
+      audit: event => { audit.push(event.kind); },
+    });
+    gateway.listen(0, "127.0.0.1");
+    await once(gateway, "listening");
+    const gatewayPort = (gateway.address() as net.AddressInfo).port;
+    const issued = channel("http.client.request.start");
+    const reuse: boolean[] = [];
+    const connections: (string | undefined)[] = [];
+    function assigned(message: unknown) {
+      const { request } = message as { request: http.ClientRequest };
+      if (!(request.socket instanceof tls.TLSSocket) || request.getHeader("host") !== "127.0.0.1:" + port) return;
+      reuse.push(request.reusedSocket);
+      request.once("response", response => connections.push(response.headers.connection));
+      // Deliver expiry after the agent has picked a socket, before ingress can handle this read.
+      if (request.path === "/boundary") advance(1);
+    }
+    async function read(path: string) {
+      const req = https.get({ host: "127.0.0.1", port: gatewayPort, ca: browser.cert, agent: false, auth: "reviewer:" + token, path });
+      const [res] = await once(req, "response") as [http.IncomingMessage];
+      await once(res.resume(), "end");
+      return res.statusCode;
+    }
+    issued.subscribe(assigned);
+    try {
+      const statuses = [await read("/prime")];
+      // Shorten the remaining lifetime to six seconds without a configurable production limit.
+      advance(60_000 - 6_000);
+      statuses.push(await read("/before"));
+      advance(3_000);
+      statuses.push(await read("/close"));
+      advance(2_999);
+      statuses.push(await read("/boundary"));
+      assert.deepEqual(statuses, [200, 200, 200, 200]);
+      assert.equal(now, 60_000);
+      assert.deepEqual(reuse, [false, true, true, false]);
+      assert.deepEqual(connections, ["keep-alive", "keep-alive", "close", "keep-alive"]);
+      assert.equal(audit.includes("upstream_failure"), false);
+      assert.equal(seen.length, 4);
+      assert.equal(counts().admitted, 4);
+    } finally {
+      issued.unsubscribe(assigned);
+      gateway.closeAllConnections();
+      await new Promise<void>(resolve => gateway.close(() => resolve()));
+    }
+  });
+});
+
+test("an expired socket releases its ingress slot even if the late peer keeps its side open", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  await withIngress(async ({ port, counts, seen }) => {
+    const incoming = channel("http.server.request.start");
+    let ingress!: https.Server;
+    function observe(message: unknown) {
+      const event = message as { request: http.IncomingMessage; server: https.Server };
+      if (event.request.socket.localPort === port) ingress = event.server;
+    }
+    incoming.subscribe(observe);
+    const options: tls.ConnectionOptions & net.SocketConstructorOpts = {
+      host: "127.0.0.1", port, ...client, ca: server.cert, allowHalfOpen: true,
+    };
+    const socket = tls.connect(options);
+    const slots = () => new Promise<number>((resolve, reject) => ingress.getConnections((err, n) => err ? reject(err) : resolve(n)));
+    const read = `GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n`;
+    try {
+      await once(socket, "secureConnect");
+      socket.write(read);
+      await once(socket, "data");
+      now = 60_000; // Force a late arrival before the expiry timer runs.
+      socket.write(read);
+      await once(socket, "end", { signal: AbortSignal.timeout(3_000) });
+      assert.equal(counts().busyRefusals, 1);
+      assert.equal(counts().admitted, 1);
+      assert.equal(seen.length, 1);
+      assert.equal(socket.writableEnded, false);
+      t.mock.timers.tick(999);
+      assert.equal(await slots(), 1);
+      t.mock.timers.tick(1);
+      assert.equal(await slots(), 0);
+    } finally {
+      incoming.unsubscribe(observe);
+      socket.destroy();
+    }
+  });
+});
+
+test("an mTLS read spanning 60 seconds succeeds with Connection close, then a fresh verified handshake", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const arrived = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await withIngress(async ({ port, inFlight, counts }) => {
+    const agent = new https.Agent({ ...client, ca: server.cert, keepAlive: true, maxSockets: 1, maxCachedSessions: 0 });
+    async function read(path: string, i: number) {
+      const req = https.get({ host: "127.0.0.1", port, path, agent });
+      const [res] = await once(req, "response") as [http.IncomingMessage];
+      const socket = res.socket as tls.TLSSocket;
+      assert.ok(socket.authorized && socket.getProtocol() === "TLSv1.3" && !socket.isSessionReused());
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.headers[RECEIPT_HEADER], runId + ".r" + i);
+      assert.equal(res.headers.connection, i === 2 ? "close" : "keep-alive");
+      let body = "";
+      for await (const chunk of res) body += chunk;
+      assert.equal(body, "read");
+      return socket;
+    }
+    try {
+      const first = await read("/", 1);
+      now = 59_999;
+      t.mock.timers.tick(now);
+      const held = read("/held", 2);
+      await Promise.race([arrived.promise, held.then(() => assert.fail("held response completed before release"))]);
+      now += 2;
+      t.mock.timers.tick(2);
+      release.resolve();
+      assert.equal(await held, first);
+      assert.notEqual(await read("/", 3), first);
+      assert.equal(inFlight(), 0);
+      assert.deepEqual(counts(), { tlsErrors: 0, httpRefusals: 0, busyRefusals: 0, evidenceRefusals: 0, admitted: 3 });
+    } finally {
+      release.resolve();
+      agent.destroy();
+    }
+  }, () => { arrived.resolve(); return release.promise; });
+});
+
+test("the private ingress closes a pooled mTLS connection at its jittered limit and the next read starts fresh", async () => {
   await withIngress(async ({ port }) => {
     const agent = new https.Agent({ ...client, ca: server.cert, keepAlive: true, maxSockets: 1, maxCachedSessions: 0 });
     try {
-      for (let i = 1; i <= 17; i++) {
+      let retired = false;
+      for (let i = 1; i <= 1_101; i++) {
         const req = https.get({ host: "127.0.0.1", port, agent });
         const [res] = await once(req, "response") as [http.IncomingMessage];
+        const socket = res.socket as tls.TLSSocket;
+        assert.ok(socket.authorized && socket.getProtocol() === "TLSv1.3" && !socket.isSessionReused());
         await once(res.resume(), "end");
         assert.equal(res.statusCode, 200);
         assert.equal(res.headers[RECEIPT_HEADER], runId + ".r" + i);
-        assert.equal(res.headers.connection, i === 16 ? "close" : "keep-alive");
-        assert.equal(req.reusedSocket, i > 1 && i <= 16);
+        assert.equal(req.reusedSocket, i > 1 && !retired);
+        if (res.headers.connection === "close") {
+          assert.ok(!retired && i >= 900 && i <= 1_100);
+          retired = true;
+        } else {
+          assert.equal(res.headers.connection, "keep-alive");
+          // Leave a second beyond the gateway's four-second idle timeout.
+          assert.equal(res.headers["keep-alive"], "timeout=5, max=1100");
+          if (retired) return;
+        }
       }
+      assert.fail("expected retirement and a fresh socket by request 1,101");
     } finally {
       agent.destroy();
     }
