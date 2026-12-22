@@ -106,7 +106,7 @@ export function createStagingGateway(options: {
   const ingressAgent = new Agent({
     secureContext: createSecureContext({ ca, cert, key, minVersion: "TLSv1.3" }),
     rejectUnauthorized: true,
-    keepAlive: true, maxSockets: limits.gatewayMtlsSockets, maxFreeSockets: Math.min(4, limits.gatewayMtlsSockets), timeout: 4_000,
+    keepAlive: true, maxSockets: limits.gatewayMtlsSockets, maxFreeSockets: Math.min(12, limits.gatewayMtlsSockets), timeout: 4_000,
     // New connections must present the gateway leaf, including after a pooled connection retires.
     maxCachedSessions: 0,
   });

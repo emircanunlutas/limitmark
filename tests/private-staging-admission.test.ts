@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Agent, createServer, request } from "node:https";
@@ -42,6 +43,7 @@ function holding() {
 
 async function startStaging(options: {
   handler: (req: IncomingMessage, res: ServerResponse) => void;
+  concurrency?: Parameters<typeof createStagingGateway>[0]["concurrency"];
   visitors?: string[];
   inquiryOrigin?: string;
   onAudit?: (event: Audit) => void | Promise<void>;
@@ -79,7 +81,7 @@ async function startStaging(options: {
   const audit: Audit[] = [];
   const gateway = createStagingGateway({
     ingressPort, browserTls, ingressTls: { ...gatewayTls, ca: ingressTls.cert }, credentials, inquiryOrigin: options.inquiryOrigin,
-    observe: options.observe,
+    concurrency: options.concurrency, observe: options.observe,
     audit: event => {
       audit.push(event);
       return options.onAudit?.(event);
@@ -308,6 +310,31 @@ test("private staging pins each gateway's own client context across fresh handsh
   assert.throws(() => createStagingGateway({ ...options, ingressTls: { ...first, key: second.key, ca: server.cert } }));
 });
 
+test("private staging caps idle mTLS sockets at twelve or the smaller allocation", async () => {
+  // The browser uses raw TLS here, so the only HTTP client is the gateway.
+  const requests = channel("http.client.request.start");
+  for (const [concurrency, sockets, idle] of [
+    [undefined, 12, 12], [{ gatewayActive: 3 }, 3, 3], [{ gatewayMtlsSockets: 18 }, 18, 12],
+  ] as const) {
+    const staging = await startStaging({ handler: holding().handler, concurrency });
+    const agents: Agent[] = [];
+    const observe = (message: unknown) => agents.push((message as { request: { agent: Agent } }).request.agent);
+    requests.subscribe(observe);
+    try {
+      assert.deepEqual(staging.statuses(await staging.raw(staging.get("/pool"))), [200]);
+      assert.equal(agents.length, 1);
+      const [agent] = agents;
+      assert.equal(agent.maxSockets, sockets);
+      assert.equal(agent.maxFreeSockets, idle);
+      assert.equal(agent.options.timeout, 4_000);
+      assert.equal(agent.options.maxCachedSessions, 0);
+    } finally {
+      requests.unsubscribe(observe);
+      await staging.close();
+    }
+  }
+});
+
 test("private staging presents its certificate on every pooled ingress connection and bounds the pool", { timeout: 30_000 }, async () => {
   const ingress = holding();
   const staging = await startStaging({ handler: ingress.handler, visitors: ["first", "second"] });
@@ -331,14 +358,20 @@ test("private staging presents its certificate on every pooled ingress connectio
     assert.deepEqual([...perConnection.values()], [16, 16, 8]);
 
     staging.resetPeak();
+    // Holding both waves forces twelve distinct sockets in each. All twelve must survive the idle gap.
+    const warm = await staging.saturate("warm", ingress);
+    ingress.releaseAll();
+    assert((await Promise.all(warm.responses)).every(data => staging.statuses(data)[0] === 200));
+    const reusable = new Set(staging.forwarded.slice(-ACTIVE).map(entry => entry.socket));
+    assert.equal(reusable.size, ACTIVE);
     const { responses } = await staging.saturate("pool", ingress);
+    assert(staging.forwarded.slice(-ACTIVE).every(entry => reusable.has(entry.socket)), "second wave reused all twelve sockets");
     const waiting = Array.from({ length: 16 }, (_, i) => staging.raw(staging.get("/waiting-" + i, { visitor: i < 12 ? "first" : "second" })));
     await until(() => staging.queued().length === 16, "sixteen reads waiting");
     ingress.releaseAll();
     assert((await Promise.all([...responses, ...waiting])).every(data => staging.statuses(data)[0] === 200));
     const idleFrom = performance.now();
     assert(staging.ingressSockets().peakOpen <= ACTIVE, "pooled connections " + staging.ingressSockets().peakOpen);
-    await until(() => staging.ingressSockets().open <= 4, "at most four idle pooled connections", 2000);
     await until(() => staging.ingressSockets().open === 0, "idle pooled connections retired", 15_000);
     assert(performance.now() - idleFrom >= 3_500, "idle pooled connections retired before the gateway's idle timeout");
     // Every pooled connection completed a full handshake with the gateway certificate; none resumed a cached session.
