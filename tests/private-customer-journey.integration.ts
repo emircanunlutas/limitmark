@@ -4,7 +4,6 @@ import { createHash, randomBytes, randomUUID, X509Certificate } from "node:crypt
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { request as tlsRequest } from "node:https";
-import { createServer } from "node:net";
 import { createInterface } from "node:readline";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,6 +20,7 @@ import { readInquiryAttribution, reconcileInquiryAttribution } from "../lab/defe
 import { readQuiescentInquiryIds } from "../lab/defense/private-browser/inquiry-reconciliation";
 import { openInquiryOperator } from "../lab/defense/private-browser/inquiry-operator";
 import { syntheticTlsCertificate } from "./workers/support/synthetic-tls";
+import { journeyPorts } from "./support/customer-journey-ports";
 import { startInquiryCommitGate } from "./support/lost-commit-acknowledgement";
 import { connectionOptions, parseTestDatabaseUrl, verifyDisposableDatabase } from "./support/test-database-guard";
 import { MUTATION_TARGET } from "../defense/core/lanes";
@@ -29,15 +29,6 @@ import { submissionTokenField } from "../src/lib/submission-token";
 import * as schema from "../src/lib/db/schema";
 import { PostgresInquiryRepository } from "../src/lib/inquiry-repository";
 import { requestSchema } from "../src/lib/request-schema";
-
-async function unusedPort() {
-  const socket = createServer().listen(0, "127.0.0.1");
-  await once(socket, "listening");
-  const address = socket.address();
-  assert(address && typeof address !== "string");
-  await new Promise<void>(resolve => socket.close(() => resolve()));
-  return address.port;
-}
 
 const fields = {
   name: "Disposable Customer", email: "customer@example.invalid", company: "Disposable Company",
@@ -80,7 +71,7 @@ async function lostAcknowledgement(state: PgLabState, output: string, admin: pos
     const ingressTls = syntheticTlsCertificate();
     const password = randomBytes(32).toString("base64url");
     const profile = await startCustomerJourney({
-      browserPort: await unusedPort(), ingressPort: await unusedPort(), browserTls,
+      ...await journeyPorts(), browserTls,
       gatewayTls: { ...gatewayTls, ca: ingressTls.cert }, ingressTls: { ...ingressTls, ca: gatewayTls.cert },
       credentials: visitorCredentials(JSON.stringify({ customer: createHash("sha256").update(password).digest("hex") })),
       audit: () => undefined, proof: state.proofToken, evidenceDirectory: directory,
@@ -227,8 +218,7 @@ async function terminateAtCommitBoundary(
   const ingressTls = syntheticTlsCertificate();
   const password = randomBytes(32).toString("base64url");
   const visitors = JSON.stringify({ customer: createHash("sha256").update(password).digest("hex") });
-  const browserPort = await unusedPort();
-  const ingressPort = await unusedPort();
+  const { browserPort, ingressPort } = await journeyPorts();
   const origin = "https://127.0.0.1:" + browserPort;
   let runId: string;
   let kill: (() => Promise<unknown>) | undefined;
@@ -334,7 +324,7 @@ async function terminateAtCommitBoundary(
       const restartedDirectory = join(output, "after-launcher-restart");
       mkdirSync(restartedDirectory, { mode: 0o700 });
       const restarted = await startCustomerJourney({
-        browserPort: await unusedPort(), ingressPort: await unusedPort(), browserTls,
+        ...await journeyPorts(), browserTls,
         gatewayTls: { ...gatewayTls, ca: ingressTls.cert }, ingressTls: { ...ingressTls, ca: gatewayTls.cert },
         credentials: visitorCredentials(visitors), audit: () => undefined,
         runtimeUrl: writer, proof: state.proofToken, evidenceDirectory: restartedDirectory,
@@ -397,9 +387,9 @@ async function run(state: PgLabState, output: string) {
     const password = randomBytes(32).toString("base64url");
     const secondPassword = randomBytes(32).toString("base64url");
     const audit: AuditEvent[] = [];
-    const ingressPort = await unusedPort();
+    const { browserPort, ingressPort } = await journeyPorts();
     const profile = await startCustomerJourney({
-      browserPort: await unusedPort(), ingressPort, browserTls, gatewayTls: { ...gatewayTls, ca: ingressTls.cert },
+      browserPort, ingressPort, browserTls, gatewayTls: { ...gatewayTls, ca: ingressTls.cert },
       ingressTls: { ...ingressTls, ca: [gatewayTls.cert, otherClient.cert] },
       credentials: visitorCredentials(JSON.stringify({
         customer: createHash("sha256").update(password).digest("hex"),
