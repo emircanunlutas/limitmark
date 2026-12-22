@@ -51,6 +51,11 @@ test("fixed event labels still scan every value and every unexpected key at its 
     { name: "EvidenceViolation", path: "$.environment.203.0.113.7", rule: "object key: raw IPv4 address" });
 });
 
+test("evidence refuses a parsed __proto__ key inherited by the fixed label table", () => {
+  assert.throws(() => assertEvidenceSafe(JSON.parse('{"__proto__":1}')),
+    { name: "EvidenceViolation", path: "$.__proto__", rule: "object key is not a plain label" });
+});
+
 test("evidence accepts the aggregates it is meant to carry", () => {
   assert.doesNotThrow(() => assertEvidenceSafe({
     schemaVersion: 1, runId: "20261002T203758Z-connectivity-baseline-056e00", result: "PASS", startedAt: "2026-10-02T20:37:58.040Z",

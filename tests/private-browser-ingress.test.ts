@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
 import test from "node:test";
@@ -275,6 +276,25 @@ test("pipelined reads on a keep-alive connection are all admitted and answered",
     assert.equal(answered.match(/HTTP\/1\.1 200 /g)?.length, 3);
     assert.equal(await settled({ inFlight }), 0);
     assert.deepEqual(counts(), { tlsErrors: 0, httpRefusals: 0, busyRefusals: 0, evidenceRefusals: 0, admitted: 3 });
+  });
+});
+
+test("the private ingress retires a pooled mTLS connection on its sixteenth request", async () => {
+  await withIngress(async ({ port }) => {
+    const agent = new https.Agent({ ...client, ca: server.cert, keepAlive: true, maxSockets: 1, maxCachedSessions: 0 });
+    try {
+      for (let i = 1; i <= 17; i++) {
+        const req = https.get({ host: "127.0.0.1", port, agent });
+        const [res] = await once(req, "response") as [http.IncomingMessage];
+        await once(res.resume(), "end");
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.headers[RECEIPT_HEADER], runId + ".r" + i);
+        assert.equal(res.headers.connection, i === 16 ? "close" : "keep-alive");
+        assert.equal(req.reusedSocket, i > 1 && i <= 16);
+      }
+    } finally {
+      agent.destroy();
+    }
   });
 });
 
