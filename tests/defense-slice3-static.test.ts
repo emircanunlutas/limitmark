@@ -199,6 +199,11 @@ const FINITE_AMENDMENT_SHA256: Readonly<Record<string, readonly [string, string]
   ],
 };
 
+// The direct corpus derives each expiry from a single issue time. All verdicts and lifetime limits stay pinned.
+const DIRECT_TIMING_AMENDMENT_SHA256: Readonly<Record<string, string>> = {
+  "lab/defense/direct-corpus.ts": "7e304a05c7baf2ebda9b11b82fc2c2d5a77b43e378c362c3530abfe5a1fc594e",
+};
+
 function finitePin(file: string, previous: string) {
   const amendment = FINITE_AMENDMENT_SHA256[file];
   if (!amendment) return previous;
@@ -211,7 +216,8 @@ test("Slice-1/2 files retain exact baseline pins outside the explicitly pinned a
     assert.ok(file in BASELINE_SHA256 || file in OWNERSHIP_SHA256, `${file} amends an existing pin`);
   }
   for (const [file, expected] of Object.entries(BASELINE_SHA256)) {
-    const pinned = FENCED_DRAIN_AMENDMENT_SHA256[file] ?? GUARD_FACTS_AMENDMENT_SHA256[file] ?? DIGEST_AMENDMENT_SHA256[file]
+    const pinned = DIRECT_TIMING_AMENDMENT_SHA256[file]
+      ?? FENCED_DRAIN_AMENDMENT_SHA256[file] ?? GUARD_FACTS_AMENDMENT_SHA256[file] ?? DIGEST_AMENDMENT_SHA256[file]
       ?? PROOF_DECODING_AMENDMENT_SHA256[file] ?? L1_FORM_SCAN_AMENDMENT_SHA256[file]
       ?? CANONICAL_PAIRS_AMENDMENT_SHA256[file] ?? L1_PARSING_AMENDMENT_SHA256[file]
       ?? REPLAY_STORAGE_AMENDMENT_SHA256[file] ?? PRESSURE_AMENDMENT_SHA256[file] ?? OWNERSHIP_SHA256[file] ?? TRANSPORT_AMENDMENT_SHA256[file] ?? PRIVATE_INQUIRY_AMENDMENT_SHA256[file] ?? READ_SCOPE_AMENDMENT_SHA256[file] ?? FINALITY_FENCE_AMENDMENT_SHA256[file] ?? CLOCK_SECURITY_AMENDMENT_SHA256[file] ?? expected;
